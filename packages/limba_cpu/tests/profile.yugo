@@ -1,0 +1,73 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+@test func execution_profile() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(2, 2))?
+    let a = t.affine(x, 2)?
+    let b = t.affine(a, 1, 1)?
+    let y = t.affine(b, 3)?
+    let view = t.transpose(y, 0, 1)?
+    let plan = t.plan(core.read_span([view]))?
+    var s = cpu.Cpu().prepare(plan)?
+    if case .ok(_) = s.profile(.replay) {
+        return .err(.invalid_binding)
+    }
+    s.upload(x, l.full(x.size, 2)?)?
+    if case .ok(_) = s.profile(.replay, through: .some(b)) {
+        return .err(.invalid_binding)
+    }
+    let p = s.profile(.replay, through: .some(view))?
+    assert(s.download(view)?.get(0, 1)? == 15)
+    assert(p.calls == 3 && p.dispatches == 3 && p.samples.count() == 3)
+    assert(p.memory.plan_bytes == 48 && p.memory.persistent_bytes == 32)
+    assert(p.memory.peak_live_bytes == 48 && p.memory.reused == 1)
+    assert(p.memory.slots[plan.storage[y.id]].assignments == 2 && plan.aliases == 1)
+    assert(
+        p.memory.live_bytes[0] == 32 && p.memory.live_bytes[1] == 48 && p.memory.live_bytes[2] ==
+            48
+    )
+    assert(p.totals().count() == 1 && p.totals()[0].count == 3)
+    assert(p.host_us >= 0)
+    if let _ = p.device_us() {
+        return .err(.invalid_data)
+    }
+    let bytes = l.chrome_trace(core.read_span([p]))?
+    assert(bytes.count() > 0 && bytes[0] == 123)
+    var plain = cpu.Cpu().prepare(t.plan(core.read_span([x]))?)?
+    plain.upload(x, l.full(x.size, 2)?)?
+    let empty = plain.profile(.eager)?
+    assert(empty.samples.count() == 0 && empty.memory.peak_live_bytes == 16)
+    assert(plain.download(x)?.get(0, 0)? == 2)
+    return .ok(())
+}
+
+@test func folded_profile() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(l.matrix_shape(32, 16))?
+    let b = t.input(l.matrix_shape(16, 16))?
+    let transposed = t.matrix_transpose(b)?
+    let out = t.mm(a, transposed)?
+    let plan = t.plan(core.read_span([out]))?
+    let device = cpu.Cpu()
+    let estimate = device.storage(plan)?
+    let visible = device.storage(t.plan(core.read_span([transposed, out]))?)?
+    assert(visible.plan_bytes == plan.bytes && visible.folded_values == 0)
+    assert(estimate.folded_values == 1 && estimate.eliminated_bytes() == 1024)
+    var s = device.prepare(plan)?
+    s.upload(a, l.full(a.size, 2)?)?
+    s.upload(b, l.full(b.size, 0.5)?)?
+    let p = s.profile(.eager)?
+    assert(p.samples.count() == 1 && p.calls == 2 && p.memory.workspace_bytes > 0)
+    assert(p.memory.logical_bytes == plan.bytes && p.memory.eliminated_bytes == 1024)
+    assert(p.memory.peak_live_bytes == 5120 && p.memory.plan_bytes == 5120)
+    assert(
+        p.memory.slots.count() == 3 && s.storage().reserved_bytes() == p.memory.reserved_bytes()
+    )
+    let event = p.samples[0]
+    assert(event.op == l.op_mm && event.folded == l.op_transpose && event.index == 1)
+    assert(event.rows == 32 && event.cols == 16 && event.inner == 16)
+    assert(s.download(out)?.get(0, 0)? == 16)
+    return .ok(())
+}

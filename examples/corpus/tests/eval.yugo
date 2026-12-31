@@ -1,0 +1,133 @@
+import core
+import math
+import limba as l
+import limba_cpu as cpu
+import limba_text as tokens
+import limba_models as models
+import limba_nn as nn
+import limba_data as data
+import limba_interp as inspect
+import limba_io as codec
+import limba_eval as evaluation
+
+@test func eval_boundary() -> Result<(), l.Error> {
+    let encoder = evaluation.Encoder.local(
+        tokens.Bpe.from_merges(core.read_span([i32(97), i32(98)]))?
+    )
+    let a = codec.bytes("a")
+    let b = codec.bytes("b")
+    if case .ok(_) = evaluation.Sequence.encode(encoder, a, b) {
+        return .err(.invalid_data)
+    }
+    let split = evaluation.Sequence.encode(encoder, a, b, separate: true)?
+    assert(
+        split.prompt == 1 && split.ids.count() == 3 && split.ids[0] == 257 && split.ids[2] == 98
+    )
+    let merged = evaluation.Sequence.encode(encoder, codec.bytes(""), codec.bytes("ab"))?
+    assert(
+        merged.prompt == 0 && merged.bytes == 2 && merged.ids.count() == 2 && merged.ids[1] == 256
+    )
+    if case .ok(_) = evaluation.Sequence.encode(encoder, a, codec.bytes("")) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func eval_metrics_and_ties() -> Result<(), l.Error> {
+    let a = evaluation.SequenceScore(logp: -3, tokens: 1, bytes: 2)
+    let b = evaluation.SequenceScore(logp: -4, tokens: 2, bytes: 5)
+    let c = evaluation.SequenceScore(logp: -6, tokens: 3, bytes: 3)
+    let pair = evaluation.PairResult.compare(core.read_span([a, b]))?
+    assert(pair.sum.prediction == 0 && pair.mean.prediction == 1)
+    assert(pair.sum.margin == 1 && pair.mean.margin == -1)
+    let three = evaluation.PairResult.compare(core.read_span([a, b, c]), answer: 1)?
+    assert(three.sum.prediction == 0 && three.mean.prediction == -1)
+    var acc = evaluation.Accumulator()
+    acc.add(core.read_span([a, b, c]), .some(three))?
+    assert(acc.mean.ties == 1 && acc.mean.wins == 0)
+    var totals = evaluation.Accumulator()
+    totals.add(core.read_span([a]), .none)?
+    totals.add(core.read_span([b]), .none)?
+    guard let ppl = totals.perplexity(), let bpb = totals.bits_per_byte() else {
+        return .err(.invalid_data)
+    }
+    assert(core.abs(ppl - math.exp(7.0 / 3.0)) < 1e-10)
+    assert(core.abs(bpb - 1.0 / math.log(2.0)) < 1e-10)
+    var overflow = evaluation.Accumulator()
+    overflow.add(
+        core.read_span([evaluation.SequenceScore(logp: -1000, tokens: 1, bytes: 1)]),
+        .none
+    )?
+    if let _ = overflow.perplexity() {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func eval_json_and_groups() -> Result<(), l.Error> {
+    let row = data.Record(
+        line: 2,
+        prompt: codec.bytes(""),
+        body: codec.bytes(
+            "{\"id\":\"i\",\"task\":\"continuation\",\"language\":\"ja\",\"category\":\"a\",\"prompt\":\"\",\"continuation\":\"\\u3042\"}"
+        )
+    )
+    let item = evaluation.Example.parse(row)?
+    assert(item.candidates[0].count() == 3 && item.line == 2)
+    var report = evaluation.Report.create()
+    let score = evaluation.SequenceScore(logp: -1, tokens: 1, bytes: 3)
+    let _ = report.observe(item, core.read_span([score]))?
+    let _ = report.observe(item, core.read_span([score]))?
+    assert(report.groups().count == 4)
+    for group in report.groups() {
+        assert(group.metrics.bytes == 6 && group.metrics.tokens == 2 && group.metrics.nll == 2)
+    }
+    return .ok(())
+}
+
+@test func eval_conditional_windows() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 77))
+    var hooks = inspect.Pass()
+    let cfg = models.Config(vocabulary: 8, sequence: 4, width: 4, heads: 1, layers: 1, batch: 2)
+    let net = models.packed_decoder(&tape, &p, cfg, &hooks)?
+    let scorer = evaluation.Scorer.create(tape, .learned(net))?
+    var session = cpu.Cpu().prepare(scorer.plan)?
+    p.bind(&session)?
+    let outputs = [net.decoder.logits, net.loss]
+    var reference = cpu.Cpu().prepare(tape.plan(core.read_span(outputs))?)?
+    p.bind(&reference)?
+    let ids = core.array_from<u32, 12>([7, 1, 2, 3, 1, 0, 2, 4, 1, 3, 6, 5])
+    let sequences = [
+        evaluation.Sequence(ids: ids, prompt: 6, bytes: 5),
+        evaluation.Sequence(ids: ids, prompt: 0, bytes: 11)
+    ]
+    var packed = tokens.PackedBatch.create(sequence: 4, batch: 2)?
+    for stride in [1, 2, 3, 4] {
+        let config = evaluation.ScoringConfig(tokens: true, stride: stride)
+        let result = scorer.score(&session, core.read_span(sequences), config: config)?
+        assert(result.candidates[0].tokens == 5 && result.candidates[1].tokens == 11)
+        var index = 0
+        for item in sequences {
+            for i in item.prompt..<11 {
+                let left = if i < 4 { 0 } else { ((i - 4) / stride + 1) * stride }
+                let span = ids.span()
+                packed.clear()
+                packed.segment32(span[left..<i + 2])?
+                packed.pad(to: 2)?
+                net.bind(&reference, packed)?
+                reference.run(.replay)?
+                let logits = reference.download(net.decoder.logits)?
+                var denominator: f64 = 0
+                for j in 0..<8 {
+                    denominator += math.exp(f64(logits.get(i - left, j)?))
+                }
+                let expected = f64(logits.get(i - left, Int(ids[i + 1]))?) - math.log(denominator)
+                assert(core.abs(f64(result.logps[index]) - expected) < 1e-5)
+                index += 1
+            }
+        }
+        assert(result.logps.count() == index)
+    }
+    return .ok(())
+}

@@ -1,0 +1,144 @@
+import core
+import regexp
+import text
+import unicode
+import limba as l
+import limba_io as codec
+
+// The file format stores these numeric IDs. Raw input can contain invalid UTF-8.
+public struct Rules {
+    public let split: Int = 0
+    public let normalization: Int = 0
+    let pattern: Optional<Shared<regexp.Regex>> = .none
+
+    public static func raw() -> Rules {
+        return Rules()
+    }
+    public static func named(_ split: core.Array<u8>, _ form: core.Array<u8>) -> Result<Rules,
+        l.Error> {
+        var mode = -1
+        var normalization = -1
+        var i = 0
+        for name in ["raw", "words", "gpt", "code", "digits", "grouped"] {
+            if codec.same(split, name) {
+                mode = i
+            }
+            i += 1
+        }
+        i = 0
+        for name in ["none", "nfc", "nfd", "nfkc", "nfkd"] {
+            if codec.same(form, name) {
+                normalization = i
+            }
+            i += 1
+        }
+        return Rules.create(mode, normalization)
+    }
+
+    public static func create(_ split: Int, _ normalization: Int) -> Result<Rules, l.Error> {
+        if split < 0 || split > 5 || normalization < 0 || normalization > 4 {
+            return .err(.invalid_data)
+        }
+        if split == 0 {
+            return .ok(Rules(normalization: normalization))
+        }
+        let expr = expression(split)
+        guard case .ok(let regex) = regexp.compile(
+            text.literal(expr),
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.unsupported)
+        }
+        return .ok(
+            Rules(
+                split: split,
+                normalization: normalization,
+                pattern: .some(core.shared(consume regex))
+            )
+        )
+    }
+
+    public func normalize(_ bytes: ReadSpan<u8>) -> Result<core.Array<u8>, l.Error> {
+        if self.normalization == 0 {
+            return .ok(codec.copy_bytes(bytes))
+        }
+        guard case .ok(let view) = text.validate(bytes) else {
+            return .err(.invalid_data)
+        }
+        let forms = [unicode.Normalization.nfc, .nfd, .nfkc, .nfkd]
+        guard case .ok(let s) = unicode.normalize(
+            view,
+            form: forms[self.normalization -
+                    1],
+            max_bytes: 67108864,
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.exhausted)
+        }
+        return .ok(codec.copy_bytes(text.bytes(s.view())))
+    }
+
+    public func boundaries(_ bytes: ReadSpan<u8>) -> Result<core.Array<Int>, l.Error> {
+        guard let regex = self.pattern else {
+            return .ok(core.array_from<Int, 1>([bytes.count]))
+        }
+        guard case .ok(let input) = text.validate(bytes) else {
+            return .err(.invalid_data)
+        }
+        guard case .ok(var matcher) = regex.pointee.matcher(
+            input,
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.invalid_data)
+        }
+        var ends = core.buffer<Int>(capacity: 32)
+        var start = 0
+        while start < bytes.count {
+            guard case .ok(let match) = matcher.find(from: start) else {
+                return .err(.exhausted)
+            }
+            guard let piece = match else {
+                return .err(.invalid_data)
+            }
+            let r = piece.range()
+            if r.start != start || r.end <= start {
+                return .err(.invalid_data)
+            }
+            ends.append(r.end)
+            start = r.end
+        }
+        return .ok(core.freeze(consume ends))
+    }
+}
+
+public enum SpecialPolicy: core.Equatable {
+    case literal
+    case allow
+    case reject
+}
+
+public struct Offset {
+    public let start: Int
+    public let end: Int
+    public let char_start: Int
+    public let char_end: Int
+}
+
+public struct Encoding {
+    public let normalized: core.Array<u8>
+    public let ids: core.Array<i32>
+    public let offsets: core.Array<Offset>
+}
+
+func expression(_ split: Int) -> StaticString {
+    return if split ==
+        1 {
+        "[\\p{L}\\p{M}\\p{N}_]+|\\s+|[^\\s\\p{L}\\p{M}\\p{N}_]+"
+    } else if split ==
+        2 {
+        "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+    } else if split ==
+        3 {
+        "\\r\\n|[\\r\\n]|[ \\t]+|[\\p{L}_][\\p{L}\\p{M}\\p{N}_]*|\\p{N}+|[^\\p{L}\\p{M}\\p{N}_ \\t\\r\\n]+|\\p{M}+"
+    } else if split == 4 { "\\p{N}|[^\\p{N}]+" } else { "\\p{N}+|[^\\p{N}]+" }
+}

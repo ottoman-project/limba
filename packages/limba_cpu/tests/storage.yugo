@@ -1,0 +1,168 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+@test func activation_and_update_reuse() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(2, 3))?
+    let temp = t.affine(x, 2)?
+    let mid = t.affine(temp, 1, 1)?
+    let visible = t.view(mid, l.matrix_shape(3, 2))?
+    let state = t.input(visible.size)?
+    let out = t.add(visible, state)?
+    let plan = t.plan(core.read_span([visible, out]))?
+    let cpu_device = cpu.Cpu()
+    let estimate = cpu_device.storage(plan)?
+    assert(plan.bytes == 120 && estimate.plan_bytes == 96 && estimate.eliminated_bytes() == 24)
+    assert(estimate.slots == 4 && estimate.folded_values == 0)
+    let held = cpu_device.storage(t.plan(core.read_span([temp, visible, out]))?)?
+    assert(held.plan_bytes == 120 && held.eliminated_bytes() == 0)
+    var s = cpu_device.prepare(plan)?
+    s.upload(x, l.full(x.size, 2)?)?
+    s.upload(state, l.full(state.size, 3)?)?
+    let p = s.profile(.eager, through: .some(visible))?
+    assert(p.memory.plan_bytes == 96 && p.memory.reused == 1)
+    assert(p.memory.peak_live_bytes == 96 && p.memory.folded_values == 0)
+    assert(s.download(visible)?.get(2, 1)? == 5)
+    if case .ok(_) = s.download(out) {
+        return .err(.invalid_binding)
+    }
+    let full = s.profile(.replay)?
+    assert(full.samples[0].slot == full.samples[2].slot)
+    assert(full.memory.slots[full.samples[2].slot].assignments == 2)
+    assert(full.memory.reserved_bytes() == estimate.reserved_bytes())
+    assert(s.download(out)?.get(2, 1)? == 8)
+    s.advance(state, out)?
+    s.run(.replay)?
+    assert(s.download(out)?.get(2, 1)? == 13)
+    return .ok(())
+}
+
+@test func typed_storage_and_cache() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(1, 4))?
+    let y = t.affine(t.affine(x, 2)?, 3)?
+    let ids = t.input(x.size, dtype: .int32)?
+    let clone = t.clone(ids)?
+    let typed = t.plan(core.read_span([y, clone]))?
+    assert(cpu.Cpu().storage(typed)?.plan_bytes == 80)
+    let pos = t.input(l.scalar())?
+    let cache = t.cache_row(y, position: pos, capacity: 2)?
+    let result = t.affine(cache, 1)?
+    let plan = t.plan(core.read_span([result]))?
+    var s = cpu.Cpu().prepare(plan)?
+    for i in 0..<2 {
+        s.upload(x, l.full(x.size, f32(i + 1))?)?
+        s.upload(pos, l.full(pos.size, f32(i))?)?
+        s.run(.replay)?
+    }
+    let values = s.download(result)?
+    assert(values.get(0, 0)? == 6 && values.get(1, 3)? == 12)
+    return .ok(())
+}
+
+@test func frozen_inputs_require_exact_bindings() -> Result<(), l.Error> {
+    let device = cpu.Cpu()
+    let size = l.matrix_shape(2, 3)
+    let matrix = l.Matrix.of(size, [1, 2, 3, 4, 5, 6])?
+    let weight = device.freeze(matrix)?
+    assert(device.shared_host_bytes(matrix) == 24)
+    assert(device.shared_host_bytes(matrix.transposed()) == 0)
+    var t = l.Tape.create()
+    let x = t.input(size)?
+    let y = t.affine(x, 2)?
+    let ids = t.input(size, dtype: .int32)?
+    let watched = t.input(size, trainable: true)?
+    let other = t.input(l.matrix_shape(3, 2))?
+    let unused = t.input(size)?
+    let alias = t.view(x, size)?
+    let plan = t.plan(core.read_span([y, ids, watched, other, alias]))?
+    var foreign = l.Tape.create()
+    let outside = foreign.input(size)?
+    for invalid in [outside, unused, y, ids, watched, other, alias] {
+        let bad = l.WeightBinding<cpu.CpuWeight>(input: invalid, weight: weight)
+        if case .ok(_) = device.prepare_shared(plan, core.read_span([bad])) {
+            return .err(.invalid_binding)
+        }
+    }
+    let binding = l.WeightBinding<cpu.CpuWeight>(input: x, weight: weight)
+    if case .ok(_) = device.prepare_shared(plan, core.read_span([binding, binding])) {
+        return .err(.invalid_binding)
+    }
+    let plain = t.plan(core.read_span([y]))?
+    var session = device.prepare_shared(plain, core.read_span([binding]))?
+    assert(session.download(x)?.get(1, 2)? == 6)
+    let trace = session.profile(.replay)?
+    assert(trace.memory.shared_bytes == 24 && trace.memory.persistent_bytes == 48)
+    assert(session.storage().shared_bytes == 24 && device.storage(plain)?.shared_bytes == 0)
+    if case .ok(_) = session.upload(x, l.full(size, 0)?) {
+        return .err(.invalid_binding)
+    }
+    if case .ok(_) = session.advance(x, y) {
+        return .err(.invalid_binding)
+    }
+    assert(session.download(y)?.get(1, 2)? == 12)
+    return .ok(())
+}
+
+@test func batched_cache_geometry_and_vector_panels() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.shape([5, 1, 64])?)?
+    let w = t.input(l.matrix_shape(35, 64))?
+    let projected = t.vector_product(x, w)?
+    let offsets = t.input(l.matrix_shape(5, 1), dtype: .int32)?
+    let cache = t.cache_row(projected, position: offsets, capacity: 3)?
+    let bad = t.input(l.matrix_shape(1, 1), dtype: .int32)?
+    if case .ok(_) = t.cache_row(projected, position: bad, capacity: 3) {
+        return .err(.shape)
+    }
+    let wrong = t.input(l.shape([3, 5, 35])?)?
+    if case .ok(_) = t.projected_attention(
+        projected,
+        wrong,
+        wrong,
+        starts: offsets,
+        head: 5,
+        cached: true
+    ) {
+        return .err(.shape)
+    }
+    assert(cache.size == l.shape([5, 3, 35])?)
+    let plan = t.plan(core.read_span([cache, projected]))?
+    if case .ok(_) = plan.cache_slot(0, l.shape([3, 1, 35])?) {
+        return .err(.shape)
+    }
+    let backend = cpu.Cpu(workers: 2)
+    var session = backend.prepare(plan)?
+    let estimate = backend.storage(plan)?
+    assert(
+        estimate.workspace_bytes == 9 * 64 && session.storage().workspace_bytes ==
+            estimate.workspace_bytes
+    )
+    var key = l.Key(state: 29)
+    let a = key.matrix(x.size, scale: 0.2)?
+    let b = key.matrix(w.size, scale: 0.25)?
+    session.upload(x, a)?
+    session.upload(w, b)?
+    session.upload_indices(offsets, l.Indices.of(offsets.size, [0, 1, 0, 2, 3])?)?
+    if case .ok(_) = session.run(.replay) {
+        return .err(.bounds)
+    }
+    session.upload_indices(offsets, l.Indices.of(offsets.size, [0, 1, 0, 2, 1])?)?
+    session.run(.replay)?
+    let actual = session.download(projected)?
+    let stored = session.download(cache)?
+    let positions = core.array_from<Int, 5>([0, 1, 0, 2, 1])
+    for i in 0..<5 {
+        for j in 0..<35 {
+            var expected: f64 = 0
+            for k in 0..<64 {
+                expected += f64(a.get(i, k)?) * f64(b.get(j, k)?)
+            }
+            let result = actual.get(i, j)?
+            assert(core.abs(f64(result) - expected) < 1e-6)
+            assert(stored.get(i * 3 + positions[i], j)? == result)
+        }
+    }
+    return .ok(())
+}

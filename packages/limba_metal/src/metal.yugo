@@ -1,0 +1,1225 @@
+import core
+import system
+import gpu
+import tile
+import math
+import limba as l
+
+@kernel
+func update(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ d: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>,
+    _ op: Int,
+    _ shrink: f32
+) {
+    let i = Int(t.global_index.value)
+    if i < y.count() {
+        if op == l.op_adam_weight {
+            let decay = if d.count == 3 { d[2] } else { shrink }
+            y.write(t.global_index, l.adam_weight(a[i], b[i], c[i], d[0], d[1], decay))
+        } else {
+            let g = b[i] * c[0]
+            let result = if op ==
+                l.op_adam_first { l.first_moment(a[i], g) } else { l.second_moment(a[i], g) }
+            y.write(t.global_index, result)
+        }
+    }
+}
+
+@kernel
+func element(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>,
+    _ op: Int,
+    _ width: Int,
+    _ source: Int,
+    _ arg: Int,
+    _ factor: f32,
+    _ bias: f32
+) {
+    let i = Int(t.global_index.value)
+    if i < y.count() {
+        y.write(t.global_index, l.point(op, i, a, b, width, source, arg, factor, bias))
+    }
+}
+
+func norm_stats(
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ offset: Int,
+    _ lane: Int,
+    _ width: Int,
+    _ backward: Bool,
+    _ gain: ReadSpan<f32>,
+    _ scaled: Bool
+) -> (f32, f32, f32, f32) {
+    var partial: f32 = 0
+    var j = lane
+    while j < width {
+        partial += a[offset + j]
+        j += 32
+    }
+    let mean = gpu.subgroup_sum(partial) / f32(width)
+    var square: f32 = 0
+    var gradient: f32 = 0
+    var cross: f32 = 0
+    j = lane
+    while j < width {
+        let i = offset + j
+        let x = a[i] - mean
+        square += x * x
+        if backward {
+            let dy = if scaled { b[i] * gain[j] } else { b[i] }
+            gradient += dy
+            cross += dy * x
+        }
+        j += 32
+    }
+    let inv = 1.0 / core.sqrt(gpu.subgroup_sum(square) / f32(width) + 0.00001)
+    let g = gpu.subgroup_sum(gradient)
+    let product = gpu.subgroup_sum(cross)
+    return (mean, inv, g, product)
+}
+
+@kernel
+func saved_affine_norm(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ gain: ReadSpan<f32>,
+    _ bias: ReadSpan<f32>,
+    _ norm: gpu.UnsafeGridWrite<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>
+) {
+    let width = gain.count
+    let offset = Int(t.group_index.value) * width
+    let lane = Int(t.local_index.value)
+    let (mean, inv, _, _) = norm_stats(x, x, offset, lane, width, false, x, false)
+    var j = lane
+    while j < width {
+        let i = offset + j
+        let z = (x[i] - mean) * inv
+        unsafe {
+            norm.write(i, z)
+            y.write(i, z * gain[j] + bias[j])
+        }
+        j += 32
+    }
+}
+
+// Exactly one Metal SIMD group per row. Lane k owns columns k, k+32, ...
+// Every write is in bounds and no two lanes can write the same element.
+@kernel
+func row_kernel(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ extra: ReadSpan<f32>,
+    _ gain: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ fused: Bool,
+    _ scaled: Bool,
+    _ op: Int,
+    _ width: Int,
+    _ sequence: Int
+) {
+    let row = Int(t.group_index.value)
+    let lane = Int(t.local_index.value)
+    let offset = row * width
+    var j = lane
+    var partial: f32 = 0
+    if op == l.op_norm || op == l.op_norm_grad {
+        let (mean, inv, g, product) = norm_stats(
+            a,
+            b,
+            offset,
+            lane,
+            width,
+            op == l.op_norm_grad,
+            gain,
+            scaled
+        )
+        j = lane
+        while j < width {
+            let i = offset + j
+            let z = (a[i] - mean) * inv
+            let result = if op == l.op_norm {
+                if fused { z * b[j] + extra[j] } else { z }
+            } else {
+                inv * (
+                    (if scaled { b[i] * gain[j] } else { b[i] }) - (g + z * product * inv) /
+                        f32(width)
+                )
+            }
+            unsafe {
+                y.write(i, if fused && op == l.op_norm_grad { extra[i] + result } else { result })
+            }
+            j += 32
+        }
+    } else if op == l.op_log_grad || op == l.op_softmax_grad {
+        while j < width {
+            let i = offset + j
+            partial += if op == l.op_log_grad { b[i] } else { a[i] * b[i] }
+            j += 32
+        }
+        let dot = gpu.subgroup_sum(partial)
+        j = lane
+        while j < width {
+            let i = offset + j
+            let result = if op == l.op_log_grad {
+                b[i] - math.exp(a[i]) * dot
+            } else { a[i] * (b[i] - dot) }
+            unsafe {
+                y.write(i, result)
+            }
+            j += 32
+        }
+    } else {
+        let first = if sequence > 0 { row - row % sequence } else { 0 }
+        let end = if sequence > 0 { row + 1 } else { width }
+        var top = core.f32_from_bits(0xff800000)
+        j = first + lane
+        while j < end {
+            top = core.maximum(top, a[offset + j])
+            j += 32
+        }
+        let high = gpu.subgroup_max(top)
+        j = first + lane
+        while j < end {
+            partial += math.exp(a[offset + j] - high)
+            j += 32
+        }
+        let sum = gpu.subgroup_sum(partial)
+        j = lane
+        while j < width {
+            let i = offset + j
+            var result: f32 = 0
+            if j >= first && j < end {
+                result = if op == l.op_log_probs {
+                    a[i] - high - math.log(sum)
+                } else { math.exp(a[i] - high) / sum }
+            }
+            unsafe {
+                y.write(i, result)
+            }
+            j += 32
+        }
+    }
+}
+
+public struct MetalWeight: l.FrozenWeight {
+    let size: l.Shape
+    let data: Shared<gpu.DeviceBuffer<f32>>
+    public func shape() -> l.Shape {
+        return self.size
+    }
+}
+
+struct RowBuffer {
+    var buffer: gpu.DeviceBuffer<f32>
+    let count: Int
+}
+
+enum MetalBuffer {
+    case padded(RowBuffer)
+    case local(gpu.DeviceBuffer<f32>)
+    case frozen(Shared<gpu.DeviceBuffer<f32>>)
+
+    // Padding travels with the allocation across advance(). An unpadded
+    // replacement still works through row_gemm's ordinary edge loads.
+    func read(panel: Int = 0) -> ReadSpan<f32> from self {
+        switch borrow self {
+            case .padded(let data):
+                let values = data.pointee.buffer.read()
+                return if panel == values.count { values } else { values[0..<data.pointee.count] }
+            case .local(let data):
+                return data.pointee.read()
+            case .frozen(let data):
+                return data.pointee.pointee.read()
+        }
+    }
+    mutating func write() -> WriteSpan<f32> from self {
+        switch inout self {
+            case .padded(let data):
+                let count = data.pointee.count
+                let (values, _) = core.split_write(data.pointee.buffer.write(), at: count)
+                return consume values
+            case .local(let data):
+                return data.pointee.write()
+            case .frozen(_):
+                core.panic("attempted write to a frozen weight")
+        }
+    }
+}
+
+@kernel
+func tensor_point(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>,
+    _ info: ReadSpan<Int>,
+    _ start: Int,
+    _ op: Int,
+    _ w: Int,
+    _ k: Int,
+    _ arg: Int
+) {
+    let i = Int(t.global_index.value)
+    if i < y.count() {
+        y.write(t.global_index, l.rank_point(op, i, a, b, c, info, start, w, k, arg))
+    }
+}
+func causal_tiles(_ d: l.Dispatch, _ windows: Bool) -> Bool {
+    return d.op == l.op_grouped && d.bias == 0 && d.arg == 64 && d.sequence >= 32 && (
+        d.sequence == d.size.rows || (windows && d.sequence % 32 == 0)
+    )
+}
+func use_flash(_ d: l.Dispatch, _ enabled: Bool, _ zeros: ReadSpan<Bool>) -> Bool {
+    return enabled && (d.op == l.op_grouped || d.op == l.op_group_vjp) && !zeros[d.d]
+}
+
+func encode(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    _ group: DispatchGroup,
+    _ slots: WriteSpan<MetalBuffer>,
+    _ ordered: Bool,
+    _ causal: Bool,
+    _ flash: Bool,
+    _ bands: borrowing ReverseBands,
+    _ info: ReadSpan<Int>
+) {
+    let packed = flash && packed_tiles(d)
+    let linked = link_scatter(d)
+    let size = slots.count - (
+        if d.op == l.op_group_vjp {
+            3
+        } else if linked || packed || group.loss_stats { 1 } else { 0 }
+    )
+    let (data, scratch) = core.split_write(consume slots, at: size)
+    let (before, rest) = core.split_write(consume data, at: d.out)
+    let (dest, after) = core.split_write(consume rest, at: 1)
+    let low = core.read_only(consume before)
+    let high = core.read_only(consume after)
+    let panel = row_panel(d)
+    let a = if d.a < d.out {
+        low[d.a].read(panel: panel)
+    } else { high[d.a - d.out - 1].read(panel: panel) }
+    let b = if d.b < d.out { low[d.b].read() } else { high[d.b - d.out - 1].read() }
+    let w = d.size.cols
+    if group.input_inner > 0 {
+        let prior = if d.c < d.out { low[d.c].read() } else { high[d.c - d.out - 1].read() }
+        run_projection<true,
+            true>(&batch, d.size.rows, group.input_inner, w, a, b, prior, dest[0].write())
+        return
+    }
+    if group.row_gain {
+        batch.run(
+            fused_layout,
+            grid: (d.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (b, a, dest[0].write(), u32(w), u32(w), u32(0), false, true, false)
+        )
+        return
+    }
+    if tiled_batches(d) {
+        let groups = d.size.rows / 32 * ((w + 31) / 32)
+        batch.run_groups(
+            batched_gemm,
+            groups: (groups, 1, 1),
+            (
+                tile.Matrix<f32>.of(a, columns: d.source.cols),
+                tile.Matrix<f32>.of(b, columns: w),
+                tile.MatrixWrite<f32>.of(dest[0].write(), columns: w),
+                info,
+                d.meta,
+                d.arg
+            )
+        )
+        return
+    }
+    if d.op == l.op_lookup {
+        batch.run(
+            embedding_lookup,
+            grid: (w, b.count, 1),
+            group: (128, 1, 1),
+            (a, b, dest[0].write(), d.source.rows, d.index_words)
+        )
+        return
+    }
+    if d.op >= l.op_pack {
+        let c = if d.c < d.out { low[d.c].read() } else { high[d.c - d.out - 1].read() }
+        batch.run(
+            tensor_point,
+            grid: (d.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (a, b, c, dest[0].write(), info, d.meta, d.op, w, d.source.cols, d.arg)
+        )
+        return
+    }
+    if d.op >= l.op_adam_first && d.op <= l.op_group_reduce {
+        let c = if d.c < d.out { low[d.c].read() } else { high[d.c - d.out - 1].read() }
+        let correction = if d.d < d.out { low[d.d].read() } else { high[d.d - d.out - 1].read() }
+        if d.op == l.op_group_vjp {
+            let dy = if d.seed < d.out {
+                low[d.seed].read()
+            } else { high[d.seed - d.out - 1].read() }
+            if flash && bands.streaming(d) {
+                packed_reverse(&batch, d, a, b, c, correction, dy, consume scratch, consume dest)
+                return
+            }
+            reverse_group(
+                &batch,
+                d,
+                a,
+                b,
+                c,
+                correction,
+                dy,
+                bands,
+                consume scratch,
+                consume dest
+            )
+            return
+        }
+        if d.op == l.op_group_reduce {
+            batch.run(
+                collapse_heads,
+                grid: (w, d.sequence, d.size.rows /
+                        d.sequence),
+                group: (64, 1, 1),
+                (a, dest[0].write(), w, Int(d.factor), d.arg, d.sequence)
+            )
+            return
+        }
+        if linked || (
+            d.op == l.op_scatter && (d.index_words || d.size.rows <= 16777216) && b.count <=
+                d.size.rows
+        ) {
+            batch.run(
+                clear_embedding,
+                grid: (d.size.count(), 1, 1),
+                group: (256, 1, 1),
+                dest[0].write()
+            )
+            if linked {
+                batch.run(
+                    link_tokens,
+                    grid: (32 * b.count, 1, 1),
+                    group: (32, 1, 1),
+                    (b, scratch[0].write())
+                )
+                batch.run(
+                    linked_embedding,
+                    grid: (w, b.count, 1),
+                    group: (128, 1, 1),
+                    (a, b, scratch[0].read(), dest[0].write(), d.size.rows)
+                )
+                return
+            }
+            batch.run(
+                scatter_embedding,
+                grid: (a.count, 1, 1),
+                group: (128, 1, 1),
+                (a, b, dest[0].write(), w, d.size.rows, d.index_words)
+            )
+            return
+        }
+        if d.op == l.op_grouped {
+            if d.bias != 0 && d.arg == 64 && d.sequence >= 64 {
+                batch.run(
+                    decode64,
+                    grid: (256 * (d.size.count() /
+                            64), 1, 1),
+                    group: (256, 1, 1),
+                    (a, b, c, correction, dest[0].write(), w, Int(d.factor), d.index_words)
+                )
+                return
+            }
+            if causal {
+                tiled_causal(&batch, d, a, b, c, dest[0].write())
+                return
+            }
+            if packed {
+                tiled_packed(&batch, d, a, b, c, correction, dest[0].write(), consume scratch)
+                return
+            }
+            if d.bias == 0 && d.arg == 64 && d.factor == 3 {
+                batch.run(
+                    triple64,
+                    grid: (d.size.count() /
+                            6, 1, 1),
+                    group: (32, 1, 1),
+                    (a, b, c, correction, dest[0].write(), w, d.sequence, d.index_words)
+                )
+                return
+            }
+            if d.bias == 0 && d.arg == 64 {
+                let heads = d.size.count() / 64
+                let threads = if heads % 8 == 0 { 256 } else { 32 }
+                batch.run(
+                    online64,
+                    grid: (heads *
+                            32, 1, 1),
+                    group: (threads, 1, 1),
+                    (
+                        a,
+                        b,
+                        c,
+                        correction,
+                        dest[0].write(),
+                        w,
+                        Int(d.factor),
+                        d.sequence,
+                        d.index_words
+                    )
+                )
+                return
+            }
+            let groups = d.size.count() / d.arg * ((d.arg + 63) / 64)
+            batch.run(
+                gqa,
+                grid: (32 *
+                        groups, 1, 1),
+                group: (32, 1, 1),
+                (
+                    a,
+                    b,
+                    c,
+                    correction,
+                    dest[0].write(),
+                    w,
+                    d.arg,
+                    Int(d.factor),
+                    d.bias != 0,
+                    d.sequence,
+                    d.index_words
+                )
+            )
+            return
+        }
+        if d.op == l.op_cache {
+            batch.run(
+                append_kv,
+                grid: (a.count, 1, 1),
+                group: (128, 1, 1),
+                (a, b, dest[0].write(), d.size.rows / d.source.rows, d.index_words)
+            )
+            return
+        }
+        if d.op == l.op_vector && d.size.rows > 1 {
+            batch.run(
+                project_four,
+                grid: (32 * w * ((d.size.rows + 3) /
+                        4), 1, 1),
+                group: (32, 1, 1),
+                (a, b, dest[0].write(), w, d.source.cols, d.size.rows)
+            )
+            return
+        }
+        if group.loss_stats {
+            if d.op == l.op_ce {
+                batch.run(
+                    saved_loss,
+                    grid: (32 *
+                            d.size.rows, 1, 1),
+                    group: (32, 1, 1),
+                    (a, b, dest[0].write(), scratch[0].write(), d.source.cols, d.index_words)
+                )
+            } else {
+                batch.run(
+                    saved_loss_grad,
+                    grid: (w, d.size.rows, 1),
+                    group: (128, 1, 1),
+                    (a, b, c, scratch[0].read(), dest[0].write(), d.index_words)
+                )
+            }
+            return
+        }
+        if d.op >= l.op_rms {
+            let rows = if d.op == l.op_vector { w } else { d.size.rows }
+            batch.run(
+                llama_row,
+                grid: (32 *
+                        rows, 1, 1),
+                group: (32, 1, 1),
+                (a, b, c, dest[0].write(), d.op, d.source.cols, d.arg, d.factor, d.index_words)
+            )
+            return
+        }
+        if d.op >= l.op_lookup {
+            batch.run(
+                llama_point,
+                grid: (d.size.count(), 1, 1),
+                group: (128, 1, 1),
+                (a, b, c, dest[0].write(), d.op, w, d.arg, d.factor, d.index_words)
+            )
+            return
+        }
+        batch.run(
+            update,
+            grid: (d.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (a, b, c, correction, dest[0].write(), d.op, d.factor)
+        )
+    } else if d.op == l.op_mm {
+        product(&batch, d, a, b, dest[0].write())
+    } else if use_layout(d) {
+        batch.run(
+            layout,
+            grid: (d.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (a, dest[0].write(), d.op, u32(w), u32(d.source.cols), u32(d.arg))
+        )
+    } else if !ordered && use_subgroup(d) {
+        if column_groups(d) {
+            run_columns<false>(&batch, a, a, a, dest[0].write(), accumulate: false)
+            return
+        }
+        let rows = d.op == l.op_sum_rows
+        let length = if rows { d.source.rows } else { d.source.cols }
+        let stride = if rows { d.source.cols } else { 1 }
+        let spacing = if rows { 1 } else { d.source.cols }
+        batch.run(
+            sum_axis,
+            grid: (d.size.count() *
+                    32, 1, 1),
+            group: (32, 1, 1),
+            (a, dest[0].write(), u32(length), u32(stride), u32(spacing))
+        )
+    } else if d.op >= l.op_log_probs && d.op <= l.op_norm_grad {
+        batch.run(
+            row_kernel,
+            grid: (d.size.rows *
+                    32, 1, 1),
+            group: (32, 1, 1),
+            (a, b, b, b, dest[0].write(), false, false, d.op, w, d.arg)
+        )
+    } else {
+        batch.run(
+            element,
+            grid: (d.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (a, b, dest[0].write(), d.op, w, d.source.cols, d.arg, d.factor, d.bias)
+        )
+    }
+}
+
+public struct Metal: l.WeightBackend {
+    public let ordered_sums: Bool = false
+    public let fused: Bool = true
+    public let tiled_attention: Bool = true
+    public let tiled_windows: Bool = false
+    // Packed tiles change the online softmax reduction order.
+    public let flash: Bool = false
+    public typealias Engine = MetalSession
+    public func name() -> StaticString {
+        if !self.tiled_attention {
+            return "limba.metal.online"
+        }
+        if self.flash {
+            return "limba.metal.flash"
+        }
+        return if self.tiled_windows { "limba.metal" } else { "limba.metal.stable" }
+    }
+    public func available() -> Bool {
+        if case .ok(_) = gpu.Device.system() {
+            return true
+        }
+        return false
+    }
+    public func supports(_ op: Int) -> Bool {
+        return op >= l.op_input && op <= l.op_labels
+    }
+    func workspace(_ plan: l.Plan, _ groups: ReadSpan<DispatchGroup>) -> Result<(Int, Int, Int),
+        l.Error> {
+        var workspace = 0
+        var partials = 0
+        var packed = 0
+        for i in 0..<plan.calls.count() {
+            let call = plan.calls[i]
+            if groups[i].loss_stats {
+                packed = core.max(packed, 2 * call.source.rows)
+            } else if call.op == l.op_group_vjp {
+                workspace = core.max(workspace, reverse_space(call))
+                partials = core.max(partials, partial_space(call))
+                packed = core.max(packed, 2 * call.source.count() / Int(call.factor))
+            } else if self.tiled_attention && self.flash && packed_tiles(call) {
+                packed = core.max(packed, 33 * call.size.rows)
+            } else if link_scatter(call) {
+                packed = core.max(packed, call.source.rows)
+            }
+            if !self.supports(call.op) {
+                return .err(.unsupported)
+            }
+        }
+        return .ok((workspace, partials, packed))
+    }
+    func row_padding(_ plan: l.Plan) -> (core.Array<Int>, Int) {
+        var sizes = core.buffer_zeroed<Int>(count: plan.slots.count())
+        var words = 0
+        for d in plan.calls {
+            let panel = row_panel(d)
+            if panel > 0 && plan.weight_index(d.a) < 0 {
+                let extra = panel - plan.slots[d.a].count()
+                if extra > sizes[d.a] {
+                    words += extra - sizes[d.a]
+                    sizes[d.a] = extra
+                }
+            }
+        }
+        return (core.freeze(consume sizes), words)
+    }
+    public func storage(_ original: l.Plan) -> Result<l.StorageEstimate, l.Error> {
+        let (plan, groups) = prepare_groups(
+            original,
+            enabled: self.fused,
+            ordered: self.ordered_sums,
+            flash: self.tiled_attention && self.flash
+        )?
+        let (workspace, partials, packed) = self.workspace(plan, groups.span())?
+        let (_, padding) = self.row_padding(plan)
+        return .ok(
+            plan.estimate(
+                workspace: (workspace + partials + packed + padding) * 4 + plan.metadata.count() *
+                    8
+            )
+        )
+    }
+    public typealias Weight = MetalWeight
+    public func freeze(_ matrix: l.Matrix) -> Result<MetalWeight, l.Error> {
+        guard case .ok(let device) = gpu.Device.system() else {
+            return .err(.device)
+        }
+        guard case .ok(var buffer) = device.buffer<f32>(count: matrix.size.count()) else {
+            return .err(.exhausted)
+        }
+        let values = matrix.dense()
+        if !core.copy_elements(buffer.write(), from: values.span()) {
+            return .err(.shape)
+        }
+        guard case .ok(let owner) = core.try_shared(
+            consume buffer,
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.exhausted)
+        }
+        return .ok(MetalWeight(size: matrix.size, data: owner))
+    }
+    public func prepare(_ original: l.Plan) -> Result<MetalSession, l.Error> {
+        let empty = core.buffer<l.WeightBinding<MetalWeight>>(capacity: 0)
+        return self.prepare_shared(original, empty.span())
+    }
+    public func prepare_shared(
+        _ original: l.Plan,
+        _ weights: ReadSpan<l.WeightBinding<MetalWeight>>
+    ) -> Result<MetalSession, l.Error> {
+        let (placed, groups) = prepare_groups(
+            original,
+            enabled: self.fused,
+            ordered: self.ordered_sums,
+            flash: self.tiled_attention && self.flash
+        )?
+        let plan = placed.with_weights(weights)?
+        let (workspace, partials, packed) = self.workspace(plan, groups.span())?
+        let device = switch gpu.Device.system() {
+            case .ok(let d):
+                d
+            case .err(_):
+                return .err(.device)
+        }
+        let (extra, padding) = self.row_padding(plan)
+        var slots = core.buffer<MetalBuffer>(capacity: plan.slots.count())
+        for i in 0..<plan.slots.count() {
+            let index = plan.weight_index(i)
+            if index >= 0 {
+                slots.append(.frozen(weights[index].weight.data))
+                continue
+            }
+            let size = plan.slots[i]
+            let count = size.count()
+            switch device.buffer<f32>(count: count + extra[i]) {
+                case .ok(var buffer):
+                    if extra[i] != 0 {
+                        let data = buffer.write()
+                        for j in count..<data.count {
+                            data[j] = 0
+                        }
+                        slots.append(.padded(RowBuffer(buffer: consume buffer, count: count)))
+                    } else {
+                        slots.append(.local(consume buffer))
+                    }
+                case .err(_):
+                    return .err(.exhausted)
+            }
+        }
+        for amount in [workspace, partials, packed] {
+            if amount == 0 {
+                continue
+            }
+            switch device.buffer<f32>(count: amount) {
+                case .ok(let buffer):
+                    slots.append(.local(consume buffer))
+                case .err(_):
+                    return .err(.exhausted)
+            }
+        }
+        guard case .ok(var metadata) = device.buffer<Int>(count: plan.metadata.count()) else {
+            return .err(.exhausted)
+        }
+        if !core.copy_elements(metadata.write(), from: plan.metadata.span()) {
+            return .err(.shape)
+        }
+        return .ok(
+            MetalSession(
+                state_: l.Bindings.create(plan),
+                device_: device,
+                ordered_: self.ordered_sums,
+                groups_: groups,
+                tiled_: self.tiled_attention,
+                windows_: self.tiled_windows && !self.flash,
+                flash_: self.tiled_attention &&
+                    self.flash,
+                slots_: consume slots,
+                bands_: ReverseBands.create(plan),
+                zeros_: core.buffer_repeating(false, count: plan.slots.count()),
+                padding_: padding,
+                metadata_: consume metadata
+            )
+        )
+    }
+}
+
+public struct MetalSession: l.Session {
+    var state_: l.Bindings
+    let device_: gpu.Device
+    let ordered_: Bool
+    let groups_: core.Array<DispatchGroup>
+    let tiled_: Bool
+    let windows_: Bool
+    let flash_: Bool
+    var slots_: core.Buffer<MetalBuffer>
+    var bands_: ReverseBands
+    // Only bound input columns can prove a zero segment origin. Computed
+    // values and advanced slots always take the segmented kernel.
+    var zeros_: core.Buffer<Bool>
+    let padding_: Int
+    let metadata_: gpu.DeviceBuffer<Int>
+    public func dispatch_count() -> Int {
+        var i = 0
+        var n = 0
+        while i < self.groups_.count() {
+            n += 1
+            i += self.length(i, self.groups_.count())
+        }
+        return n
+    }
+    public func storage() -> l.StorageEstimate {
+        return self.state_.program.estimate(workspace: self.workspace_bytes())
+    }
+    public func inspect(json: Bool = false) {
+        let plan = self.state_.program
+        let workspace = self.workspace_bytes()
+        plan.inspect(
+            "metal",
+            workspace: workspace,
+            dispatches: self.dispatch_count(),
+            json: json
+        )
+        var start = 0
+        while start < plan.calls.count() {
+            let length = self.length(start, plan.calls.count())
+            let i = start + length - 1
+            let d = plan.calls[i]
+            let name = self.kernel(start, length)
+            let folded = if length > 1 { plan.calls[start].op } else { 0 }
+            d.report(name, i, folded: folded, json: json)
+            start += length
+        }
+    }
+    func workspace_bytes() -> Int {
+        let plan = self.state_.program
+        var workspace = plan.metadata.count() * 8 + self.padding_ * 4
+        for i in plan.slots.count()..<self.slots_.count() {
+            workspace += self.slots_[i].read().count * 4
+        }
+        return workspace
+    }
+    func kernel(_ first: Int, _ count: Int) -> StaticString {
+        let group = self.groups_[first]
+        if group.gradients && count == group.length {
+            return "projection_gradients"
+        }
+        if count == qkv_calls {
+            return "qkv_panel"
+        }
+        if count == 4 && self.state_.program.calls[first].op == l.op_group_vjp {
+            return "packed_reverse_direct"
+        }
+        if group.input_inner > 0 {
+            return "right_panel_add"
+        }
+        if group.row_gain {
+            return if count == 2 { "scaled_norm_grad_add" } else { "row_gain" }
+        }
+        let start = first + group.skip
+        let length = count - group.skip
+        let plan = self.state_.program
+        let d = plan.calls[start + length - 1]
+        var name: StaticString = "element"
+        if length == 3 && plan.calls[start].op == l.op_adam_first {
+            name = "adamw"
+        } else if length > 1 {
+            let op = plan.calls[start].op
+            if op == l.op_mm {
+                return if length == 4 { "residual_panel" } else { "bias_panel" }
+            }
+            if op == l.op_norm {
+                return if group.saved { "saved_affine_norm" } else { "affine_norm" }
+            }
+            if op == l.op_norm_grad {
+                return "norm_grad_add"
+            }
+            if d.op == l.op_add && (
+                (op == l.op_sum_rows && column_groups(plan.calls[start])) || (
+                    op == l.op_multiply && plan.calls[start + 1].op == l.op_sum_rows
+                )
+            ) {
+                return "reduce_columns_add"
+            }
+            if d.op == l.op_gelu {
+                return if group.saved { "saved_bias_gelu" } else { "bias_gelu" }
+            }
+            if op == l.op_multiply && d.op == l.op_sum_rows {
+                return if column_groups(d) { "reduce_columns" } else { "sum_products" }
+            }
+            if op == l.op_multiply && length == 3 {
+                return "scale_bias"
+            }
+            if op == l.op_transpose {
+                if d.op == l.op_transpose {
+                    return "transposed_weight_panel"
+                }
+                if length == 3 {
+                    return "left_panel_add"
+                }
+                if panel_product(d) {
+                    return if self.groups_[start].left { "left_panel" } else { "right_panel" }
+                }
+                if self.groups_[start].left {
+                    return if large_product(d) { "left64_gemm" } else { "left32_gemm" }
+                }
+                return if large_product(d) { "right64_gemm" } else { "right32_gemm" }
+            }
+            name = if op == l.op_multiply || op ==
+                l.op_sum_rows { "fused_sum" } else { "fused_layout" }
+        } else if d.op == l.op_mm {
+            let m = d.size.rows
+            let k = d.source.cols
+            let n = d.size.cols
+            if panel_product(d) {
+                name = "dense_panel"
+            } else if row_product(d) {
+                let count = self.slots_[d.a].read(panel: row_panel(d)).count
+                name = if strip_product(d, count) { "strip_gemm" } else { "row_gemm" }
+            } else if large_product(d) {
+                name = "large_gemm"
+            } else if m % 32 == 0 && n % 32 == 16 && k % 32 == 0 {
+                name = "narrow_gemm"
+            } else if m % 32 == 16 && n % 32 == 0 && k % 32 == 0 {
+                name = "short_gemm"
+            } else if n >= 64 && m >= 32 && k >= 32 && k % 32 != 16 {
+                name = "wide_gemm"
+            } else {
+                name = "gemm"
+            }
+        } else if d.op == l.op_grouped {
+            if d.bias != 0 && d.arg == 64 && d.sequence >= 64 {
+                name = "decode64"
+            } else if causal_tiles(d, self.windows_) && self.zeros_[d.d] {
+                name = "causal64"
+            } else if use_flash(d, self.flash_, self.zeros_.span()) && packed_tiles(d) {
+                name = "packed64"
+            } else if d.bias == 0 && d.arg == 64 {
+                name = if d.factor == 3 { "triple64" } else { "online64" }
+            } else {
+                name = "gqa"
+            }
+        } else if d.op == l.op_group_vjp {
+            name = if use_flash(d, self.flash_, self.zeros_.span()) &&
+                self.bands_.streaming(d) { "packed_reverse" } else { "reverse_group" }
+        } else if d.op == l.op_group_reduce {
+            name = "collapse_heads"
+        } else if group.loss_stats {
+            name = if d.op == l.op_ce { "saved_loss" } else { "saved_loss_grad" }
+        } else if d.op == l.op_lookup {
+            name = "embedding_lookup"
+        } else if link_scatter(d) {
+            name = "linked_embedding"
+        } else if tiled_batches(d) {
+            name = "batched_gemm"
+        } else if d.op >= l.op_pack {
+            name = "tensor_point"
+        } else if d.op >= l.op_lookup {
+            name = "transformer"
+        } else if d.op >= l.op_adam_first {
+            name = "update"
+        } else if use_layout(d) {
+            name = "layout"
+        } else if !self.ordered_ && use_subgroup(d) {
+            name = if column_groups(d) { "reduce_columns" } else { "sum_axis" }
+        } else if d.op >= l.op_log_probs && d.op <= l.op_norm_grad {
+            name = "row_kernel"
+        }
+        return name
+    }
+    public mutating func upload_words(_ input: l.Value, _ tensor: l.Matrix) -> Result<(), l.Error> {
+        let i = self.state_.bind(input, tensor.size)?
+        let values = tensor.dense()
+        self.bands_.bind(i, input, values.span())
+        if self.tiled_ && tensor.size.count() >= 32 && (
+            tensor.size.cols == 1 || input.dtype == .int32
+        ) {
+            var all_zero = true
+            for x in values {
+                if core.bit_pattern32(x) != 0 {
+                    all_zero = false
+                    break
+                }
+            }
+            self.zeros_[i] = all_zero
+        }
+        if !core.copy_elements(self.slots_[i].write(), from: values.span()) {
+            return .err(.shape)
+        }
+        return .ok(())
+    }
+    public mutating func seed_cache(
+        _ index: Int, from source: borrowing MetalSession,
+        value: l.Value
+    ) -> Result<(), l.Error> {
+        let dest = self.state_.program.cache_slot(index, value.size)?
+        let origin = source.state_.read(value)?
+        let input = source.slots_[origin].read()
+        let target = self.slots_[dest].write()
+        return self.state_.seed(value, input, consume target)
+    }
+    public func download_words(_ output: l.Value) -> Result<l.Matrix, l.Error> {
+        let i = self.state_.read(output)?
+        return output.snapshot(self.slots_[i].read())
+    }
+    public mutating func advance(_ input: l.Value, _ output: l.Value) -> Result<(), l.Error> {
+        let pair = self.state_.move(input, output)?
+        self.zeros_[pair.0] = false
+        self.zeros_[pair.1] = false
+        if pair.0 == self.bands_.slot || pair.1 == self.bands_.slot {
+            self.bands_.first = [0; 16]
+            self.bands_.short = false
+        }
+        core.swap_at(self.slots_.mutable_span(), pair.0, pair.1)
+        return .ok(())
+    }
+    public mutating func run(_ mode: l.Mode) -> Result<(), l.Error> {
+        let end = self.state_.program.calls.count()
+        return self.execute(mode, end)
+    }
+    public mutating func run_prefix(through output: l.Value, mode: l.Mode) -> Result<(), l.Error> {
+        let end = self.state_.prefix_end(output)?
+        return self.execute(mode, end)
+    }
+    mutating func execute(_ mode: l.Mode, _ count: Int) -> Result<(), l.Error> {
+        self.state_.begin()?
+        var first = 0
+        while first < count {
+            let end = if mode == .replay { count } else { first + self.length(first, count) }
+            let _ = self.submit(first, end, timed: false)?
+            first = end
+        }
+        if count == self.state_.program.calls.count() {
+            self.state_.finish()
+        } else {
+            self.state_.finish_prefix(count)
+        }
+        return .ok(())
+    }
+    mutating func submit(_ first: Int, _ end: Int, timed: Bool)
+        -> Result<Optional<gpu.SubmissionTiming>, l.Error> {
+        let commands = self.state_.program.calls
+        let work = self.device_.submit { [
+            slots = inout self.slots_,
+            calls = borrow commands,
+            groups = borrow self.groups_,
+            ordered = self.ordered_,
+            windows = self.windows_,
+            flash = self.flash_,
+            zeros = borrow self.zeros_,
+            bands = borrow self.bands_,
+            metadata = borrow self.metadata_,
+            first = first,
+            end = end
+        ] batch in
+            var i = first
+            while i < end {
+                let call = calls.pointee[i]
+                let group = groups.pointee[i]
+                let length = group.span(
+                    end - i,
+                    call,
+                    bands.pointee,
+                    flash,
+                    zeros.pointee.span()
+                )
+                if length > 1 {
+                    if length == qkv_calls {
+                        encode_qkv(
+                            &batch,
+                            calls.pointee[i + 2],
+                            calls.pointee[i + 5],
+                            calls.pointee[i + 8],
+                            slots.pointee.mutable_span()
+                        )
+                    } else if call.op == l.op_group_vjp {
+                        encode_direct_gradients(
+                            &batch,
+                            call,
+                            calls.pointee[i + 1].out,
+                            calls.pointee[i + 2].out,
+                            calls.pointee[i + 3].out,
+                            slots.pointee.mutable_span()
+                        )
+                    } else if (group.saved || group.gradients) && length == group.length {
+                        let last = i + length - 1
+                        let delayed = group.gradients && group.skip == 2
+                        let first_output = if delayed {
+                            last
+                        } else if group.saved && length == 5 { i } else { i + 1 }
+                        encode_dual(
+                            &batch,
+                            calls.pointee[first_output],
+                            calls.pointee[if delayed { last -
+                                    1 } else { last }],
+                            slots.pointee.mutable_span(),
+                            gradients: group.gradients
+                        )
+                    } else if length == 3 && call.op == l.op_adam_first {
+                        encode_adamw(
+                            &batch,
+                            call,
+                            calls.pointee[i + 1],
+                            calls.pointee[i + 2],
+                            slots.pointee.mutable_span()
+                        )
+                    } else {
+                        let start = i + group.skip
+                        encode_pair(
+                            &batch,
+                            calls.pointee[start],
+                            calls.pointee[start + 1],
+                            calls.pointee[i + length -
+                                    1],
+                            groups.pointee[start],
+                            slots.pointee.mutable_span()
+                        )
+                    }
+                    i += length
+                    continue
+                }
+                i += 1
+                let causal = causal_tiles(call, windows) && zeros.pointee[call.d]
+                encode(
+                    &batch,
+                    call,
+                    group,
+                    slots.pointee.mutable_span(),
+                    ordered,
+                    causal,
+                    use_flash(call, flash, zeros.pointee.span()),
+                    bands.pointee,
+                    metadata.pointee.read()
+                )
+            }
+        }
+
+        if timed {
+            guard case .ok(let timing) = gpu.wait_profiled(consume work) else {
+                return .err(.device)
+            }
+            return .ok(timing)
+        }
+        if case .err(_) = gpu.wait(consume work) {
+            return .err(.device)
+        }
+        return .ok(.none)
+    }
+    func length(_ i: Int, _ count: Int) -> Int {
+        return self.groups_[i].span(
+            count - i,
+            self.state_.program.calls[i],
+            self.bands_,
+            self.flash_,
+            self.zeros_.span()
+        )
+    }
+    public mutating func profile(_ mode: l.Mode, through: Optional<l.Value> = .none)
+        -> Result<l.Profile, l.Error> uses system.Clock {
+        let plan = self.state_.program
+        let count = if let stop = through {
+            self.state_.prefix_end(stop)?
+        } else { plan.calls.count() }
+        self.state_.begin()?
+        let workspace = self.workspace_bytes()
+        var dispatches = 0
+        var cursor = 0
+        while cursor < count {
+            cursor += self.length(cursor, count)
+            dispatches += 1
+        }
+        var recorder = l.Recorder.begin(capacity: if mode == .replay { 1 } else { dispatches })?
+        var first = 0
+        while first < count {
+            let length = self.length(first, count)
+            let end = if mode == .replay { count } else { first + length }
+            let start = l.profile_clock()?
+            let device = self.submit(first, end, timed: true)?
+            let stop = l.profile_clock()?
+            var us: Optional<f64> = .none
+            if let window = device {
+                us = .some(window.elapsed_seconds() * 1000000.0)
+            }
+            if mode == .replay && dispatches > 1 {
+                recorder.batch("replay", from: start, to: stop, device_us: us)
+            } else {
+                let fold = if length > 1 { plan.calls[first].op } else { 0 }
+                recorder.record(
+                    plan.calls[end - 1],
+                    index: end - 1,
+                    kernel: self.kernel(first, length),
+                    folded: fold, from: start,
+                    to: stop,
+                    device_us: us
+                )
+            }
+            first = end
+        }
+        let end = l.profile_clock()?
+        self.state_.finish_prefix(count)
+        return .ok(
+            recorder.finish(
+                plan,
+                "metal",
+                mode,
+                calls: count,
+                dispatches: dispatches,
+                workspace: workspace,
+                end: end
+            )
+        )
+    }
+}

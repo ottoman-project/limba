@@ -1,0 +1,350 @@
+import core
+import text
+import limba as l
+
+public func copy_bytes(_ bytes: ReadSpan<u8>) -> core.Array<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count)
+    for b in bytes {
+        out.append(b)
+    }
+    return core.freeze(consume out)
+}
+
+func space(_ c: u8) -> Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+public struct Json {
+    public let bytes: core.Array<u8>
+    public var i: Int = 0
+    public func peek() -> u8 {
+        if self.i >= self.bytes.count() {
+            return 0
+        }
+        return self.bytes[self.i]
+    }
+    public mutating func take(_ c: u8) -> Bool {
+        if self.peek() != c {
+            return false
+        }
+        self.i += 1
+        return true
+    }
+    public mutating func ws() {
+        while space(self.peek()) {
+            self.i += 1
+        }
+    }
+    public mutating func hex() -> Result<Int, l.Error> {
+        var value = 0
+        for _ in 0..<4 {
+            let c = Int(self.peek())
+            self.i += 1
+            value *= 16
+            if c >= 48 && c <= 57 {
+                value += c - 48
+            } else if c >= 65 && c <= 70 {
+                value += c - 55
+            } else if c >= 97 && c <= 102 {
+                value += c - 87
+            } else {
+                return .err(.invalid_data)
+            }
+        }
+        return .ok(value)
+    }
+    public mutating func string() -> Result<core.Array<u8>, l.Error> {
+        self.ws()
+        if !self.take(34) {
+            return .err(.invalid_data)
+        }
+        var result = core.buffer<u8>(capacity: 32)
+        while !self.take(34) {
+            let c = self.peek()
+            if c < 32 {
+                return .err(.invalid_data)
+            }
+            self.i += 1
+            if c != 92 {
+                result.append(c)
+                continue
+            }
+            let e = self.peek()
+            self.i += 1
+            if e == 34 || e == 47 || e == 92 {
+                result.append(e)
+            } else if e == 98 {
+                result.append(8)
+            } else if e == 102 {
+                result.append(12)
+            } else if e == 110 {
+                result.append(10)
+            } else if e == 114 {
+                result.append(13)
+            } else if e == 116 {
+                result.append(9)
+            } else if e == 117 {
+                var x = self.hex()?
+                if x >= 55296 && x <= 56319 {
+                    if !self.take(92) || !self.take(117) {
+                        return .err(.invalid_data)
+                    }
+                    let low = self.hex()?
+                    if low < 56320 || low > 57343 {
+                        return .err(.invalid_data)
+                    }
+                    x = 65536 + (x - 55296) * 1024 + low - 56320
+                } else if x >= 56320 && x <= 57343 {
+                    return .err(.invalid_data)
+                }
+                if x < 128 {
+                    result.append(u8(x))
+                    continue
+                }
+                if x < 2048 {
+                    result.append(u8(192 + x / 64))
+                } else {
+                    if x < 65536 {
+                        result.append(u8(224 + x / 4096))
+                    } else {
+                        result.append(u8(240 + x / 262144))
+                        result.append(u8(128 + x / 4096 % 64))
+                    }
+                    result.append(u8(128 + x / 64 % 64))
+                }
+                result.append(u8(128 + x % 64))
+            } else {
+                return .err(.invalid_data)
+            }
+        }
+        return .ok(core.freeze(consume result))
+    }
+    public mutating func digits() -> Bool {
+        let start = self.i
+        while self.peek() >= 48 && self.peek() <= 57 {
+            self.i += 1
+        }
+        return start < self.i
+    }
+    public mutating func skip(_ depth: Int) -> Result<(), l.Error> {
+        if depth > 64 {
+            return .err(.invalid_data)
+        }
+        self.ws()
+        let c = self.peek()
+        if c == 34 {
+            let _ = self.string()?
+        } else if c == 91 || c == 123 {
+            self.i += 1
+            self.ws()
+            if self.take(c + 2) {
+                return .ok(())
+            }
+            while true {
+                if c == 123 {
+                    let _ = self.string()?
+                    self.ws()
+                    if !self.take(58) {
+                        return .err(.invalid_data)
+                    }
+                }
+                self.skip(depth + 1)?
+                self.ws()
+                if self.take(c + 2) {
+                    break
+                }
+                if !self.take(44) {
+                    return .err(.invalid_data)
+                }
+            }
+        } else if c == 110 || c == 116 || c == 102 {
+            let word: StaticString = if c == 110 {
+                "null"
+            } else if c == 116 { "true" } else { "false" }
+            for byte in core.string_bytes(word) {
+                if !self.take(byte) {
+                    return .err(.invalid_data)
+                }
+            }
+        } else {
+            let _ = self.take(45)
+            if !self.take(48) && !self.digits() {
+                return .err(.invalid_data)
+            }
+            if self.take(46) && !self.digits() {
+                return .err(.invalid_data)
+            }
+            if self.take(69) || self.take(101) {
+                if !self.take(43) {
+                    let _ = self.take(45)
+                }
+                if !self.digits() {
+                    return .err(.invalid_data)
+                }
+            }
+        }
+        return .ok(())
+    }
+
+    public static func parse(_ bytes: core.Array<u8>) -> Result<Json, l.Error> {
+        if case .err(_) = text.validate(bytes.span()) {
+            return .err(.invalid_data)
+        }
+        var cursor = Json(bytes: bytes)
+        cursor.skip(0)?
+        cursor.ws()
+        if cursor.i != bytes.count() {
+            return .err(.invalid_data)
+        }
+        return .ok(Json(bytes: bytes))
+    }
+    public mutating func expect(_ byte: u8) -> Result<(), l.Error> {
+        self.ws()
+        if !self.take(byte) {
+            return .err(.invalid_data)
+        }
+        return .ok(())
+    }
+    public mutating func more(_ end: u8, first: Bool) -> Result<Bool, l.Error> {
+        self.ws()
+        if self.take(end) {
+            return .ok(false)
+        }
+        if !first {
+            self.expect(44)?
+        }
+        self.ws()
+        return .ok(true)
+    }
+    public mutating func key() -> Result<core.Array<u8>, l.Error> {
+        let k = self.string()?
+        self.expect(58)?
+        self.ws()
+        return .ok(k)
+    }
+    public mutating func number() -> Result<Int, l.Error> {
+        self.ws()
+        let start = self.i
+        if !self.digits() || self.peek() == 46 || self.peek() == 69 || self.peek() == 101 {
+            return .err(.invalid_data)
+        }
+        var n = 0
+        for j in start..<self.i {
+            let d = Int(self.bytes[j]) - 48
+            if n > (Int.max_value - d) / 10 {
+                return .err(.invalid_data)
+            }
+            n = n * 10 + d
+        }
+        return .ok(n)
+    }
+    public mutating func real() -> Result<f64, l.Error> {
+        self.ws()
+        let start = self.i
+        self.skip(0)?
+        let raw = self.bytes.span()
+        guard case .ok(let view) = text.validate(raw[start..<self.i]) else {
+            return .err(.invalid_data)
+        }
+        guard case .ok(let n) = text.parse_f64(view) else {
+            return .err(.invalid_data)
+        }
+        if !core.is_finite(n) {
+            return .err(.invalid_data)
+        }
+        return .ok(n)
+    }
+    public mutating func literal(_ s: StaticString) -> Result<(), l.Error> {
+        self.ws()
+        for c in core.string_bytes(s) {
+            if !self.take(c) {
+                return .err(.invalid_data)
+            }
+        }
+        return .ok(())
+    }
+    public func optional_field(_ name: StaticString) -> Result<Optional<Json>, l.Error> {
+        var it = self
+        it.expect(123)?
+        var first = true
+        var found: Optional<Json> = .none
+        while it.more(125, first: first)? {
+            first = false
+            let k = it.key()?
+            if same(k, name) {
+                if let _ = found {
+                    return .err(.duplicate)
+                }
+                found = .some(it)
+            }
+            it.skip(1)?
+        }
+        return .ok(found)
+    }
+    public func field(_ name: StaticString) -> Result<Json, l.Error> {
+        let found = self.optional_field(name)?
+        guard let value = found else {
+            return .err(.invalid_data)
+        }
+        return .ok(value)
+    }
+    public func int_field(_ name: StaticString) -> Result<Int, l.Error> {
+        var j = self.field(name)?
+        return j.number()
+    }
+    public func str_field(_ name: StaticString) -> Result<core.Array<u8>, l.Error> {
+        var j = self.field(name)?
+        return j.string()
+    }
+}
+public func same(_ a: core.Array<u8>, _ s: StaticString) -> Bool {
+    return core.bytes_equal(a.span(), core.string_bytes(s))
+}
+public func bytes(_ s: StaticString) -> core.Array<u8> {
+    return copy_bytes(core.string_bytes(s))
+}
+public func push(_ b: inout core.Buffer<u8>, _ s: ReadSpan<u8>) {
+    for x in s {
+        b.append(x)
+    }
+}
+public func append(_ b: inout core.Buffer<u8>, _ s: StaticString) {
+    push(&b, core.string_bytes(s))
+}
+public func decimal(_ b: inout core.Buffer<u8>, _ n: Int) {
+    if n >= 10 {
+        decimal(&b, n / 10)
+    }
+    b.append(u8(n % 10 + 48))
+}
+public func quote(_ b: inout core.Buffer<u8>, _ s: core.Array<u8>) -> Result<(), l.Error> {
+    b.append(34)
+    for x in s {
+        if x < 32 {
+            return .err(.invalid_data)
+        }
+        if x == 34 || x == 92 {
+            b.append(92)
+        }
+        b.append(x)
+    }
+    b.append(34)
+    return .ok(())
+}
+
+public func json_text(_ out: inout core.Buffer<u8>, _ bytes: core.Array<u8>) {
+    let hex = core.string_bytes("0123456789abcdef")
+    out.append(34)
+    for ch in bytes {
+        if ch < 32 {
+            append(&out, "\\u00")
+            out.append(hex[Int(ch) / 16])
+            out.append(hex[Int(ch) % 16])
+        } else {
+            if ch == 34 || ch == 92 {
+                out.append(92)
+            }
+            out.append(ch)
+        }
+    }
+    out.append(34)
+}

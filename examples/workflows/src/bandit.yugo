@@ -1,0 +1,131 @@
+import core
+import math
+import io
+import limba as l
+import limba_cpu as cpu
+import limba_nn as nn
+import limba_rl as rl
+import limba_train as train
+
+struct Bandit: rl.Environment {
+    mutating func reset(_ key: inout l.Key) -> Int {
+        return 0
+    }
+    mutating func step(_ action: Int) -> Result<rl.Transition, l.Error> {
+        if action < 0 || action > 1 {
+            return .err(.invalid_data)
+        }
+        return .ok(
+            rl.Transition(
+                observation: 0,
+                reward: f32(action),
+                terminated: true,
+                truncated: false
+            )
+        )
+    }
+}
+
+struct RolloutData {
+    let actions: l.Indices
+    let returns: l.Matrix
+    let old: l.Matrix
+    let advantage: l.Matrix
+}
+struct ActorCritic: nn.TrainableModel {
+    typealias Input = RolloutData
+    typealias Output = (l.Matrix, l.Matrix)
+    let policy: l.Value
+    let baseline: l.Value
+    let batch: rl.Rollout
+    let loss: l.Value
+    func objective() -> l.Value {
+        return self.loss
+    }
+    func outputs() -> core.Array<l.Value> {
+        return core.array_from<l.Value, 3>([self.policy, self.baseline, self.loss])
+    }
+    func feed<S: l.Session>(_ s: inout S, _ data: borrowing RolloutData) -> Result<(), l.Error> {
+        s.upload_indices(self.batch.actions, data.actions)?
+        s.upload(self.batch.returns, data.returns)?
+        s.upload(self.batch.old_logp, data.old)?
+        return s.upload(self.batch.advantage, data.advantage)
+    }
+    func read<S: l.Session>(_ s: borrowing S) -> Result<(l.Matrix, l.Matrix), l.Error> {
+        return .ok((s.download(self.policy)?, s.download(self.baseline)?))
+    }
+}
+
+@test func bandit() -> Result<(), l.Error> {
+    let count = 16
+    var registry = nn.Registry.create(seed: 67)
+    let actor = registry.parameter(
+        nn.Path.root("policy"),
+        l.shape([2])?,
+        initializer: .zeros
+    )?
+    let critic_ref = registry.parameter(
+        nn.Path.root("baseline"),
+        l.scalar(),
+        initializer: .zeros
+    )?
+    var graph = nn.Graph.create(registry)?
+    let policy = graph.value(actor)?
+    let value = graph.value(critic_ref)?
+    let logits = graph.tape.expand(policy, l.shape([count, 1, 2])?)?
+    let values = graph.tape.expand(value, l.shape([count, 1])?)?
+    let batch = rl.rollout(&graph.tape, logits.size)?
+    let loss = rl.ppo(&graph.tape, logits: logits, values: values, batch: batch)?
+    let model = ActorCritic(policy: policy, baseline: value, batch: batch, loss: loss)
+    let definition = nn.ModelGraph<ActorCritic>(graph: consume graph, model: model)
+    let config = train.TrainConfig(
+        limit: 48,
+        schedule: train.Schedule(peak: 0.08),
+        optimizer: train.AdamWConfig(decay: 0)
+    )
+    var run = train.prepare(consume definition, cpu.Cpu(), config: config, identity: 67)?
+    var task = FullBatch(rows: count)
+    var env = Bandit()
+    var rng = l.Key(state: 67)
+    for _ in 0..<16 {
+        let (scores, critic) = model.read(run.session)?
+        let v = critic.get(0, 0)?
+        let chance = 1.0 / (1.0 + math.exp(scores.get(0, 0)? - scores.get(0, 1)?))
+        var choices = core.buffer_zeroed<i32>(count: count)
+        var old = core.buffer<f32>(capacity: count)
+        var rewards = core.buffer<f32>(capacity: count)
+        var records = core.buffer<rl.Sample>(capacity: count)
+        for i in 0..<count {
+            let _ = env.reset(&rng)
+            let action = if rng.uniform() < chance { 1 } else { 0 }
+            let result = env.step(action)?
+            choices[i] = i32(action)
+            old.append(math.log(if action == 1 { chance } else { 1 - chance }))
+            rewards.append(result.reward)
+            records.append(
+                rl.Sample(
+                    reward: result.reward,
+                    value: v,
+                    next_value: 0,
+                    terminated: result.terminated,
+                    truncated: result.truncated
+                )
+            )
+        }
+        let data = RolloutData(
+            actions: l.Indices.from(batch.actions.size, consume choices)?,
+            returns: l.Matrix.from(values.size, consume rewards)?,
+            old: l.Matrix.from(values.size, consume old)?,
+            advantage: rl.advantages(records.span(), gamma: 0.99, lambda: 0.95)?
+        )
+        model.feed(&run.session, data)?
+        for _ in 0..<3 {
+            let _ = run.step(&task)?
+        }
+    }
+    let (scores, _) = model.read(run.session)?
+    let probability = 1.0 / (1.0 + math.exp(scores.get(0, 0)? - scores.get(0, 1)?))
+    print("PPO rewarding action probability 0.5 -> \(probability)")
+    assert(probability > 0.9)
+    return .ok(())
+}

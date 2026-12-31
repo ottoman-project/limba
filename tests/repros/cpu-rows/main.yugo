@@ -1,0 +1,197 @@
+import core
+import io
+import math
+import simd
+import sync
+import system
+
+func microseconds() -> f64 uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let t):
+            return f64(t.seconds) * 1e6 + f64(t.nanoseconds) * 0.001
+        case .err(_):
+            return -1
+    }
+}
+
+func exponentials(_ x: ReadSpan<f32>, _ y: WriteSpan<f32>, _ guarded: Bool) {
+    var i = 0
+    while i + 4 <= x.count {
+        let v = simd.load<f32, 4>(x, at: i)
+        let z = if guarded { exp4(v) } else { math.exp(v) }
+        simd.store(z, into: inout y[i..<i + 4], at: 0)
+        i += 4
+    }
+    for j in i..<x.count {
+        y[j] = math.exp(x[j])
+    }
+}
+
+func fill(_ chunk: WriteSpan<f32>, _ start: Int, _ bias: f32) {
+    for i in 0..<chunk.count {
+        chunk[i] = f32(start + i) + bias
+    }
+}
+
+func check_edges() {
+    let inf = core.f32_from_bits(0x7f800000)
+    let nan = core.f32_from_bits(0x7fc00000)
+    let groups: [Float4; 4] = [
+        [-86, -0.0, 0.0, 86],
+        [-87, -100, -104, 89],
+        [nan, 0.5, 1, -1],
+        [-inf, inf, -0.5, 2]
+    ]
+    for x in groups {
+        let actual = exp4(x)
+        for i in 0..<4 {
+            let expected = math.exp(x.lanes[i])
+            if expected != expected {
+                assert(actual.lanes[i] != actual.lanes[i])
+            } else {
+                assert(actual.lanes[i] == expected)
+            }
+        }
+    }
+}
+
+func check_chunks(_ pool: borrowing RowPool) {
+    for length in [0, 1, 7, 33, 65, 131] {
+        for grain in [1, 5, 32, 144] {
+            for reverse in [false, true] {
+                var values = core.buffer_zeroed<f32>(count: length + 2)
+                let dst = values.mutable_span()
+                let window = inout dst[1..<length + 1]
+                write_chunks(
+                    pool,
+                    consume window,
+                    grain: grain,
+                    reverse: reverse,
+                    { [p = borrow pool] (chunk: WriteSpan<f32>, start: Int, worker: Int) -> () in
+                        write_chunks(
+                            p.pointee,
+                            consume chunk,
+                            grain: 3,
+                            reverse: true,
+                            { [start] (piece: WriteSpan<f32>, offset: Int, lane: Int) -> () in
+                                for i in 0..<piece.count {
+                                    piece[i] += f32(1 + start + offset + i)
+                                }
+                                return ()
+                            }
+                        )
+                        return ()
+                    }
+                )
+                assert(values[0] == 0 && values[length + 1] == 0)
+                for i in 1..<length + 1 {
+                    assert(values[i] == f32(i))
+                }
+            }
+        }
+    }
+}
+
+func main() -> Int {
+    check_edges()
+    let n = 65536
+    let part = n / 4
+    let pool = sync.thread_pool(threads: 4)
+    let passive = RowPool.create(4, active_wait: false)
+    let active = RowPool.create(4, active_wait: true)
+    check_chunks(.serial)
+    check_chunks(passive)
+    let delay = sync.atomic(u32(0))
+    for _ in 0..<4 {
+        sync.wait(delay, expected: 0, timeout_nanoseconds: 1000000)
+        let other = core.scoped_spawn(
+            { [p = borrow active] consuming () -> () in
+                check_chunks(p.pointee)
+                return ()
+            }
+        )
+        check_chunks(active)
+        core.join_scoped(consume other)
+    }
+    var scratch = core.buffer<sync.Lock<core.Buffer<f32>>>(capacity: 4)
+    for _ in 0..<4 {
+        scratch.append(sync.lock(core.buffer_zeroed<f32>(count: part)))
+    }
+    var x = core.buffer_zeroed<f32>(count: n)
+    var y = core.buffer_zeroed<f32>(count: n)
+    for i in 0..<n {
+        x[i] = f32((i * 31) % 22001 - 11000) / 128.0
+    }
+    for round in 0..<8 {
+        for j in 0..<6 {
+            let kind = if round % 2 == 0 { j } else { 5 - j }
+            let begin = microseconds()
+            for step in 0..<64 {
+                let bias = f32(step)
+                if kind == 0 {
+                    sync.parallel_for(
+                        y.mutable_span(),
+                        grain: part,
+                        threads: 4,
+                        { [bias] (chunk: WriteSpan<f32>, first: Int)
+                                -> () in
+                            fill(consume chunk, first, bias)
+                        }
+                    )
+                } else if kind == 1 {
+                    pool.parallel_for(
+                        count: 4,
+                        grain: 1,
+                        { [parts = borrow scratch, part, bias] (
+                            first: Int,
+                            last: Int,
+                            worker: Int
+                        ) -> () in
+                            for block in first..<last {
+                                parts.pointee.at(block).pointee.with { [block, part, bias] buf in
+                                    fill(buf.mutable_span(), block * part, bias)
+                                }
+                            }
+                        }
+                    )
+                    for block in 0..<4 {
+                        let from = block * part
+                        let data = scratch[block].value_mut()
+                        let dst = y.mutable_span()
+                        let ok = core.copy_elements(
+                            inout dst[from..<from + part], from: data.pointee.span()
+                        )
+                        assert(ok)
+                    }
+                } else if kind >= 4 {
+                    let rows = if kind == 4 { borrow passive } else { borrow active }
+                    write_chunks(
+                        rows.pointee,
+                        y.mutable_span(),
+                        grain: part,
+                        reverse: false,
+                        { [bias] (chunk: WriteSpan<f32>, first: Int, worker: Int) -> () in
+                            fill(consume chunk, first, bias)
+                            return ()
+                        }
+                    )
+                } else {
+                    x[0] = bias / 128
+                    exponentials(x.span(), y.mutable_span(), kind == 3)
+                }
+            }
+            let elapsed = microseconds() - begin
+            if begin < 0 || elapsed <= 0 {
+                return 1
+            }
+            for i in 0..<n {
+                let expected = if kind < 2 || kind >= 4 { f32(i) + 63 } else { math.exp(x[i]) }
+                assert(y[i] == expected)
+            }
+            if round > 0 {
+                print("variant \(kind) us \(elapsed / 64)")
+            }
+        }
+    }
+    return 0
+}

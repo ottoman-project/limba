@@ -1,0 +1,88 @@
+import core
+import limba as l
+import limba_data as data
+import limba_text as tokens
+
+func bytes(_ s: StaticString) -> core.Array<u8> {
+    return data.copy_bytes(core.string_bytes(s))
+}
+
+@test func utf8_and_json_records() -> Result<(), l.Error> {
+    let json = data.JsonlSource(body: bytes("answer"), prompt: bytes("ask"))
+    let r = json.parse(
+        bytes(
+            "{\"extra\":[1.2e-2, true, null, {\"z\":false}],\"ask\":\"Q\\n\\\"\",\"answer\":\"\\u03bb\\ud83d\\ude00\"}"
+        ),
+        at: 4
+    )?
+    assert(r.prompt == bytes("Q\n\"") && r.body == bytes("λ😀") && r.line == 4)
+    for bad in [
+        bytes("{}"),
+        bytes("{\"ask\":\"x\",\"answer\":\"\\udc00\"}"),
+        bytes("{\"ask\":\"a\",\"answer\":\"b\"}x"),
+        bytes("{\"ask\":\"a\",\"answer\":123}"),
+        bytes("{\"ask\":\"a\",\"answer\":\"b\",\"value\":[1,]}")
+    ] {
+        if case .ok(_) = json.parse(bad, at: 1) {
+            return .err(.invalid_data)
+        }
+    }
+    return .ok(())
+}
+
+@test func merge_order_and_round_trip() -> Result<(), l.Error> {
+    var sample = tokens.BpeSample.create(limit: 64)?
+    sample.append(core.string_bytes("baba"))
+    sample.append(core.string_bytes("abab"))
+    let bpe = sample.train(vocabulary: 257)?
+    assert(bpe.merges[0] == 97 && bpe.merges[1] == 98)
+    let value = bytes("abλ🙂baab")
+    let ids = bpe.encode(value.span())?
+    assert(ids.dense()[0] == 256)
+    let restored = bpe.decode(ids)?
+    assert(restored == value)
+    let table = core.array_from<i32, 2>([0, 256])
+    if case .ok(_) = tokens.Bpe.from_merges(table.span()) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func prompt_mask_and_padding() -> Result<(), l.Error> {
+    var batch = tokens.PackedBatch.create(sequence: 6, batch: 2)?
+    let ids = core.array_from<u16, 4>([7, 1, 2, 8])
+    batch.segment(ids.span(), prompt: 1)?
+    batch.segment(ids.span())?
+    batch.pad(to: 2)?
+    let rows = batch.rows()
+    assert(!rows[0].supervise && rows[1].target == 2 && rows[2].target == 8)
+    assert(rows[3].position == 0 && rows[6].position == -1 && batch.valid() == 5)
+    return .ok(())
+}
+
+@test func exact_supervision_keeps_prompts_and_context() -> Result<(), l.Error> {
+    var batch = tokens.PackedBatch.create(sequence: 6, batch: 2)?
+    let ids = core.array_from<u16, 4>([7, 1, 2, 8])
+    batch.segment(ids.span(), prompt: 1)?
+    batch.segment(ids.span(), prompt: 1)?
+    batch.pad(to: 2)?
+    batch.limit_supervision(to: 3)?
+    assert(batch.valid() == 3)
+    for i in 0..<12 {
+        let row = batch.rows()[i]
+        assert(row.supervise == (i == 1 || i == 2 || i == 4))
+        if i < 6 {
+            assert(
+                row.position == i % 3 && row.input == u32(ids[i % 3]) && row.target == u32(
+                    ids[i % 3 + 1]
+                )
+            )
+        } else {
+            assert(row.position == -1)
+        }
+    }
+    if case .ok(_) = batch.limit_supervision(to: 4) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}

@@ -1,0 +1,71 @@
+import core
+import limba as l
+
+public func rms_logit_lens(
+    _ t: inout l.Tape,
+    _ residual: l.Value,
+    _ gain: l.Value,
+    _ output: l.Value,
+    epsilon: f32,
+    position: Int
+) -> Result<l.Value, l.Error> {
+    if residual.size.rank != 3 || output.size.rank != 2 || output.size.cols != residual.size.cols ||
+        position < 0 || position >= residual.size.dim(1)? {
+        return .err(.shape)
+    }
+    let row = t.narrow(residual, 1, start: position, count: 1)?
+    let norm = t.rms_norm(row, gain, epsilon: epsilon)?
+    return t.vector_product(norm, output)
+}
+
+public struct LensRow {
+    public let layer: Int
+    public let top: Int
+    public let top_logit: f32
+    public let positive_rank: Int
+    public let positive_logit: f32
+    public let negative_rank: Int
+    public let negative_logit: f32
+
+    // Ranks start at one. Zero marks an omitted contrast target. Lower token IDs
+    // win ties.
+    public static func score(_ logits: l.Matrix, layer: Int, positive: Int, negative: Int = -1)
+        -> Result<LensRow, l.Error> {
+        if layer < 0 || logits.size.rows != 1 || positive < 0 || negative < -1 || positive ==
+            negative || positive >= logits.size.cols || negative >= logits.size.cols {
+            return .err(.invalid_data)
+        }
+        let scores = logits.dense()
+        let a = scores[positive]
+        let b: f32 = if negative >= 0 { scores[negative] } else { 0 }
+        var top = 0
+        var p = 1
+        var q = if negative >= 0 { 1 } else { 0 }
+        for i in 0..<scores.count() {
+            let x = scores[i]
+            if !core.is_finite(x) {
+                return .err(.invalid_data)
+            }
+            if x > scores[top] {
+                top = i
+            }
+            if x > a || (x == a && i < positive) {
+                p += 1
+            }
+            if negative >= 0 && (x > b || (x == b && i < negative)) {
+                q += 1
+            }
+        }
+        return .ok(
+            LensRow(
+                layer: layer,
+                top: top,
+                top_logit: scores[top],
+                positive_rank: p,
+                positive_logit: a,
+                negative_rank: q,
+                negative_logit: b
+            )
+        )
+    }
+}

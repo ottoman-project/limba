@@ -1,0 +1,77 @@
+import core
+import limba as l
+import limba_sae as sae
+
+@test func interp_sae_row_edits_preserve_residual() -> Result<(), l.Error> {
+    let x = l.Matrix.of(l.shape([1, 2, 2])?, [10, 20, 30, 40])?
+    let z = l.Matrix.of(l.matrix_shape(2, 2), [3, 0, 5, 1])?
+    let d = l.Matrix.of(l.matrix_shape(2, 2), [0, 1, 1, 0])?
+    let removed = sae.intervene(x, z, d, feature: 0, scale: 0, position: 1)?
+    verify_close(removed, l.Matrix.of(x.size, [10, 20, 30, 35])?)?
+    let added = sae.intervene(x, z, d, feature: 1, scale: 1, add: -2, position: 0)?
+    verify_close(added, l.Matrix.of(x.size, [8, 20, 30, 40])?)?
+    verify_close(x, sae.intervene(x, z, d, feature: 1, scale: 1)?)?
+    verify_close(
+        sae.intervene(x, z, d, feature: 0, scale: 2)?,
+        l.Matrix.of(x.size, [10, 23, 30, 45])?
+    )?
+    if case .ok(_) = sae.intervene(x, z, d, feature: 0, scale: 0, position: 2) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = sae.intervene(x, z, d, feature: 2, scale: 0) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = sae.intervene(x, z, d, feature: 0, scale: core.f32_from_bits(0x7f800000)) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func interp_sae_streaming_statistics() -> Result<(), l.Error> {
+    var profile = sae.Profile.create(width: 2, features: 3, top: 2)?
+    let a = sae.Location(shard: 0, position: 0, token: 8)
+    let b = sae.Location(shard: 0, position: 1, token: 9)
+    let c = sae.Location(shard: 1, position: 0, token: 10)
+    let x = l.Matrix.of(l.matrix_shape(2, 2), [1, 0, 2, 0])?
+    let z = l.Matrix.of(l.matrix_shape(2, 3), [4, 0, 0, 4, 3, 0])?
+    let y = l.Matrix.of(x.size, [0, 0, 2, 0])?
+    profile.update(x, z, y, locations: core.read_span([a, b]))?
+    let last = l.Matrix.of(x.size, [3, 0, 100, 200])?
+    let codes = l.Matrix.of(z.size, [5, 0, 0, 10, 10, 10])?
+    profile.update(last, codes, last, locations: core.read_span([c]))?
+    assert(profile.rows == 3 && profile.dead() == 1 && profile.active_per_row() == 4.0 / 3.0)
+    assert(profile.feature(0)?.fires == 3 && profile.feature(0)?.total == 13)
+    assert(profile.example(0, rank: 0)?.location.token == 10)
+    assert(profile.example(0, rank: 1)?.location.token == 8)
+    assert(profile.example(1, rank: 0)?.location.position == 1)
+    if case .ok(_) = profile.example(2, rank: 0) {
+        return .err(.invalid_data)
+    }
+    guard let score = profile.explained() else {
+        return .err(.invalid_data)
+    }
+    assert(score == 0.5 && profile.mse() == 1.0 / 6.0)
+    return .ok(())
+}
+
+@test func interp_sae_constant_data_and_bounds() -> Result<(), l.Error> {
+    if case .ok(_) = sae.Profile.create(width: 2, features: 5, top: 0) {
+        return .err(.invalid_data)
+    }
+    var profile = sae.Profile.create(width: 2, features: 3, top: 2)?
+    let a = sae.Location(shard: 0, position: 0, token: 8)
+    let x = l.full(l.matrix_shape(1, 2), 1)?
+    let z = l.full(l.matrix_shape(1, 3), 0)?
+    profile.update(x, z, x, locations: core.read_span([a]))?
+    assert(profile.rows == 1 && profile.mse() == 0 && profile.dead() == 3)
+    if let _ = profile.explained() {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = profile.update(x, x, x, locations: core.read_span([a])) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = profile.update(x, z, x, locations: core.read_span([a, a])) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}

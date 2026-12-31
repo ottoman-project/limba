@@ -1,0 +1,250 @@
+import core
+import io
+import system
+import limba as l
+import limba_io as codec
+import limba_data as data
+import limba_text as text
+
+public enum Task: core.Equatable {
+    case text
+    case continuation
+    case multiple_choice
+    case minimal_pair
+
+    public func name() -> StaticString {
+        switch self {
+            case .text:
+                return "text"
+            case .continuation:
+                return "continuation"
+            case .multiple_choice:
+                return "multiple_choice"
+            case .minimal_pair:
+                return "minimal_pair"
+        }
+    }
+}
+
+func label(_ json: codec.Json, _ key: StaticString) -> Result<core.Array<u8>, l.Error> {
+    if var field = json.optional_field(key)? {
+        let value = field.string()?
+        if value.count() == 0 {
+            return .err(.invalid_data)
+        }
+        return .ok(value)
+    }
+    return .ok(codec.bytes(""))
+}
+
+public struct Example {
+    public let id: core.Array<u8>
+    public let line: Int
+    public let task: Task
+    public let language: core.Array<u8>
+    public let category: core.Array<u8>
+    public let prompt: core.Array<u8>
+    public let candidates: core.Array<core.Array<u8>>
+    public let answer: Int
+
+    public static func parse(_ row: data.Record) -> Result<Example, l.Error> {
+        let json = codec.Json.parse(row.body)?
+        let id = json.str_field("id")?
+        let kind = json.str_field("task")?
+        var prompt = codec.bytes("")
+        if var prefix = json.optional_field("prompt")? {
+            prompt = prefix.string()?
+        }
+        var choices = core.buffer<core.Array<u8>>(capacity: 2)
+        var answer = -1
+        var task = Task.text
+        if codec.same(kind, "text") {
+            if prompt.count() != 0 {
+                return .err(.invalid_data)
+            }
+            choices.append(json.str_field("text")?)
+        } else if codec.same(kind, "continuation") {
+            task = .continuation
+            let _ = json.field("prompt")?
+            choices.append(json.str_field("continuation")?)
+        } else if codec.same(kind, "multiple_choice") {
+            task = .multiple_choice
+            let _ = json.field("prompt")?
+            var list = json.field("choices")?
+            list.expect(91)?
+            while list.more(93, first: choices.count() == 0)? {
+                choices.append(list.string()?)
+            }
+            answer = json.int_field("answer")?
+            if choices.count() < 2 || answer >= choices.count() {
+                return .err(.invalid_data)
+            }
+        } else if codec.same(kind, "minimal_pair") {
+            task = .minimal_pair
+            choices.append(json.str_field("good")?)
+            choices.append(json.str_field("bad")?)
+            answer = 0
+        } else {
+            return .err(.invalid_data)
+        }
+        if id.count() == 0 {
+            return .err(.invalid_data)
+        }
+        var seen = core.hash_set<core.Array<u8>>(capacity: choices.count())
+        for value in choices.span() {
+            if value.count() == 0 || !seen.insert(value) {
+                return .err(.invalid_data)
+            }
+        }
+        return .ok(
+            Example(
+                id: id,
+                line: row.line,
+                task: task,
+                language: label(json, "language")?,
+                category: label(json, "category")?,
+                prompt: prompt,
+                candidates: core.freeze(consume choices),
+                answer: answer
+            )
+        )
+    }
+}
+
+public enum Encoder {
+    case local(text.Bpe)
+    case external(text.HfTokenizer)
+
+    public func bos() -> Int {
+        switch self {
+            case .local(let bpe):
+                return bpe.vocabulary()
+            case .external(let tok):
+                return tok.bos
+        }
+    }
+    func encode(_ bytes: ReadSpan<u8>) -> Result<core.Array<i32>, l.Error> {
+        if bytes.count == 0 {
+            return .ok(core.freeze(core.buffer<i32>(capacity: 0)))
+        }
+        switch self {
+            case .local(let bpe):
+                return .ok(bpe.encode(bytes)?.dense())
+            case .external(let tok):
+                return tok.tokenize(bytes)
+        }
+    }
+}
+
+// ids[0] is BOS. The first scored pair has input ids[prompt].
+public struct Sequence {
+    public let ids: core.Array<u32>
+    public let prompt: Int
+    public let bytes: Int
+
+    public static func encode(
+        _ tokenizer: Encoder,
+        _ prompt: core.Array<u8>,
+        _ target: core.Array<u8>,
+        separate: Bool = false
+    ) -> Result<Sequence, l.Error> {
+        let prefix = tokenizer.encode(prompt.span())?
+        var value = core.buffer<u32>(capacity: prefix.count() + 1)
+        value.append(u32(tokenizer.bos()))
+        if separate || prefix.count() == 0 {
+            for token in prefix {
+                value.append(u32(token))
+            }
+            for token in tokenizer.encode(target.span())? {
+                value.append(u32(token))
+            }
+        } else {
+            var combined = core.copy_to_buffer(prompt)
+            codec.push(&combined, target.span())
+            let ids = tokenizer.encode(combined.span())?
+            for i in 0..<ids.count() {
+                if i < prefix.count() && ids[i] != prefix[i] {
+                    return .err(.invalid_data)
+                }
+                value.append(u32(ids[i]))
+            }
+        }
+        if value.count() <= prefix.count() + 1 {
+            return .err(.invalid_data)
+        }
+        return .ok(
+            Sequence(
+                ids: core.freeze(consume value),
+                prompt: prefix.count(),
+                bytes: target.count()
+            )
+        )
+    }
+}
+
+public struct DatasetReader {
+    var source: data.TextSource
+    public var fingerprint: u64 = 14695981039346656037
+    public var count: Int = 0
+
+    public static func open(_ path: core.Array<u8>) -> Result<DatasetReader, l.Error>
+        uses system.Files {
+        let source = data.TextSource.open(path.span(), separator: codec.bytes(""))?
+        return .ok(DatasetReader(source: consume source))
+    }
+
+    public mutating func next() -> Result<Optional<Example>, l.Error> {
+        guard case .ok(let record) = self.source.next() else {
+            io.eprint_line("Cannot read UTF-8 JSONL at line \(self.source.location()).")
+            return .err(.invalid_data)
+        }
+        guard let row = record else {
+            return .ok(.none)
+        }
+        guard case .ok(let item) = Example.parse(row) else {
+            io.eprint_line(
+                "Invalid evaluation record at line \(row.line). Check task, id, targets and answer."
+            )
+            return .err(.invalid_data)
+        }
+        self.fingerprint = data.fingerprint(
+            row.body.span(),
+            (self.fingerprint ^ u64(row.line)) &* 1099511628211
+        )
+        self.count += 1
+        return .ok(.some(item))
+    }
+
+    public static func validate(
+        _ path: core.Array<u8>,
+        _ tokenizer: Encoder,
+        separate: Bool = false
+    ) -> Result<u64, l.Error> uses system.Files {
+        var reader = DatasetReader.open(path)?
+        var ids = core.hash_set<core.Array<u8>>(capacity: 32)
+        while let row = reader.next()? {
+            if !ids.insert(row.id) {
+                io.eprint_line("Duplicate evaluation id at line \(row.line).")
+                return .err(.duplicate)
+            }
+            for i in 0..<row.candidates.count() {
+                if case .err(_) = Sequence.encode(
+                    tokenizer,
+                    row.prompt,
+                    row.candidates[i],
+                    separate: separate
+                ) {
+                    io.eprint_line(
+                        "Invalid token boundary at line \(row.line), candidate \(i). Check leading spaces or use --boundary separate."
+                    )
+                    return .err(.invalid_data)
+                }
+            }
+        }
+        if reader.count == 0 {
+            io.eprint_line("The evaluation dataset is empty.")
+            return .err(.invalid_data)
+        }
+        return .ok(reader.fingerprint)
+    }
+}

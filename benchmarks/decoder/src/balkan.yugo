@@ -1,0 +1,529 @@
+import core
+import io
+import math
+import system
+import limba as l
+import limba_metal as metal
+import limba_nn as nn
+import limba_models as models
+import limba_train as train
+import limba_interp as inspect
+
+func fingerprint(_ name: StaticString, _ reverse: Bool, _ a: l.Matrix) -> Result<(), l.Error> {
+    let x = a.dense()
+    let n = x.count()
+    var sum: f64 = 0
+    var squares: f64 = 0
+    for v in x {
+        sum += f64(v)
+        squares += f64(v) * f64(v)
+    }
+    if !core.is_finite(squares) {
+        return .err(.invalid_data)
+    }
+    let rms = core.sqrt(squares / f64(n))
+    print(
+        "check \(name) \(reverse) \(n) \(sum/f64(n)) \(rms) \(x[0]) \(x[n/7]) \(x[n/3]) \(x[n/2]) \(x[n-1])"
+    )
+    return .ok(())
+}
+
+func part(
+    _ name: StaticString,
+    _ t: inout l.Tape,
+    _ y: l.Value,
+    _ inputs: ReadSpan<l.Value>,
+    _ reverse: Bool,
+    indices: Optional<(l.Value, l.Indices)> = .none,
+    flash: Bool = true
+) -> Result<(), l.Error> uses system.Clock {
+    var result = core.buffer<l.Value>(capacity: inputs.count + 1)
+    result.append(y)
+    var seed: Optional<l.Value> = .none
+    if reverse {
+        let dy = t.input(y.size)?
+        seed = .some(dy)
+        let grad = t.vjp(y, seed: dy)?
+        for x in inputs {
+            result.append(grad.get(x)?)
+        }
+    }
+    var s = metal.Metal(flash: flash).prepare(t.plan(result.span())?)?
+    var key = l.Key(state: 67)
+    for x in inputs {
+        s.upload(x, key.matrix(x.size, scale: 0.5)?)?
+    }
+    if let dy = seed {
+        s.upload(dy, key.matrix(dy.size, scale: 0.5)?)?
+    }
+    if let pair = indices {
+        s.upload_indices(pair.0, pair.1)?
+    }
+    return time_part(name, reverse, &s, result.span())
+}
+
+func time_part(
+    _ name: StaticString,
+    _ reverse: Bool,
+    _ s: inout metal.MetalSession,
+    _ result: ReadSpan<l.Value>
+) -> Result<(), l.Error> uses system.Clock {
+    for i in 0..<12 {
+        let start = now()?
+        s.run(.replay)?
+        let ms = elapsed(start, now()?)
+        if i >= 3 {
+            print("time \(name) \(reverse) \(ms)")
+        }
+    }
+    for out in result {
+        fingerprint(name, reverse, s.download(out)?)?
+    }
+    return .ok(())
+}
+
+func projection(
+    _ name: StaticString,
+    _ rows: Int,
+    _ k: Int,
+    _ n: Int,
+    _ reverse: Bool,
+    tied: Bool = false
+) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(rows, k), trainable: reverse)?
+    if tied {
+        let w = t.input(l.matrix_shape(n, k), trainable: reverse)?
+        let y = if rows ==
+            1 { t.vector_product(x, w)? } else { t.mm(x, t.matrix_transpose(w)?)? }
+        return part(name, &t, y, core.read_span([x, w]), reverse)
+    }
+    let w = t.input(l.matrix_shape(k, n), trainable: reverse)?
+    let b = t.input(l.matrix_shape(1, n), trainable: reverse)?
+    let y = t.add(t.mm(x, w)?, b)?
+    return part(name, &t, y, core.read_span([x, w, b]), reverse)
+}
+
+func attention_part(
+    _ name: StaticString,
+    _ length: Int,
+    _ reverse: Bool,
+    packed: Bool = true,
+    flash: Bool = true,
+    cached: Bool = false
+) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let windows = if cached { 1 } else { 1024 / length }
+    let rows = if cached { 1 } else { length }
+    let q = t.input(l.shape([windows, rows, 256])?, trainable: reverse)?
+    let k = t.input(l.shape([windows, length, 256])?, trainable: reverse)?
+    let v = t.input(k.size, trainable: reverse)?
+    let ids = t.input(l.matrix_shape(windows, rows), dtype: .int32)?
+    var starts = core.buffer<i32>(capacity: windows * rows)
+    for i in 0..<windows * rows {
+        let start = if cached { length - 1 } else if packed { i % length / 37 * 37 } else { 0 }
+        starts.append(i32(start))
+    }
+    let y = t.projected_attention(q, k, v, starts: ids, head: 64, cached: cached)?
+    let bounds = l.Indices.from(ids.size, consume starts)?
+    return part(
+        name,
+        &t,
+        y,
+        core.read_span([q, k, v]),
+        reverse,
+        indices: .some((ids, bounds)),
+        flash: flash
+    )
+}
+
+func element_parts(_ reverse: Bool) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(1024, 256), trainable: reverse)?
+    let scale = t.input(l.matrix_shape(1, 256), trainable: reverse)?
+    let bias = t.input(scale.size, trainable: reverse)?
+    let norm = t.add(t.mul(t.unary(l.op_norm, x)?, scale)?, bias)?
+    part("layer_norm", &t, norm, core.read_span([x, scale, bias]), reverse)?
+    let z = t.input(l.matrix_shape(1024, 1024), trainable: reverse)?
+    let b = t.input(l.matrix_shape(1, 1024), trainable: reverse)?
+    let act = t.unary(l.op_gelu, t.add(z, b)?)?
+    part("bias_gelu", &t, act, core.read_span([z, b]), reverse)?
+    if !reverse {
+        let skip = t.input(x.size)?
+        let y = t.add(skip, x)?
+        part("residual", &t, y, core.read_span([skip, x]), false)?
+        let table = t.input(l.matrix_shape(4096, 256))?
+        let squared = t.sum(t.mul(table, table)?)?
+        part("squared_norm", &t, squared, core.read_span([table]), false)?
+    }
+    return .ok(())
+}
+
+func indexed_parts(_ reverse: Bool) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let ids = t.input(l.matrix_shape(4, 256), dtype: .int32)?
+    let w = t.input(l.matrix_shape(4096, 256), trainable: reverse)?
+    let embedding = t.lookup(w, ids)?
+    var tokens = core.buffer<i32>(capacity: 1024)
+    var labels = core.buffer<i32>(capacity: 1024)
+    for i in 0..<1024 {
+        tokens.append(i32(i * 53 % 701))
+        labels.append(i32(if i % 11 == 0 { -1 } else { i * 53 % 4096 }))
+    }
+    let index = l.Indices.from(ids.size, consume tokens)?
+    part(
+        "embedding",
+        &t,
+        embedding,
+        core.read_span([w]),
+        reverse,
+        indices: .some((ids, index))
+    )?
+    let logits = t.input(l.shape([4, 256, 4096])?, trainable: reverse)?
+    let ce = t.indexed_loss(logits, ids)?
+    let target = l.Indices.from(ids.size, consume labels)?
+    return part(
+        "cross_entropy",
+        &t,
+        ce,
+        core.read_span([logits]),
+        reverse,
+        indices: .some((ids, target))
+    )
+}
+
+func optimizer_part() -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let size = l.matrix_shape(4096, 256)
+    let w = t.input(size)?
+    let grad = t.input(size)?
+    let m = t.input(size)?
+    let v = t.input(size)?
+    let clip = t.input(l.scalar())?
+    let step = t.input(l.matrix_shape(1, 2))?
+    let (weight, first, second) = t.adam_step(
+        w,
+        gradient: grad,
+        first: m,
+        second: v,
+        scale: clip,
+        correction: step,
+        shrink: 1.0 - 0.0003 * 0.01
+    )?
+    var s = metal.Metal().prepare(t.plan(core.read_span([weight, first, second]))?)?
+    var key = l.Key(state: 67)
+    s.upload(w, key.matrix(size, scale: 0.5)?)?
+    s.upload(grad, key.matrix(size, scale: 0.5)?)?
+    s.upload(m, l.full(size, 0)?)?
+    s.upload(v, l.full(size, 0)?)?
+    s.upload(clip, l.full(clip.size, 1)?)?
+    for i in 1..<13 {
+        let start = now()?
+        let a = -0.0003 / f32(1.0 - math.pow(f64(0.9), f64(i)))
+        let b = 1.0 / f32(1.0 - math.pow(f64(0.999), f64(i)))
+        s.upload(step, l.Matrix.of(step.size, [a, b])?)?
+        s.run(.replay)?
+        s.advance(w, weight)?
+        s.advance(m, first)?
+        s.advance(v, second)?
+        let ms = elapsed(start, now()?)
+        if i > 3 {
+            print("time adamw false \(ms)")
+        }
+    }
+    for state in [w, m, v] {
+        fingerprint("adamw", false, s.download(state)?)?
+    }
+    return .ok(())
+}
+
+func product_batch(
+    _ name: StaticString,
+    _ rows: Int,
+    _ k: Int,
+    _ n: Int,
+    left: Bool = false,
+    right: Bool = false
+) -> Result<(), l.Error> uses system.Clock {
+    let count = if rows == 1 { 32 } else { 8 }
+    var t = l.Tape.create()
+    let a = t.input(if left { l.matrix_shape(k, rows) } else { l.matrix_shape(rows, k) })?
+    let b = t.input(if right { l.matrix_shape(n, k) } else { l.matrix_shape(k, n) })?
+    var outputs = core.buffer<l.Value>(capacity: count)
+    for _ in 0..<count {
+        let x = if left { t.matrix_transpose(a)? } else { a }
+        let w = if right { t.matrix_transpose(b)? } else { b }
+        outputs.append(t.mm(x, w)?)
+    }
+    var s = metal.Metal().prepare(t.plan(outputs.span())?)?
+    var key = l.Key(state: 67)
+    s.upload(a, key.matrix(a.size, scale: 0.5)?)?
+    s.upload(b, key.matrix(b.size, scale: 0.5)?)?
+    for i in 0..<12 {
+        let start = now()?
+        s.run(.replay)?
+        let ms = elapsed(start, now()?) / f64(count)
+        if i >= 3 {
+            print("time \(name) false \(ms)")
+        }
+    }
+    return fingerprint(name, false, s.download(outputs[count - 1])?)
+}
+
+func block_part(_ reverse: Bool) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    var registry = p.registry()
+    let block = models.TransformerBlock.create(
+        &registry,
+        nn.Path.layer(0),
+        models.BlockConfig(width: 256, heads: 4, hidden: 1024)
+    )?
+    let x = t.input(l.shape([4, 256, 256])?, trainable: reverse)?
+    let starts = t.input(l.matrix_shape(4, 256), dtype: .int32)?
+    var g = nn.Graph.attach(&t, &p, registry, mode: if reverse { .training } else { .inference })?
+    let y = block.forward(&g, x, .packed(starts))?
+    g.detach(&t, &p)
+    var outputs = core.buffer<l.Value>(capacity: p.items().count + 2)
+    outputs.append(y)
+    var seed: Optional<l.Value> = .none
+    if reverse {
+        let dy = t.input(y.size)?
+        seed = .some(dy)
+        let grad = t.vjp(y, seed: dy)?
+        outputs.append(grad.get(x)?)
+        for param in p.items() {
+            outputs.append(grad.get(param.value)?)
+        }
+    }
+    var s = metal.Metal(flash: true).prepare(t.plan(outputs.span())?)?
+    p.bind(&s)?
+    var key = l.Key(state: 67)
+    s.upload(x, key.matrix(x.size, scale: 0.5)?)?
+    if let dy = seed {
+        s.upload(dy, key.matrix(dy.size, scale: 0.5)?)?
+    }
+    let data = StoryInputs.make(starts.size, 1)?
+    s.upload_indices(starts, data.starts)?
+    return time_part("block", reverse, &s, outputs.span())
+}
+
+func balkan_parts() -> Result<(), l.Error> uses system.Clock {
+    for reverse in [false, true] {
+        indexed_parts(reverse)?
+        element_parts(reverse)?
+        projection("hidden", 1024, 256, 256, reverse)?
+        projection("up", 1024, 256, 1024, reverse)?
+        projection("down", 1024, 1024, 256, reverse)?
+        projection("vocab", 1024, 256, 4096, reverse, tied: true)?
+        attention_part("causal256", 256, reverse, packed: false)?
+        attention_part("stable256", 256, reverse, flash: false)?
+        attention_part("packed256", 256, reverse)?
+        attention_part("packed512", 512, reverse)?
+        attention_part("packed1024", 1024, reverse)?
+        block_part(reverse)?
+    }
+    projection("decode_hidden", 1, 256, 256, false)?
+    projection("decode_up", 1, 256, 1024, false)?
+    projection("decode_down", 1, 1024, 256, false)?
+    projection("decode_vocab", 1, 256, 4096, false, tied: true)?
+    attention_part("decode_kv", 128, false, cached: true)?
+    product_batch("mm_hidden", 1024, 256, 256)?
+    product_batch("mm_up", 1024, 256, 1024)?
+    product_batch("mm_down", 1024, 1024, 256)?
+    product_batch("mm_vocab", 1024, 256, 4096, right: true)?
+    product_batch("mm_dx", 1024, 1024, 256, right: true)?
+    product_batch("mm_dw", 256, 1024, 1024, left: true)?
+    product_batch("mm_decode", 1, 256, 256)?
+    return optimizer_part()
+}
+
+struct StoryInputs {
+    let tokens: l.Indices
+    let targets: l.Indices
+    let starts: l.Indices
+    let positions: l.Indices
+    let inverse: l.Matrix
+    static func make(_ size: l.Shape, _ step: Int) -> Result<StoryInputs, l.Error> {
+        var ids = core.buffer<i32>(capacity: size.count())
+        var labels = core.buffer<i32>(capacity: size.count())
+        var starts = core.buffer<i32>(capacity: size.count())
+        var pos = core.buffer<i32>(capacity: size.count())
+        var count = 0
+        for i in 0..<size.count() {
+            let j = i % size.cols
+            let span = 37 + 11 * (i / size.cols)
+            let offset = j % span
+            let valid = offset + 1 < span && j + 1 < size.cols
+            let x = (i * 53 + step * 211) % 3000
+            ids.append(i32(x))
+            labels.append(i32(if valid { (x + 53) % 3000 } else { -1 }))
+            starts.append(i32(j - offset))
+            pos.append(i32(offset))
+            if valid {
+                count += 1
+            }
+        }
+        return .ok(
+            StoryInputs(
+                tokens: l.Indices.from(size, consume ids)?,
+                targets: l.Indices.from(size, consume labels)?,
+                starts: l.Indices.from(size, consume starts)?,
+                positions: l.Indices.from(size, consume pos)?,
+                inverse: l.full(l.scalar(), 1.0 / f32(count))?
+            )
+        )
+    }
+    func bind(_ s: inout metal.MetalSession, _ net: models.PackedDecoder) -> Result<(), l.Error> {
+        s.upload_indices(net.decoder.input, self.tokens)?
+        s.upload_indices(net.decoder.positions, self.positions)?
+        s.upload_indices(net.mask, self.starts)?
+        s.upload_indices(net.labels, self.targets)?
+        return s.upload(net.inverse, self.inverse)
+    }
+}
+
+func story_model(
+    _ name: StaticString,
+    _ length: Int,
+    _ layers: Int,
+    _ iterations: Int,
+    training: Bool,
+    flash: Bool = true
+) -> Result<(), l.Error> uses system.Clock {
+    let c = models.Config(
+        vocabulary: 4096,
+        sequence: length,
+        width: 256,
+        heads: 4,
+        layers: layers,
+        batch: 1024 / length,
+        iterations: iterations
+    )
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    var hooks = inspect.Pass()
+    let net = models.packed_decoder(&t, &p, c, &hooks)?
+    let device = metal.Metal(flash: flash)
+    print("parameters \(name) \(p.count())")
+    if training {
+        let update = train.adamw(&t, p, net.loss, rate: 0.0003)?
+        var s = device.prepare(update.plan)?
+        update.initialize(&s, p)?
+        for i in 1..<13 {
+            let data = StoryInputs.make(net.decoder.input.size, i)?
+            let start = now()?
+            data.bind(&s, net)?
+            let loss = update.step(&s, i)?
+            let ms = elapsed(start, now()?)
+            print("step \(name) \(i) \(loss) \(ms)")
+        }
+        fingerprint(name, false, s.download(net.decoder.embedding)?)?
+    } else {
+        var s = device.prepare(t.plan(core.read_span([net.loss]))?)?
+        p.bind(&s)?
+        for i in 1..<13 {
+            let data = StoryInputs.make(net.decoder.input.size, i)?
+            let start = now()?
+            data.bind(&s, net)?
+            s.run(.replay)?
+            let loss = s.download(net.loss)?.get(0, 0)?
+            let ms = elapsed(start, now()?)
+            print("step \(name) \(i) \(loss) \(ms)")
+        }
+    }
+    return .ok(())
+}
+
+func generation_graph(_ c: models.Config, _ incremental: Bool) -> Result<(
+    models.Decoder, metal.MetalSession
+), l.Error> {
+    var tape = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    let model = models.generation_decoder(&tape, &p, c, incremental: incremental)?
+    var s = metal.Metal(flash: true).prepare(
+        model.generation_plan(tape, retain_kv: !incremental)?
+    )?
+    p.bind(&s)?
+    return .ok((model, consume s))
+}
+
+func story_generation(_ batch_size: Int, _ sampled: Bool) -> Result<(), l.Error> uses system.Clock {
+    let c = models.Config(
+        vocabulary: 4096,
+        sequence: 256,
+        width: 256,
+        heads: 4,
+        layers: 2,
+        batch: batch_size,
+        iterations: 4
+    )
+    let (model, prefill) = generation_graph(c, false)?
+    let (step, decode) = generation_graph(c, true)?
+    let window = models.DecoderGenerationSession<metal.MetalSession>.create(
+        model,
+        consume prefill
+    )?
+    var session = models.CachedDecoderSession<metal.MetalSession>.create(
+        consume window,
+        step,
+        consume decode
+    )?
+    let sampling = if sampled {
+        models.Sampling(temperature: 0.8, top_k: 40, top_p: 0.95)
+    } else { models.Sampling() }
+    var requests = core.buffer<models.GenerationRequest>(capacity: batch_size)
+    for b in 0..<batch_size {
+        var ids = core.buffer<i32>(capacity: 128)
+        ids.append(4094)
+        for j in 1..<128 {
+            ids.append(i32((j * 53 + b * 211) % 3000))
+        }
+        requests.append(
+            models.GenerationRequest(
+                id: b,
+                prompt: core.freeze(consume ids),
+                max_new_tokens: 32,
+                sampling: sampling,
+                seed: u64(67 + b),
+                ignore_eos: true
+            )
+        )
+    }
+    for rep in 0..<9 {
+        var ids = core.buffer<i32>(capacity: 32 * batch_size)
+        let start = now()?
+        for request in requests.span() {
+            session.submit(request)?
+        }
+        var first: f64 = 0
+        for j in 0..<32 {
+            let events = session.step()?
+            for event in events {
+                ids.append(event.token)
+            }
+            if j == 0 {
+                first = elapsed(start, now()?)
+            }
+        }
+        let total = elapsed(start, now()?)
+        print("generate \(batch_size) \(sampled) \(rep) \(first) \(total)")
+        for id in ids.span() {
+            print("id \(id)")
+        }
+    }
+    return .ok(())
+}
+
+func balkan_benchmark() -> Result<(), l.Error> uses system.Clock {
+    balkan_parts()?
+    story_model("eval256", 256, 2, 4, training: false)?
+    story_model("train_stable", 256, 2, 4, training: true, flash: false)?
+    story_model("train_loop", 256, 2, 4, training: true)?
+    story_model("train_shallow", 256, 2, 1, training: true)?
+    story_model("train_dense", 256, 8, 1, training: true)?
+    story_model("train_long", 512, 2, 4, training: true)?
+    story_generation(1, false)?
+    story_generation(4, false)?
+    return story_generation(1, true)
+}

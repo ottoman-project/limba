@@ -1,0 +1,571 @@
+import core
+
+public const op_view = 51
+public const op_permute = 52
+public const op_crop = 53
+public const op_expand = 54
+public const op_pack = 55
+public const op_bmm = 56
+public const op_peak = 57
+public const op_peak_grad = 58
+public const op_pick = 59
+public const op_index_values = 60
+public const op_stride_pair = 61
+public const op_take = 62
+public const op_put = 63
+public const op_dropout = 64
+
+public func is_view(_ op: Int) -> Bool {
+    return op >= op_view && op <= op_expand
+}
+
+func common(_ x: Shape, _ y: Shape) -> Result<Shape, Error> {
+    let n = core.max(x.rank, y.rank)
+    var dims = core.buffer<Int>(capacity: n)
+    for i in 0..<n {
+        let a = if i < n - x.rank { 1 } else { x.extent(i + x.rank - n) }
+        let b = if i < n - y.rank { 1 } else { y.extent(i + y.rank - n) }
+        if a != b && a != 1 && b != 1 {
+            return .err(.shape)
+        }
+        dims.append(core.max(a, b))
+    }
+    return dimensions(dims.span())
+}
+
+extension Value {
+    public func layout() -> Layout {
+        return Layout(size: self.size, offset: self.offset_, steps_: self.strides_)
+    }
+    public func snapshot(_ data: ReadSpan<f32>) -> Result<Matrix, Error> {
+        let l = self.layout()
+        if l.plain() && data.count == self.size.count() {
+            guard let copy = core.try_copy_span_to_buffer(
+                data,
+                allocator: core.system_allocator()
+            ) else {
+                return .err(.exhausted)
+            }
+            return Matrix.from(self.size, consume copy)
+        }
+        var copy = core.buffer<f32>(capacity: self.size.count())
+        for i in 0..<self.size.count() {
+            copy.append(data[l.locate(i)])
+        }
+        return Matrix.from(self.size, consume copy)
+    }
+}
+
+extension Layout {
+    func describe(_ out: inout core.Buffer<Int>) {
+        out.append(self.offset)
+        out.append(self.size.rank)
+        for i in 0..<self.size.rank {
+            out.append(self.size.extent(i))
+            out.append(self.step(i))
+        }
+    }
+}
+
+extension Tape {
+    mutating func alias(
+        _ op: Int,
+        _ a: Value,
+        _ l: Layout,
+        arg: Int = 0,
+        info: Optional<core.Array<Int>> = .none
+    ) -> Result<Value, Error> {
+        if !self.owns(a) {
+            return .err(.foreign_value)
+        }
+        let v = Value(
+            id: self.nodes_.count(),
+            size: l.size,
+            graph_: self.graph_,
+            watched_: a.watched_,
+            dtype: a.dtype,
+            strides_: l.steps_,
+            offset_: l.offset
+        )
+        self.nodes_.append(
+            Node(
+                value: v,
+                op: op,
+                a: a.id,
+                b: a.id,
+                c: a.id,
+                d: a.id,
+                arg: arg,
+                factor: 1,
+                bias: 0,
+                info: info
+            )
+        )
+        return .ok(v)
+    }
+    public mutating func view(_ a: Value, _ size: Shape) -> Result<Value, Error> {
+        return self.alias(op_view, a, a.layout().reform(size)?)
+    }
+    public mutating func clone(_ a: Value) -> Result<Value, Error> {
+        var info = core.buffer<Int>(capacity: 2 + a.size.rank * 2)
+        a.layout().describe(&info)
+        return self.raw(
+            op_pack,
+            a,
+            a,
+            a.size,
+            info: .some(core.freeze(consume info)),
+            dtype: a.dtype
+        )
+    }
+    public mutating func contiguous(_ a: Value) -> Result<Value, Error> {
+        if !self.owns(a) {
+            return .err(.foreign_value)
+        }
+        if a.layout().plain() && self.nodes_[a.id].op != op_crop && a.size.count() ==
+            self.storage_count(a) {
+            return .ok(a)
+        }
+        return self.clone(a)
+    }
+    func storage_count(_ a: Value) -> Int {
+        var i = a.id
+        while is_view(self.nodes_[i].op) {
+            i = self.nodes_[i].a
+        }
+        return self.nodes_[i].value.size.count()
+    }
+    public mutating func reshape(_ a: Value, _ size: Shape) -> Result<Value, Error> {
+        if !size.valid() || size.count() != a.size.count() {
+            return .err(.shape)
+        }
+        if case .ok(let l) = a.layout().reform(size) {
+            return self.alias(op_view, a, l)
+        }
+        let x = self.clone(a)?
+        return self.view(x, size)
+    }
+    public mutating func permute(_ x: Value, _ order: ReadSpan<Int>) -> Result<Value, Error> {
+        let l = x.layout().permuted(order)?
+        var inverse = core.buffer_zeroed<Int>(count: order.count)
+        for i in 0..<order.count {
+            inverse[x.size.axis(order[i])?] = i
+        }
+        return self.alias(op_permute, x, l, info: .some(core.freeze(consume inverse)))
+    }
+    public mutating func transpose(_ x: Value, _ first: Int, _ second: Int) -> Result<Value,
+        Error> {
+        let a = x.size.axis(first)?
+        let b = x.size.axis(second)?
+        var order = core.buffer<Int>(capacity: x.size.rank)
+        for i in 0..<x.size.rank {
+            order.append(if i == a { b } else if i == b { a } else { i })
+        }
+        return self.permute(x, order.span())
+    }
+    public mutating func narrow(_ x: Value, _ axis: Int, start: Int, count: Int) -> Result<Value,
+        Error> {
+        let a = x.size.axis(axis)?
+        let l = x.layout().sliced(a, start, count)?
+        return self.alias(
+            op_crop,
+            x,
+            l,
+            arg: a,
+            info: .some(core.freeze(core.buffer_from([start])))
+        )
+    }
+    public mutating func expand(_ x: Value, _ size: Shape) -> Result<Value, Error> {
+        return self.alias(op_expand, x, x.layout().expanded(size)?)
+    }
+    public mutating func flatten(_ x: Value, from: Int = 0, through: Int = -1) -> Result<Value,
+        Error> {
+        if x.size.rank == 0 && from == 0 && through == -1 {
+            return self.view(x, shape([1])?)
+        }
+        let a = x.size.axis(from)?
+        let b = x.size.axis(through)?
+        if a > b {
+            return .err(.bounds)
+        }
+        var dims = core.buffer<Int>(capacity: x.size.rank)
+        var n = 1
+        for i in 0..<x.size.rank {
+            if i < a || i > b {
+                dims.append(x.size.extent(i))
+            } else {
+                n *= x.size.extent(i)
+                if i == b {
+                    dims.append(n)
+                }
+            }
+        }
+        return self.reshape(x, dimensions(dims.span())?)
+    }
+    public mutating func squeeze(_ x: Value, _ axis: Int) -> Result<Value, Error> {
+        let a = x.size.axis(axis)?
+        if x.size.extent(a) != 1 {
+            return .err(.shape)
+        }
+        var dims = core.buffer<Int>(capacity: x.size.rank)
+        for i in 0..<x.size.rank {
+            if i != a {
+                dims.append(x.size.extent(i))
+            }
+        }
+        return self.view(x, dimensions(dims.span())?)
+    }
+    public mutating func unsqueeze(_ x: Value, _ axis: Int) -> Result<Value, Error> {
+        let n = x.size.rank + 1
+        if axis < -n || axis >= n {
+            return .err(.bounds)
+        }
+        let a = if axis < 0 { axis + n } else { axis }
+        var dims = core.buffer<Int>(capacity: n)
+        for i in 0..<n {
+            dims.append(
+                if i == a { 1 } else if i < a { x.size.extent(i) } else { x.size.extent(i - 1) }
+            )
+        }
+        return self.view(x, dimensions(dims.span())?)
+    }
+    mutating func unbroadcast(_ x: Value, _ size: Shape) -> Result<Value, Error> {
+        var result = x
+        let extra = x.size.rank - size.rank
+        if extra < 0 {
+            return .err(.shape)
+        }
+        var i = x.size.rank
+        while i > 0 {
+            i -= 1
+            if i < extra || (size.extent(i - extra) == 1 && x.size.extent(i) != 1) {
+                result = self.reduce_axis(result, i, op_sum_cols, true)?
+            }
+        }
+        return self.reshape(result, size)
+    }
+    mutating func restore_crop(_ g: Value, _ size: Shape, _ axis: Int, _ start: Int)
+        -> Result<Value, Error> {
+        let old = g.size.extent(axis)
+        let n = size.extent(axis)
+        var stride = 1
+        for i in axis + 1..<size.rank {
+            stride *= size.extent(i)
+        }
+        let rows = size.count() / (n * stride)
+        let flat = self.reshape(g, matrix_shape(rows, old * stride))?
+        let out = self.pad(flat, start: start * stride, width: n * stride)?
+        return self.view(out, size)
+    }
+    mutating func axis_op(_ x: Value, _ axis: Int, _ op: Int) -> Result<Value, Error> {
+        let a = x.size.axis(axis)?
+        if a == x.size.rank - 1 {
+            return self.unary(op, x)
+        }
+        let v = self.transpose(x, a, -1)?
+        let y = self.unary(op, v)?
+        return self.transpose(y, a, -1)
+    }
+    public mutating func softmax(_ x: Value, axis: Int = -1) -> Result<Value, Error> {
+        return self.axis_op(x, axis, op_softmax)
+    }
+    public mutating func log_softmax(_ x: Value, axis: Int = -1) -> Result<Value, Error> {
+        return self.axis_op(x, axis, op_log_probs)
+    }
+    public mutating func rms(_ x: Value, _ gain: Value, axis: Int = -1, epsilon: f32 = 0.00001)
+        -> Result<Value, Error> {
+        let a = x.size.axis(axis)?
+        if a == x.size.rank - 1 {
+            return self.rms_norm(x, gain, epsilon: epsilon)
+        }
+        let v = self.transpose(x, a, -1)?
+        let y = self.rms_norm(v, gain, epsilon: epsilon)?
+        return self.transpose(y, a, -1)
+    }
+    public mutating func layer_norm(_ x: Value, axis: Int = -1) -> Result<Value, Error> {
+        return self.axis_op(x, axis, op_norm)
+    }
+    mutating func reduce_axis(_ x: Value, _ a: Int, _ op: Int, _ keep: Bool) -> Result<Value,
+        Error> {
+        var dims = core.copy_to_buffer(x.size.dimensions())
+        dims[a] = 1
+        let target = dimensions(dims.span())?
+        var y = x
+        if a == 0 && x.size.rank > 1 && op == op_sum_cols {
+            let first = x.size.extent(0)
+            let flat = self.reshape(x, matrix_shape(first, x.size.count() / first))?
+            let r = self.sum_rows(flat)?
+            y = self.view(r, target)?
+        } else {
+            let last = x.size.rank - 1
+            let input = if a == last { x } else { self.transpose(x, a, last)? }
+            let r = self.emit(op, input, input, matrix_shape(input.size.rows, 1))?
+            if a == last {
+                y = self.view(r, target)?
+            } else {
+                let temp = dims[a]
+                dims[a] = dims[last]
+                dims[last] = temp
+                let v = self.view(r, dimensions(dims.span())?)?
+                y = self.transpose(v, a, last)?
+            }
+        }
+        if keep {
+            return .ok(y)
+        }
+        return self.squeeze(y, a)
+    }
+    mutating func reduce(_ x: Value, _ axes: ReadSpan<Int>, _ op: Int, _ keep: Bool)
+        -> Result<Value, Error> {
+        var used = core.buffer_repeating(false, count: x.size.rank)
+        for axis in axes {
+            let i = x.size.axis(axis)?
+            if used[i] {
+                return .err(.bounds)
+            }
+            used[i] = true
+        }
+        var y = x
+        var i = x.size.rank
+        while i > 0 {
+            i -= 1
+            if used[i] || axes.count == 0 {
+                y = self.reduce_axis(y, i, op, keep)?
+            }
+        }
+        return .ok(y)
+    }
+    public mutating func reduce_sum(_ x: Value, _ axes: ReadSpan<Int>, keepdim: Bool = false)
+        -> Result<Value, Error> {
+        return self.reduce(x, axes, op_sum_cols, keepdim)
+    }
+    public mutating func mean(_ x: Value, _ axes: ReadSpan<Int>, keepdim: Bool = false)
+        -> Result<Value, Error> {
+        let v = self.reduce_sum(x, axes, keepdim: keepdim)?
+        return self.affine(v, f32(v.size.count()) / f32(x.size.count()))
+    }
+    public mutating func max(_ x: Value, _ axes: ReadSpan<Int>, keepdim: Bool = false)
+        -> Result<Value, Error> {
+        return self.reduce(x, axes, op_peak, keepdim)
+    }
+}
+
+extension Tape {
+    public mutating func bmm(_ a: Value, _ b: Value) -> Result<Value, Error> {
+        if a.size.rank != 3 || b.size.rank != 3 || a.size.extent(0) != b.size.extent(0) {
+            return .err(.shape)
+        }
+        return self.matmul(a, b)
+    }
+    public mutating func matmul(_ left: Value, _ right: Value) -> Result<Value, Error> {
+        if !self.owns(left) || !self.owns(right) {
+            return .err(.foreign_value)
+        }
+        if left.size.rank == 0 || right.size.rank == 0 || left.dtype != .float32 || right.dtype !=
+            .float32 {
+            return .err(.shape)
+        }
+        let a = if left.size.rank == 1 { self.unsqueeze(left, 0)? } else { left }
+        let b = if right.size.rank == 1 { self.unsqueeze(right, 1)? } else { right }
+        let k = a.size.cols
+        let m = a.size.extent(a.size.rank - 2)
+        let n = b.size.cols
+        if k != b.size.extent(b.size.rank - 2) {
+            return .err(.shape)
+        }
+        var y = a
+        if b.size.rank == 2 || (b.size.rows == k && a.size.rank >= b.size.rank) {
+            let weights = if b.size.rank ==
+                2 { b } else { self.reshape(b, matrix_shape(k, n))? }
+            let x = if a.size.rank ==
+                2 { a } else { self.reshape(a, matrix_shape(a.size.rows, k))? }
+            let result = self.mm(x, weights)?
+            if a.size.rank == 2 {
+                y = result
+            } else {
+                var dims = core.copy_to_buffer(a.size.dimensions())
+                dims[a.size.rank - 1] = n
+                y = self.view(result, dimensions(dims.span())?)?
+            }
+        } else {
+            let ad = a.size.dimensions()
+            let bd = b.size.dimensions()
+            let sa = ad.span()
+            let sb = bd.span()
+            let la = dimensions(sa[0..<a.size.rank - 2])?
+            let lb = dimensions(sb[0..<b.size.rank - 2])?
+            let batch = common(la, lb)?
+            let aa = Layout(size: la).expanded(batch)?
+            let bb = Layout(size: lb).expanded(batch)?
+            var dims = core.copy_to_buffer(batch.dimensions())
+            dims.append(m)
+            dims.append(n)
+            let size = dimensions(dims.span())?
+            var info = core.buffer<Int>(capacity: 1 + 2 * batch.count())
+            info.append(m)
+            for j in 0..<batch.count() {
+                info.append(aa.locate(j) * m * k)
+                info.append(bb.locate(j) * k * n)
+            }
+            let ax = self.contiguous(a)?
+            let bx = self.contiguous(b)?
+            y = self.raw(op_bmm, ax, bx, size, arg: m, info: .some(core.freeze(consume info)))?
+        }
+        if left.size.rank == 1 {
+            y = self.squeeze(y, -2)?
+        }
+        if right.size.rank == 1 {
+            y = self.squeeze(y, -1)?
+        }
+        return .ok(y)
+    }
+    mutating func strided_pair(_ op: Int, _ x: Value, _ y: Value, _ size: Shape) -> Result<Value,
+        Error> {
+        let a = if x.size == size { x } else { self.expand(x, size)? }
+        let b = if y.size == size { y } else { self.expand(y, size)? }
+        var info = core.buffer<Int>(capacity: 4 + 4 * size.rank)
+        a.layout().describe(&info)
+        b.layout().describe(&info)
+        return self.raw(
+            op_stride_pair,
+            a,
+            b,
+            size,
+            arg: op,
+            info: .some(core.freeze(consume info))
+        )
+    }
+    public mutating func select(_ mask: Value, _ x: Value, _ y: Value) -> Result<Value, Error> {
+        if mask.dtype != .boolean || x.dtype != .float32 || y.dtype != .float32 {
+            return .err(.shape)
+        }
+        let size = common(common(x.size, y.size)?, mask.size)?
+        let a = self.expand(x, size)?
+        let b = self.expand(y, size)?
+        let c = self.expand(mask, size)?
+        return self.multi(op_pick, a, b, c, c, size)
+    }
+    public mutating func gather(_ x: Value, _ ids: Value) -> Result<Value, Error> {
+        if ids.dtype != .int32 || x.dtype != .float32 || x.size.rank < 1 {
+            return .err(.shape)
+        }
+        var dims = core.copy_to_buffer(ids.size.dimensions())
+        for i in 1..<x.size.rank {
+            dims.append(x.size.extent(i))
+        }
+        return self.emit(
+            op_take,
+            x,
+            ids,
+            dimensions(dims.span())?,
+            arg: x.size.count() / x.size.extent(0)
+        )
+    }
+    public mutating func scatter_add(_ x: Value, _ ids: Value, into size: Shape) -> Result<Value,
+        Error> {
+        if !size.valid() || size.rank < 1 || ids.dtype != .int32 || x.dtype != .float32 {
+            return .err(.shape)
+        }
+        var dims = core.copy_to_buffer(ids.size.dimensions())
+        for i in 1..<size.rank {
+            dims.append(size.extent(i))
+        }
+        if x.size != dimensions(dims.span())? {
+            return .err(.shape)
+        }
+        return self.emit(op_put, x, ids, size, arg: size.count() / size.extent(0))
+    }
+    // Replay and the backward pass must reuse the forward counters to reproduce
+    // the same mask.
+    public mutating func dropout(_ input: Value, key: Value, stream: Int, probability: f32)
+        -> Result<Value, Error> {
+        if input.dtype != .float32 || key.dtype != .int32 || key.size != shape([3])? || stream <
+            0 || stream > 2147483647 || !(probability >= 0 && probability < 1) {
+            return .err(.invalid_data)
+        }
+        if !self.owns(input) || !self.owns(key) {
+            return .err(.foreign_value)
+        }
+        if probability == 0 {
+            return .ok(input)
+        }
+        let x = self.contiguous(input)?
+        let k = self.contiguous(key)?
+        let info = core.array_from<Int, 2>(
+            [Int(probability * 16777216), Int(core.bit_pattern32(1 / (1 - probability)))]
+        )
+        return self.raw(op_dropout, x, k, x.size, arg: stream, info: .some(info))
+    }
+    mutating func rank_grad(
+        _ node: Node,
+        _ g: Value,
+        _ a: Value,
+        _ b: Value,
+        _ grads: inout Gradients
+    ) -> Result<(), Error> {
+        let op = node.op
+        var dx = g
+        if op == op_view {
+            dx = self.reshape(g, a.size)?
+        } else if op == op_permute {
+            guard let axes = node.info else {
+                return .err(.shape)
+            }
+            dx = self.permute(g, axes.span())?
+        } else if op == op_crop {
+            guard let info = node.info else {
+                return .err(.shape)
+            }
+            dx = self.restore_crop(g, a.size, node.arg, info[0])?
+        } else if op == op_expand {
+            dx = self.unbroadcast(g, a.size)?
+        } else if op == op_peak {
+            dx = self.emit(op_peak_grad, a, g, a.size)?
+        } else if op == op_stride_pair {
+            if node.arg == op_add {
+                grads.accumulate(&self, a, g)?
+                return grads.accumulate(&self, b, g)
+            }
+            if a.watched_ {
+                let p = self.product_grad(node.arg, a, b, g, left: true)?
+                grads.accumulate(&self, a, p)?
+            }
+            if b.watched_ {
+                let p = self.product_grad(node.arg, a, b, g, left: false)?
+                grads.accumulate(&self, b, p)?
+            }
+            return .ok(())
+        } else if op == op_bmm {
+            if a.watched_ {
+                let bt = self.transpose(b, -2, -1)?
+                let v = self.matmul(g, bt)?
+                let da = self.unbroadcast(v, a.size)?
+                grads.accumulate(&self, a, da)?
+            }
+            if b.watched_ {
+                let at = self.transpose(a, -2, -1)?
+                let v = self.matmul(at, g)?
+                let db = self.unbroadcast(v, b.size)?
+                grads.accumulate(&self, b, db)?
+            }
+            return .ok(())
+        } else if op == op_take {
+            dx = self.scatter_add(g, b, into: a.size)?
+        } else if op == op_dropout {
+            let dy = self.contiguous(g)?
+            dx = self.raw(op_dropout, dy, b, a.size, arg: node.arg, info: node.info)?
+        } else if op == op_put {
+            dx = self.gather(g, b)?
+        } else if op == op_pick {
+            let mask = self.nodes_[node.c].value
+            let zero = self.affine(g, 0)?
+            let da = self.select(mask, g, zero)?
+            let db = self.select(mask, zero, g)?
+            grads.accumulate(&self, a, da)?
+            return grads.accumulate(&self, b, db)
+        } else if op != op_pack {
+            return .err(.unsupported)
+        }
+        return grads.accumulate(&self, a, dx)
+    }
+}

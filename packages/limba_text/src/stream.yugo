@@ -1,0 +1,68 @@
+import core
+import limba as l
+import limba_io as codec
+
+public struct Utf8Stream {
+    var pending: [u8; 4] = [0; 4]
+    var used: Int = 0
+    var width: Int = 0
+
+    public static func create() -> Utf8Stream {
+        return Utf8Stream()
+    }
+
+    func accepts(_ byte: u8) -> Bool {
+        if byte < 0x80 || byte > 0xBF {
+            return false
+        }
+        if self.used != 1 {
+            return true
+        }
+        let lead = self.pending[0]
+        return !(lead == 0xE0 && byte < 0xA0) && !(lead == 0xED && byte > 0x9F) && !(
+            lead == 0xF0 && byte < 0x90
+        ) && !(lead == 0xF4 && byte > 0x8F)
+    }
+
+    public mutating func push(_ bytes: ReadSpan<u8>, final: Bool = false) -> core.Array<u8> {
+        var out = core.buffer<u8>(capacity: bytes.count + self.used)
+        for byte in bytes {
+            if self.used > 0 {
+                if self.accepts(byte) {
+                    self.pending[self.used] = byte
+                    self.used += 1
+                    if self.used == self.width {
+                        for i in 0..<self.used {
+                            out.append(self.pending[i])
+                        }
+                        self.used = 0
+                    }
+                    continue
+                }
+                codec.append(&out, "�")
+                self.used = 0
+                // The offending byte may start the next scalar.
+            }
+            if byte < 0x80 {
+                out.append(byte)
+            } else if byte >= 0xC2 && byte <= 0xF4 {
+                self.pending[0] = byte
+                self.used = 1
+                self.width = if byte < 0xE0 { 2 } else if byte < 0xF0 { 3 } else { 4 }
+            } else {
+                codec.append(&out, "�")
+            }
+        }
+        if final && self.used > 0 {
+            codec.append(&out, "�")
+            self.used = 0
+        }
+        return core.freeze(consume out)
+    }
+
+    public mutating func decode(_ tokenizer: HfTokenizer, _ token: i32, final: Bool = false)
+        -> Result<core.Array<u8>, l.Error> {
+        let bytes = tokenizer.decode_ids(core.read_span([token]), skip_special: true)?
+        return .ok(self.push(bytes.span(), final: final))
+    }
+}

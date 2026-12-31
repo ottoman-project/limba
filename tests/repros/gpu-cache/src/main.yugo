@@ -1,0 +1,5 @@
+import device
+
+func main() -> Int {
+    return device.example()
+}

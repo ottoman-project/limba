@@ -1,0 +1,341 @@
+import core
+import gpu
+import math
+import limba as l
+
+// For u = dot(dY, V), dQ is the attention-weighted covariance of u and K
+// divided by sqrt(64). All four sums rescale when the running maximum changes.
+@kernel
+func packed_query<const Direct: Bool>(
+    _ t: gpu.ThreadInfo,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ origins: ReadSpan<f32>,
+    _ dy: ReadSpan<f32>,
+    _ probabilities: gpu.UnsafeGridWrite<f32>,
+    _ derivatives: gpu.UnsafeGridWrite<f32>,
+    _ out: gpu.UnsafeGridWrite<f32>,
+    _ width: Int,
+    _ length: Int,
+    _ replicas: Int
+) {
+    let lane = Int(t.subgroup_lane)
+    let group = Int(t.group_index.value) * Int(t.group_size.x / 32) + Int(t.subgroup_index)
+    let row = Int(u32(group) / u32(width / 64))
+    let head = group - row * (width / 64)
+    let window = Int(u32(row) / u32(length))
+    let pos = row - window * length
+    let stride = width / replicas
+    let base = group * 64 + lane
+    let col = head / replicas * 64 + lane
+    let first = window * length + l.read_index(origins[row])
+    let a = q[base]
+    let b = q[base + 32]
+    let g = dy[base]
+    let h = dy[base + 32]
+    var peak = core.f32_from_bits(0xff800000)
+    var sum: f32 = 0
+    var dot: f32 = 0
+    var x: f32 = 0
+    var y: f32 = 0
+    var dx: f32 = 0
+    var dy1: f32 = 0
+    var offset = u32(first * stride)
+    let last = row * stride
+    assert(
+        first >= 0 && stride >= 64 && col + 32 < stride && last + stride <= k.count && k.count ==
+            v.count
+    )
+    let stop = u32(last)
+    let hop = u32(stride)
+    let channel = u32(col)
+    let count = row - first + 1
+    assert(count >= 1 && count <= 128)
+    var scores: [f32; 4] = [0; 4]
+    var dots: [f32; 4] = [0; 4]
+    var distance = u32(count)
+    while offset <= stop {
+        let p = Int(offset &+ channel)
+        let ka = k[p]
+        let kb = k[p &+ 32]
+        let score = gpu.subgroup_sum(a * ka + b * kb) * 0.125
+        let u = gpu.subgroup_sum(g * v[p] + h * v[p &+ 32])
+        distance = distance &- 1
+        const for i in 0..<4 {
+            if distance == t.subgroup_lane &+ u32(i &* 32) {
+                scores[i] = score
+                dots[i] = u
+            }
+        }
+        let (top, prior, w) = online_weights(peak, score)
+        peak = top
+        sum = sum * prior + w
+        dot = dot * prior + w * u
+        x = x * prior + w * ka
+        y = y * prior + w * kb
+        dx = dx * prior + w * u * ka
+        dy1 = dy1 * prior + w * u * kb
+        offset = offset &+ hop
+    }
+    let mean = dot / sum
+    let dst = if Direct {
+        base
+    } else { ((window * (width / 64) + head) * 3 * length + pos) * 64 + lane }
+    // Each group owns a 128-word row in each scratch buffer and one
+    // 64-wide dQ row. Only the visible prefix is read by the next pass.
+    let start = group * 128
+    assert(start + count <= probabilities.count() && start + count <= derivatives.count())
+    unsafe {
+        const for i in 0..<4 {
+            let delta = lane + i * 32
+            if delta < count {
+                let prob = math.exp(scores[i] - peak) / sum
+                probabilities.write(start + delta, prob)
+                derivatives.write(start + delta, prob * (dots[i] - mean) * 0.125)
+            }
+        }
+        out.write(dst, (dx - mean * x) * (0.125 / sum))
+        out.write(dst + 32, (dy1 - mean * y) * (0.125 / sum))
+    }
+}
+
+// Monotone origins ensure that once a query excludes this key, all later queries
+// in the window exclude it too.
+func packed_key_scan(
+    _ group: Int,
+    _ lane: Int,
+    _ q: ReadSpan<f32>,
+    _ origins: ReadSpan<f32>,
+    _ dy: ReadSpan<f32>,
+    _ probabilities: ReadSpan<f32>,
+    _ derivatives: ReadSpan<f32>,
+    _ width: Int,
+    _ length: Int,
+    _ direct: Bool
+) -> (Int, f32, f32, f32, f32) {
+    let row = Int(u32(group) / u32(width / 64))
+    let head = group - row * (width / 64)
+    let window = Int(u32(row) / u32(length))
+    let pos = row - window * length
+    var dk0: f32 = 0
+    var dk1: f32 = 0
+    var dv0: f32 = 0
+    var dv1: f32 = 0
+    let end = row - pos + length
+    let heads = width / 64
+    assert(
+        head < heads && end * width <= q.count && q.count == dy.count && end * heads * 128 <=
+            probabilities.count && end * heads * 128 <= derivatives.count
+    )
+    let key = u32(row)
+    var j = key
+    let stop = u32(end)
+    let column = u32(head)
+    let stride = u32(heads)
+    let channel = u32(lane)
+    // The upload check guarantees nonnegative origins and a distance below 128,
+    // so unsigned comparison and the fixed scratch stride are both safe.
+    let bound = u32(pos)
+    while j < stop && core.bit_pattern32(origins[Int(j)]) <= bound {
+        let index = j &* stride &+ column
+        let p = Int(index &* 64 &+ channel)
+        let at = Int(index &* 128 &+ (j &- key))
+        let a = q[p]
+        let b = q[p &+ 32]
+        let g = dy[p]
+        let h = dy[p &+ 32]
+        let prob = probabilities[at]
+        let ds = derivatives[at]
+        dk0 += ds * a
+        dk1 += ds * b
+        dv0 += prob * g
+        dv1 += prob * h
+        j = j &+ 1
+    }
+    let dst = if direct {
+        group * 64 + lane
+    } else { ((window * (width / 64) + head) * 3 * length + pos + length) * 64 + lane }
+    return (dst, dk0, dk1, dv0, dv1)
+}
+
+@kernel
+func packed_key_value(
+    _ t: gpu.ThreadInfo,
+    _ q: ReadSpan<f32>,
+    _ origins: ReadSpan<f32>,
+    _ dy: ReadSpan<f32>,
+    _ probabilities: ReadSpan<f32>,
+    _ derivatives: ReadSpan<f32>,
+    _ out: gpu.UnsafeGridWrite<f32>,
+    _ width: Int,
+    _ length: Int
+) {
+    let group = Int(t.group_index.value) * Int(t.group_size.x / 32) + Int(t.subgroup_index)
+    let (dst, dk0, dk1, dv0, dv1) = packed_key_scan(
+        group,
+        Int(t.subgroup_lane),
+        q,
+        origins,
+        dy,
+        probabilities,
+        derivatives,
+        width,
+        length,
+        false
+    )
+    unsafe {
+        out.write(dst, dk0)
+        out.write(dst + 32, dk1)
+        out.write(dst + length * 64, dv0)
+        out.write(dst + length * 64 + 32, dv1)
+    }
+}
+
+@kernel
+func direct_key_value(
+    _ t: gpu.ThreadInfo,
+    _ q: ReadSpan<f32>,
+    _ origins: ReadSpan<f32>,
+    _ dy: ReadSpan<f32>,
+    _ probabilities: ReadSpan<f32>,
+    _ derivatives: ReadSpan<f32>,
+    _ dk: gpu.UnsafeGridWrite<f32>,
+    _ dv: gpu.UnsafeGridWrite<f32>,
+    _ width: Int,
+    _ length: Int
+) {
+    let group = Int(t.group_index.value) * Int(t.group_size.x / 32) + Int(t.subgroup_index)
+    let (dst, dk0, dk1, dv0, dv1) = packed_key_scan(
+        group,
+        Int(t.subgroup_lane),
+        q,
+        origins,
+        dy,
+        probabilities,
+        derivatives,
+        width,
+        length,
+        true
+    )
+    // A single replica makes the input offset unique to this (row, head,
+    // lane). The two equal-sized output buffers are disjoint.
+    unsafe {
+        dk.write(dst, dk0)
+        dk.write(dst + 32, dk1)
+        dv.write(dst, dv0)
+        dv.write(dst + 32, dv1)
+    }
+}
+
+func packed_reverse(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ dy: ReadSpan<f32>,
+    _ scratch: WriteSpan<MetalBuffer>,
+    _ dest: WriteSpan<MetalBuffer>
+) {
+    let width = d.source.cols
+    let grid = (q.count / 2, 1, 1)
+    let replicas = Int(d.factor)
+    batch.run(
+        packed_query<false>,
+        grid: grid,
+        group: (64, 1, 1),
+        (
+            q,
+            k,
+            v,
+            starts,
+            dy,
+            scratch[0].write(),
+            scratch[1].write(),
+            dest[0].write(),
+            width,
+            d.sequence,
+            replicas
+        )
+    )
+    batch.run(
+        packed_key_value,
+        grid: grid,
+        group: (64, 1, 1),
+        (
+            q,
+            starts,
+            dy,
+            scratch[0].read(),
+            scratch[1].read(),
+            dest[0].write(),
+            width,
+            d.sequence
+        )
+    )
+}
+
+func encode_direct_gradients(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    _ query: Int,
+    _ key: Int,
+    _ value: Int,
+    _ slots: WriteSpan<MetalBuffer>
+) {
+    let n = slots.count - 3
+    let (data, scratch) = core.split_write(consume slots, at: n)
+    let (r0, t0) = core.split_write(consume data, at: query)
+    let (dq, t1) = core.split_write(consume t0, at: 1)
+    let (r1, t2) = core.split_write(consume t1, at: key - query - 1)
+    let (dk, t3) = core.split_write(consume t2, at: 1)
+    let (r2, t4) = core.split_write(consume t3, at: value - key - 1)
+    let (dv, r3) = core.split_write(consume t4, at: 1)
+    let a = core.read_only(consume r0)
+    let b = core.read_only(consume r1)
+    let c = core.read_only(consume r2)
+    let e = core.read_only(consume r3)
+    let q = source(d.a, a, b, c, e)
+    let k = source(d.b, a, b, c, e)
+    let v = source(d.c, a, b, c, e)
+    let starts = source(d.d, a, b, c, e)
+    let dy = source(d.seed, a, b, c, e)
+    let grid = (q.count / 2, 1, 1)
+    let width = d.source.cols
+    batch.run(
+        packed_query<true>,
+        grid: grid,
+        group: (64, 1, 1),
+        (
+            q,
+            k,
+            v,
+            starts,
+            dy,
+            scratch[0].write(),
+            scratch[1].write(),
+            dq[0].write(),
+            width,
+            d.sequence,
+            1
+        )
+    )
+    batch.run(
+        direct_key_value,
+        grid: grid,
+        group: (64, 1, 1),
+        (
+            q,
+            starts,
+            dy,
+            scratch[0].read(),
+            scratch[1].read(),
+            dk[0].write(),
+            dv[0].write(),
+            width,
+            d.sequence
+        )
+    )
+}

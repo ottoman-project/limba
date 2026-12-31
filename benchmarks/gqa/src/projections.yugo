@@ -1,0 +1,123 @@
+import core
+import io
+import system
+import limba as l
+
+func projection<B: l.Backend>(
+    _ backend: borrowing B,
+    _ m: Int,
+    _ k: Int,
+    _ n: Int,
+    backward: Bool
+) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(m, k), trainable: true)?
+    let w = t.input(l.matrix_shape(n, k), trainable: true)?
+    let y = t.mm(x, t.matrix_transpose(w)?)?
+    let seed = t.input(y.size)?
+    var outputs = core.buffer<l.Value>(capacity: 3)
+    outputs.append(y)
+    if backward {
+        let grad = t.vjp(y, seed: seed)?
+        outputs.append(grad.get(x)?)
+        outputs.append(grad.get(w)?)
+    }
+    let plan = t.plan(outputs.span())?
+    var s = backend.prepare(plan)?
+    var key = l.Key(state: 67)
+    let a = key.matrix(x.size, scale: 0.0625)?
+    let b = key.matrix(w.size, scale: 0.0625)?
+    let c = key.matrix(seed.size, scale: 0.0625)?
+    s.upload(x, a)?
+    s.upload(w, b)?
+    if backward {
+        s.upload(seed, c)?
+    }
+    for _ in 0..<2 {
+        s.run(.replay)?
+    }
+    for _ in 0..<5 {
+        let start = micros()?
+        for _ in 0..<3 {
+            s.run(.replay)?
+        }
+        let elapsed = (micros()? - start) / 3
+        print(
+            "projection \(m) \(k) \(n) \(backward) calls \(plan.calls.count()) bytes \(plan.bytes) us \(elapsed)"
+        )
+    }
+    for i in 0..<outputs.count() {
+        let z = s.download(outputs[i])?
+        for r in [0, z.size.rows / 2, z.size.rows - 1] {
+            for j in [0, z.size.cols / 2, z.size.cols - 1] {
+                var expected: f64 = 0
+                if i == 0 {
+                    for p in 0..<k {
+                        expected += f64(a.get(r, p)?) * f64(b.get(j, p)?)
+                    }
+                } else if i == 1 {
+                    for p in 0..<n {
+                        expected += f64(c.get(r, p)?) * f64(b.get(p, j)?)
+                    }
+                } else {
+                    for p in 0..<m {
+                        expected += f64(c.get(p, r)?) * f64(a.get(p, j)?)
+                    }
+                }
+                if !(core.abs(expected - f64(z.get(r, j)?)) < 0.0001) {
+                    return .err(.invalid_data)
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+func embedding_gradient<B: l.Backend>(_ backend: borrowing B, _ m: Int) -> Result<(), l.Error>
+    uses system.Clock {
+    var t = l.Tape.create()
+    let w = t.input(l.matrix_shape(49152, 576), trainable: true)?
+    let ids = t.input(l.matrix_shape(m, 1))?
+    let tokens = t.lookup(w, ids)?
+    let seed = t.input(tokens.size)?
+    let grad = t.vjp(tokens, seed: seed)?
+    let scatter = grad.get(w)?
+    var s = backend.prepare(t.plan(core.read_span([scatter]))?)?
+    var index = core.buffer<f32>(capacity: m)
+    for i in 0..<m {
+        index.append(f32((i % 7) * 7000))
+    }
+    s.upload(ids, l.Matrix.from(ids.size, consume index)?)?
+    s.upload(seed, l.full(seed.size, 1)?)?
+    s.run(.replay)?
+    for _ in 0..<5 {
+        let us = time(&s)?
+        print("scatter \(m) us \(us)")
+    }
+    let result = s.download(scatter)?
+    for i in 0..<7 {
+        let count = (m + 6 - i) / 7
+        if result.get(7000 * i, 575)? != f32(count) {
+            return .err(.invalid_data)
+        }
+    }
+    if result.get(49151, 0)? != 0 {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+func projections<B: l.Backend>(_ backend: B) -> Result<(), l.Error> uses system.Clock {
+    for rows in [32, 128, 512] {
+        for n in [192, 576, 1536] {
+            projection(backend, rows, 576, n, backward: false)?
+            if rows == 128 {
+                projection(backend, rows, 576, n, backward: true)?
+            }
+        }
+        projection(backend, rows, 1536, 576, backward: false)?
+        if rows < 512 {
+            embedding_gradient(backend, rows)?
+        }
+    }
+    projection(backend, 128, 576, 49152, backward: true)?
+    return .ok(())
+}

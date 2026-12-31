@@ -1,0 +1,175 @@
+import core
+import limba as l
+
+public struct GenerationRequest {
+    public let id: Int
+    public let prompt: core.Array<i32>
+    public let max_new_tokens: Int
+    public let sampling: Sampling = Sampling()
+    public let seed: u64 = 67
+    public let ignore_eos: Bool = false
+}
+
+public struct GeneratedToken {
+    public let id: Int
+    public let token: i32
+    public let finished: Bool
+}
+
+public struct ContinuousBatch<S: l.Session>: GenerativeModel {
+    var decoder: GenerationSession<S>
+    var requests: core.Buffer<Optional<GenerationRequest>>
+    var keys: core.Buffer<l.Key>
+    var next: core.Buffer<i32>
+    var live: Int = 0
+
+    public static func create(_ session: GenerationSession<S>) -> ContinuousBatch<S> {
+        let n = session.lengths.count()
+        return ContinuousBatch<S>(
+            decoder: consume session,
+            requests: core.buffer_repeating(Optional<GenerationRequest>.none, count: n),
+            keys: core.buffer_repeating(l.Key(state: 0), count: n),
+            next: core.buffer_repeating(i32(-1), count: n)
+        )
+    }
+
+    public func active() -> Int {
+        return self.live
+    }
+
+    public func available() -> Int {
+        return self.requests.count() - self.live
+    }
+
+    public mutating func submit(_ request: GenerationRequest) -> Result<(), l.Error> {
+        let n = self.requests.count()
+        var slot = n
+        for i in 0..<n {
+            if let current = self.requests[i] {
+                if current.id == request.id {
+                    return .err(.duplicate)
+                }
+            } else if slot == n {
+                slot = i
+            }
+        }
+        if slot == n {
+            return .err(.exhausted)
+        }
+        let vocabulary = self.decoder.model.config.vocabulary
+        if request.prompt.count() < 1 || request.max_new_tokens < 1 ||
+            !request.sampling.valid(vocabulary) {
+            return .err(.invalid_data)
+        }
+        // The final sampled token is returned without feeding it back.
+        if request.max_new_tokens - 1 > self.decoder.model.capacity - request.prompt.count() {
+            return .err(.bounds)
+        }
+        for token in request.prompt {
+            if token < 0 || Int(token) >= vocabulary {
+                return .err(.bounds)
+            }
+        }
+        // Advancing from zero overwrites each old KV pair before attention
+        // can read it. The unused tail remains outside the visible prefix.
+        self.decoder.lengths[slot] = 0
+        self.keys[slot] = l.Key(state: request.seed)
+        self.requests[slot] = .some(request)
+        self.live += 1
+        return .ok(())
+    }
+
+    mutating func release(_ i: Int) {
+        self.requests[i] = .none
+        self.next[i] = -1
+        self.live -= 1
+    }
+
+    public mutating func cancel(_ id: Int) -> Result<(), l.Error> {
+        for i in 0..<self.requests.count() {
+            if let request = self.requests[i] {
+                if request.id == id {
+                    self.release(i)
+                    return .ok(())
+                }
+            }
+        }
+        return .err(.bounds)
+    }
+
+    public mutating func step() -> Result<core.Array<GeneratedToken>, l.Error> {
+        if self.live == 0 {
+            return .err(.exhausted)
+        }
+        for i in 0..<self.requests.count() {
+            if let request = self.requests[i] {
+                let pos = self.decoder.lengths[i]
+                if pos < request.prompt.count() {
+                    self.next[i] = request.prompt[pos]
+                }
+            }
+        }
+        let scores = self.decoder.step_batch(self.next.span())?
+        return self.sample(scores)
+    }
+
+    // Prefill resets the whole batch, so it is safe only when every live request
+    // is new.
+    public mutating func prefill(_ pre: Llama, _ source: inout S)
+        -> Result<core.Array<GeneratedToken>, l.Error> {
+        if self.live == 0 {
+            return .err(.exhausted)
+        }
+        if pre.ids.size.rows != self.requests.count() {
+            return .err(.shape)
+        }
+        let width = pre.ids.size.cols
+        var ids = core.buffer_zeroed<i32>(count: pre.ids.size.count())
+        var lengths = core.buffer_repeating(1, count: self.requests.count())
+        for i in 0..<self.requests.count() {
+            if let request = self.requests[i] {
+                if self.decoder.lengths[i] != 0 {
+                    return .err(.invalid_binding)
+                }
+                if request.prompt.count() > width {
+                    return .err(.bounds)
+                }
+                lengths[i] = request.prompt.count()
+                for j in 0..<lengths[i] {
+                    ids[i * width + j] = request.prompt[j]
+                }
+            }
+        }
+        let scores = self.decoder.prefill_batch(
+            pre,
+            &source,
+            ids.span(),
+            lengths: lengths.span()
+        )?
+        return self.sample(scores)
+    }
+
+    mutating func sample(_ scores: l.Matrix) -> Result<core.Array<GeneratedToken>, l.Error> {
+        var events = core.buffer<GeneratedToken>(capacity: self.live)
+        for i in 0..<self.requests.count() {
+            guard let request = self.requests[i] else {
+                continue
+            }
+            let emitted = self.decoder.lengths[i] - request.prompt.count() + 1
+            if emitted < 1 {
+                continue
+            }
+            let token = request.sampling.select(scores, key: &self.keys[i], row: i)?
+            let done = emitted == request.max_new_tokens || (
+                !request.ignore_eos && Int(token) == self.decoder.model.config.eos
+            )
+            events.append(GeneratedToken(id: request.id, token: token, finished: done))
+            if done {
+                self.release(i)
+            } else {
+                self.next[i] = token
+            }
+        }
+        return .ok(core.freeze(consume events))
+    }
+}

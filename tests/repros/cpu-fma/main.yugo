@@ -1,0 +1,16 @@
+import core
+import simd
+
+func main() -> Int {
+    var a: simd.Vector<f32, 16> = [1.0; 16]
+    let b: simd.Vector<f32, 16> = [2.0; 16]
+    var result: simd.Vector<f32, 16> = [0.0; 16]
+    for i in 0..<256 {
+        a.lanes[0] = f32(i)
+        result = core.fma(a, b, result)
+    }
+    if result.lanes[0] != 65280 || result.lanes[15] != 512 {
+        return 1
+    }
+    return 0
+}

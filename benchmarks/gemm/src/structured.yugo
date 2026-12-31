@@ -1,0 +1,106 @@
+import core
+import io
+import system
+import limba as l
+import limba_cpu as cpu
+
+func measure_vjp(
+    _ name: StaticString,
+    _ workers: Int,
+    _ s: inout cpu.CpuSession,
+    _ outputs: ReadSpan<l.Value>
+) -> Result<(), l.Error> uses system.Clock {
+    for _ in 0..<8 {
+        s.run(.replay)?
+    }
+    var groups: [f64; 7] = [0; 7]
+    for i in 0..<7 {
+        let start = micros()?
+        for _ in 0..<16 {
+            s.run(.replay)?
+        }
+        groups[i] = (micros()? - start) / 16
+    }
+    var digest: u64 = 14695981039346656037
+    for value in outputs {
+        let data = s.download(value)?.dense()
+        for x in data {
+            let bits = core.bit_pattern32(x)
+            assert((bits & 0x7f800000) != 0x7f800000)
+            digest = (digest ^ u64(bits)) &* 1099511628211
+        }
+    }
+    for us in groups {
+        print("vjp \(workers) \(name) \(digest) us \(us)")
+    }
+    return .ok(())
+}
+
+func embedding(_ workers: Int) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let ids = t.input(l.matrix_shape(256, 256))?
+    let w = t.input(l.matrix_shape(256, 192), trainable: true)?
+    let result = t.mm(ids, w)?
+    let seed = t.input(result.size)?
+    let g = t.vjp(result, seed: seed)?
+    let outputs = [result, g.get(w)?]
+    var s = cpu.Cpu(workers: workers).prepare(t.plan(core.read_span(outputs))?)?
+    var rows = core.buffer_zeroed<f32>(count: ids.size.count())
+    for r in 0..<256 {
+        rows[r * 256 + (r * 17) % 93] = 1
+    }
+    s.upload(ids, l.Matrix.from(ids.size, consume rows)?)?
+    var key = l.Key(state: 67)
+    s.upload(w, key.matrix(w.size, scale: 0.25)?)?
+    s.upload(seed, key.matrix(seed.size, scale: 0.25)?)?
+    return measure_vjp("embedding", workers, &s, core.read_span(outputs))
+}
+
+func activation(_ workers: Int) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(256, 768), trainable: true)?
+    let y = t.unary(l.op_gelu, x)?
+    let seed = t.input(x.size)?
+    let g = t.vjp(y, seed: seed)?
+    let outputs = [y, g.get(x)?]
+    var s = cpu.Cpu(workers: workers).prepare(t.plan(core.read_span(outputs))?)?
+    var key = l.Key(state: 67)
+    s.upload(x, key.matrix(x.size, scale: 3)?)?
+    s.upload(seed, key.matrix(x.size, scale: 0.25)?)?
+    return measure_vjp("gelu", workers, &s, core.read_span(outputs))
+}
+
+func head(_ workers: Int, _ sequence: Int) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let q = t.input(l.matrix_shape(256, 48), trainable: true)?
+    let k = t.input(q.size, trainable: true)?
+    let v = t.input(q.size, trainable: true)?
+    let scores = t.mm(q, t.matrix_transpose(k)?)?
+    let p = t.causal(t.affine(scores, 1.0 / core.sqrt(f32(48)))?, sequence: sequence)?
+    let y = t.mm(p, v)?
+    let seed = t.input(y.size)?
+    let g = t.vjp(y, seed: seed)?
+    let outputs = [y, g.get(q)?, g.get(k)?, g.get(v)?]
+    var s = cpu.Cpu(workers: workers).prepare(t.plan(core.read_span(outputs))?)?
+    var key = l.Key(state: 67)
+    for x in [q, k, v, seed] {
+        s.upload(x, key.matrix(x.size, scale: 0.5)?)?
+    }
+    return measure_vjp(
+        if sequence ==
+            256 { "head_1x256" } else { "head_8x32" },
+        workers,
+        &s,
+        core.read_span(outputs)
+    )
+}
+
+func structured() -> Result<(), l.Error> uses system.Clock {
+    for workers in [1, 4] {
+        embedding(workers)?
+        activation(workers)?
+        head(workers, 256)?
+        head(workers, 32)?
+    }
+    return .ok(())
+}

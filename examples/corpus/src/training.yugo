@@ -1,0 +1,1350 @@
+import limba_runtime as runtime
+import core
+import io
+import system
+import text
+import math
+import limba as l
+import limba_train as train
+import limba_data as data
+import limba_cpu as cpu
+import limba_metal as metal
+import limba_nn as nn
+import limba_models as models
+import limba_hf as hf
+import limba_io as codec
+import limba_eval as evaluation
+
+const toolchain: StaticString = "15ff0d7432f0b0c97a5f47cfc3fbd20906a02e85"
+
+func real(_ value: core.Array<u8>) -> Result<f64, l.Error> {
+    guard case .ok(let view) = text.validate(value.span()) else {
+        return .err(.invalid_data)
+    }
+    guard case .ok(let n) = text.parse_f64(view) else {
+        return .err(.invalid_data)
+    }
+    if !core.is_finite(n) || n < 0 || n > 3.4e38 {
+        return .err(.invalid_data)
+    }
+    return .ok(n)
+}
+
+struct Settings {
+    var sample: SampleSettings
+    var path: core.Array<u8>
+    var device: core.Array<u8>
+    var schedule: core.Array<u8>
+    var source: core.Array<u8>
+    var initial: core.Array<u8>
+    var model: core.Array<u8>
+    var rank: Int = 0
+    var alpha: f32 = 0
+    var targets: Int = 0
+    var workers: Int = 1
+    var layout: Bool = false
+    var recompute: Bool = false
+    var batch: Int = 4
+    var seed: Int = 67
+    var init_seed: Int = -1
+    var data_seed: Int = -1
+    var dropout_seed: Int = -1
+    var exact_tokens: Bool = false
+
+    func stream(_ value: Int) -> u64 {
+        return u64(if value < 0 { self.seed } else { value })
+    }
+    func training_id(_ original: u64) -> u64 {
+        if self.init_seed < 0 && self.data_seed < 0 && self.dropout_seed < 0 {
+            return original
+        }
+        var id = data.fingerprint(core.string_bytes("streams-v1"), original)
+        for s in [self.stream(self.init_seed), self.stream(self.data_seed)] {
+            id = (id ^ s) &* 1099511628211
+        }
+        return id
+    }
+    var limit: Int = 0
+    var unit: train.Budget = .steps
+    var accumulate: Int = 1
+    var lr: f32 = 0.001
+    var minimum: f32 = 0
+    var warmup: Int = 0
+    var warm_tokens: Bool = false
+    var clip: f32 = 1
+    var decay: f32 = 0.01
+    var log_every: Int = 1
+    var eval_every: Int = 0
+    var save_every: Int = 0
+    var patience: Int = 0
+    var delta: f64 = 0
+    var keep: Int = 3
+    var freeze_embeddings: Bool = false
+    var frozen_layers: Int = 0
+    var no_decay: Bool = false
+    var embedding_lr: f32 = 1
+    var layers: Int = 1
+    var looped: Bool = false
+    var iterations: Int = 1
+    var intermediate_weight: f32 = 0
+    var dropout: f32 = 0
+    var heads: Int = 2
+    var width: Int = 32
+
+    func lora() -> Result<Optional<models.LoRA>, l.Error> {
+        if self.rank == 0 {
+            if self.alpha != 0 || self.targets != 0 {
+                return .err(.invalid_data)
+            }
+            return .ok(.none)
+        }
+        if self.model.count() == 0 || self.freeze_embeddings || self.frozen_layers != 0 ||
+            self.embedding_lr != 1 || self.no_decay {
+            return .err(.invalid_data)
+        }
+        let alpha = if self.alpha == 0 { f32(self.rank) } else { self.alpha }
+        let mask = if self.targets == 0 { models.lora_q | models.lora_v } else { self.targets }
+        return .ok(.some(models.LoRA(rank: self.rank, alpha: alpha, targets: mask)))
+    }
+    func accelerator() -> Optional<metal.Metal> {
+        let grouped = self.model.count() > 0 || (self.heads > 0 && self.width / self.heads == 64)
+        return metal_backend(self.device, windows: self.batch > 1 && grouped)
+    }
+    mutating func parse(_ key: core.Array<u8>, _ value: core.Array<u8>) -> Result<(), l.Error> {
+        if same(key, "--recompute") {
+            self.recompute = true
+        } else if same(key, "--lora-rank") {
+            if self.rank != 0 {
+                return .err(.duplicate)
+            }
+            self.rank = integer(value)?
+            if self.rank < 1 {
+                return .err(.invalid_data)
+            }
+        } else if same(key, "--lora-alpha") {
+            if self.alpha != 0 {
+                return .err(.duplicate)
+            }
+            self.alpha = f32(real(value)?)
+            if self.alpha <= 0 {
+                return .err(.invalid_data)
+            }
+        } else if same(key, "--lora-targets") {
+            if self.targets != 0 {
+                return .err(.duplicate)
+            }
+            var start = 0
+            let names = value.span()
+            for i in 0..<value.count() + 1 {
+                if i == value.count() || value[i] == 44 {
+                    self.targets = hf.add_target(self.targets, names[start..<i])?
+                    start = i + 1
+                }
+            }
+        } else if same(key, "--model") {
+            self.model = value
+        } else if same(key, "--workers") {
+            self.workers = integer(value)?
+        } else if same(key, "--data") {
+            self.path = value
+        } else if same(key, "--device") {
+            self.device = value
+        } else if same(key, "--schedule") {
+            self.schedule = value
+        } else if same(key, "--source-data") {
+            self.source = value
+        } else if same(key, "--init-from") {
+            self.initial = value
+        } else if same(key, "--batch") {
+            self.batch = integer(value)?
+        } else if same(key, "--seed") {
+            self.seed = integer(value)?
+        } else if same(key, "--init-seed") {
+            self.init_seed = integer(value)?
+        } else if same(key, "--data-seed") {
+            self.data_seed = integer(value)?
+        } else if same(key, "--dropout-seed") {
+            self.dropout_seed = integer(value)?
+        } else if same(key, "--exact-tokens") {
+            self.exact_tokens = true
+        } else if same(key, "--max-steps") || same(key, "--max-tokens") || same(key, "--epochs") {
+            if self.limit != 0 {
+                return .err(.invalid_data)
+            }
+            self.limit = integer(value)?
+            if self.limit == 0 {
+                return .err(.invalid_data)
+            }
+            if same(key, "--epochs") {
+                self.unit = .epochs
+            }
+            if same(key, "--max-tokens") {
+                self.unit = .tokens
+            }
+        } else if same(key, "--accumulate") {
+            self.accumulate = integer(value)?
+        } else if same(key, "--lr") {
+            self.lr = f32(real(value)?)
+        } else if same(key, "--min-lr") {
+            self.minimum = f32(real(value)?)
+        } else if same(key, "--warmup-steps") || same(key, "--warmup-tokens") {
+            if self.warmup != 0 {
+                return .err(.invalid_data)
+            }
+            self.warmup = integer(value)?
+            self.warm_tokens = same(key, "--warmup-tokens")
+        } else if same(key, "--clip") {
+            self.clip = f32(real(value)?)
+        } else if same(key, "--weight-decay") {
+            self.decay = f32(real(value)?)
+        } else if same(key, "--log-every") {
+            self.log_every = integer(value)?
+        } else if same(key, "--eval-every") {
+            self.eval_every = integer(value)?
+        } else if same(key, "--save-every") {
+            self.save_every = integer(value)?
+        } else if same(key, "--patience") {
+            self.patience = integer(value)?
+        } else if same(key, "--min-delta") {
+            self.delta = real(value)?
+        } else if same(key, "--keep-last") {
+            self.keep = integer(value)?
+        } else if same(key, "--freeze-embeddings") {
+            self.freeze_embeddings = true
+        } else if same(key, "--freeze-layers") {
+            self.frozen_layers = integer(value)?
+        } else if same(key, "--no-decay-bias-norm") {
+            self.no_decay = true
+        } else if same(key, "--embedding-lr-multiplier") {
+            self.embedding_lr = f32(real(value)?)
+        } else if same(key, "--architecture") {
+            self.layout = true
+            self.looped = same(value, "looped-transformer")
+            if !self.looped && !same(value, "transformer") {
+                return .err(.invalid_data)
+            }
+        } else if same(key, "--iterations") {
+            self.layout = true
+            self.iterations = integer(value)?
+            if self.iterations < 1 {
+                return .err(.invalid_data)
+            }
+        } else if same(key, "--intermediate-weight") {
+            self.layout = true
+            self.intermediate_weight = f32(real(value)?)
+            if self.intermediate_weight >= 1 {
+                return .err(.invalid_data)
+            }
+        } else if same(key, "--dropout") {
+            self.layout = true
+            self.dropout = f32(real(value)?)
+            if self.dropout >= 1 {
+                return .err(.invalid_data)
+            }
+        } else if same(key, "--layers") {
+            self.layout = true
+            self.layers = integer(value)?
+        } else if same(key, "--heads") {
+            self.layout = true
+            self.heads = integer(value)?
+        } else if same(key, "--width") {
+            self.layout = true
+            self.width = integer(value)?
+        } else {
+            return self.sample.parse(key, value)
+        }
+        return .ok(())
+    }
+
+    func config(_ p: borrowing nn.Parameters) -> Result<train.TrainConfig, l.Error> {
+        var kind = train.Decay.constant
+        if same(self.schedule, "cosine") {
+            kind = .cosine
+        } else if same(self.schedule, "linear") {
+            kind = .linear
+        } else if !same(self.schedule, "constant") {
+            return .err(.invalid_data)
+        }
+        if self.warmup > 0 && self.warm_tokens != (self.unit == .tokens) {
+            return .err(.invalid_data)
+        }
+        let groups = data.decoder_groups(
+            p,
+            decay: self.decay,
+            no_decay: self.no_decay,
+            freeze_embeddings: self.freeze_embeddings,
+            frozen_layers: self.frozen_layers,
+            embedding_multiplier: self.embedding_lr
+        )
+        return .ok(
+            train.TrainConfig(
+                budget: self.unit,
+                limit: self.limit,
+                accumulate: self.accumulate,
+                schedule: train.Schedule(
+                    peak: self.lr,
+                    minimum: self.minimum,
+                    warmup: self.warmup,
+                    decay: kind
+                ),
+                optimizer: train.AdamWConfig(
+                    clip: self.clip,
+                    decay: self.decay,
+                    groups: .some(groups)
+                ),
+                eval_every: self.eval_every,
+                save_every: self.save_every,
+                log_every: self.log_every,
+                patience: self.patience,
+                min_delta: self.delta,
+                seed: self.stream(self.dropout_seed),
+                exact_tokens: self.exact_tokens
+            )
+        )
+    }
+}
+
+func fresh_settings() -> Settings {
+    return Settings(
+        sample: SampleSettings.create(),
+        path: literal(""),
+        device: literal("cpu"),
+        schedule: literal("constant"),
+        source: literal(""),
+        initial: literal(""),
+        model: literal("")
+    )
+}
+
+func absolute(_ path: core.Array<u8>) -> Result<core.Array<u8>, l.Error> uses system.Files {
+    if path.count() == 0 {
+        return .err(.invalid_data)
+    }
+    if path[0] == 47 {
+        return .ok(path)
+    }
+    guard case .ok(let cwd) = system.Files.current_directory(allocator: core.system_allocator()) else {
+        return .err(.invalid_data)
+    }
+    var out = core.copy_to_buffer(cwd)
+    out.append(47)
+    for c in path {
+        out.append(c)
+    }
+    return .ok(core.freeze(consume out))
+}
+func encode_settings(_ values: ReadSpan<core.Array<u8>>) -> core.Array<u8> {
+    var bytes = core.buffer<u8>(capacity: 512)
+    for b in core.string_bytes("LIMBA-RUN-2") {
+        bytes.append(b)
+    }
+    while bytes.count() < 48 {
+        bytes.append(0)
+    }
+    for value in values {
+        for c in value {
+            bytes.append(c)
+        }
+        bytes.append(0)
+    }
+    let hash = data.fingerprint(bytes.span())
+    for i in 0..<8 {
+        bytes.append(u8((hash >> u64(8 * i)) & 255))
+    }
+    return core.freeze(consume bytes)
+}
+func read_settings(_ dir: borrowing system.Directory) -> Result<Settings, l.Error> {
+    let file = train.load(dir, name: core.string_bytes("run.bin"), limit: 1048576)?
+    let bytes = file.span()
+    if bytes.count < 56 {
+        return .err(.checkpoint)
+    }
+    let end = bytes.count - 8
+    let legacy = core.bytes_equal(bytes[0..<11], core.string_bytes("LIMBA-RUN-1"))
+    if !legacy && !core.bytes_equal(bytes[0..<11], core.string_bytes("LIMBA-RUN-2")) {
+        return .err(.checkpoint)
+    }
+    let hash = data.fingerprint(bytes[0..<end])
+    for i in 0..<8 {
+        if u8((hash >> u64(8 * i)) & 255) != bytes[end + i] {
+            return .err(.checkpoint)
+        }
+    }
+    var options = fresh_settings()
+    var key: Optional<core.Array<u8>> = .none
+    var start = 48
+    for i in 48..<end {
+        if bytes[i] != 0 {
+            continue
+        }
+        let field = data.copy_bytes(bytes[start..<i])
+        if let name = key {
+            options.parse(name, field)?
+            key = .none
+        } else {
+            key = .some(field)
+        }
+        start = i + 1
+    }
+    if start != end {
+        return .err(.checkpoint)
+    }
+    if let _ = key {
+        return .err(.checkpoint)
+    }
+    // Older runs need their original multi-window kernel to reproduce the
+    // checkpoint.
+    if legacy && same(options.device, "metal") && options.batch > 1 {
+        options.device = literal("metal-tiled")
+    }
+    return .ok(options)
+}
+func quoted(_ bytes: core.Array<u8>) -> Result<core.Array<u8>, l.Error> {
+    var out = core.buffer<u8>(capacity: bytes.count() + 2)
+    out.append(34)
+    for c in bytes {
+        if c < 32 {
+            return .err(.invalid_data)
+        }
+        if c == 34 || c == 92 {
+            out.append(92)
+        }
+        out.append(c)
+    }
+    out.append(34)
+    return .ok(core.freeze(consume out))
+}
+func record(_ opt: Settings, _ c: data.Corpus, _ params: Int, _ identity: u64)
+    -> Result<core.Array<u8>, l.Error> {
+    let escaped = quoted(opt.path)?
+    guard case .ok(let path) = text.validate(escaped.span()) else {
+        return .err(.invalid_data)
+    }
+    guard case .ok(let device) = text.validate(opt.device.span()) else {
+        return .err(.invalid_data)
+    }
+    guard case .ok(let schedule) = text.validate(opt.schedule.span()) else {
+        return .err(.invalid_data)
+    }
+    let unit: StaticString = if opt.unit == .epochs {
+        "epochs"
+    } else if opt.unit == .tokens { "tokens" } else { "steps" }
+    let architecture: StaticString = if opt.model.count() > 0 {
+        "llama"
+    } else if opt.looped { "looped-transformer" } else { "transformer" }
+    let tok = tokenizer_hash(c)
+    let escaped_model = quoted(opt.model)?
+    guard case .ok(let model) = text.validate(escaped_model.span()) else {
+        return .err(.invalid_data)
+    }
+    var method = literal("null")
+    if let cfg = opt.lora()? {
+        let names = hf.target_names(cfg.targets)?
+        guard case .ok(let targets) = text.validate(names.span()) else {
+            return .err(.invalid_data)
+        }
+        method = train.formatted(
+            "{\"rank\":\(cfg.rank),\"alpha\":\(cfg.alpha),\"targets\":\(targets)}"
+        )?
+    }
+    guard case .ok(let lora) = text.validate(method.span()) else {
+        return .err(.invalid_data)
+    }
+    return train.formatted(
+        "{\"version\":1,\"lora\":\(lora),\"model\":\(model),\"workers\":\(opt.workers),\"recompute\":\(opt.recompute),\"data\":\(path),\"device\":\"\(device)\",\"yugo\":\"\(toolchain)\",\"identity\":\"\(identity)\",\"dataset\":\"\(c.identity)\",\"tokenizer\":\"\(tok)\",\"sft\":\(c.sft),\"sequence\":\(c.sequence),\"vocabulary\":\(c.vocabulary()),\"parameters\":\(params),\"width\":\(opt.width),\"heads\":\(opt.heads),\"architecture\":\"\(architecture)\",\"layers\":\(opt.layers),\"iterations\":\(opt.iterations),\"intermediate_weight\":\(opt.intermediate_weight),\"effective_depth\":\(opt.layers*opt.iterations),\"dropout\":\(opt.dropout),\"batch\":\(opt.batch),\"accumulate\":\(opt.accumulate),\"seed\":\(opt.seed),\"init_seed\":\(opt.stream(opt.init_seed)),\"data_seed\":\(opt.stream(opt.data_seed)),\"dropout_seed\":\(opt.stream(opt.dropout_seed)),\"exact_tokens\":\(opt.exact_tokens),\"budget\":\"\(unit)\",\"limit\":\(opt.limit),\"optimizer\":\"adamw\",\"lr\":\(opt.lr),\"min_lr\":\(opt.minimum),\"schedule\":\"\(schedule)\",\"warmup\":\(opt.warmup),\"clip\":\(opt.clip),\"weight_decay\":\(opt.decay),\"freeze_embeddings\":\(opt.freeze_embeddings),\"freeze_layers\":\(opt.frozen_layers),\"no_decay_bias_norm\":\(opt.no_decay),\"embedding_lr_multiplier\":\(opt.embedding_lr),\"eval_every\":\(opt.eval_every),\"save_every\":\(opt.save_every),\"log_every\":\(opt.log_every),\"keep_last\":\(opt.keep),\"patience\":\(opt.patience),\"min_delta\":\(opt.delta)}\n"
+    )
+}
+func tokenizer_hash(_ c: data.Corpus) -> u64 {
+    if let tok = c.external {
+        return data.fingerprint(tok.source.span())
+    }
+    return data.bpe_identity(c.tokenizer)
+}
+
+struct Network {
+    let model: data.BuiltinLanguageModel
+    let parameters: nn.Parameters
+    var trainer: train.Trainer
+    let base: nn.Parameters
+    let base_id: u64 = 0
+    let scorer: Optional<evaluation.Scorer> = .none
+
+    func export_weights<S: l.Session>(
+        _ bundle: borrowing hf.Bundle,
+        _ session: borrowing S,
+        _ dest: borrowing system.Directory,
+        _ shard: Int,
+        _ opt: Settings,
+        _ peft: Bool
+    ) -> Result<(), l.Error> {
+        if let cfg = opt.lora()? {
+            let adapter = hf.Adapter(
+                config: cfg,
+                weights: self.parameters.snapshot(session)?,
+                base: self.base_id
+            )
+            if peft {
+                return adapter.save(dest)
+            }
+            return bundle.export(
+                dest,
+                self.base,
+                session,
+                shard_bytes: shard,
+                adapter: .some(adapter)
+            )
+        }
+        if peft {
+            return .err(.unsupported)
+        }
+        return bundle.export(dest, self.parameters, session, shard_bytes: shard)
+    }
+
+    static func make(
+        _ opt: Settings,
+        _ corpus: data.Corpus,
+        _ backend: StaticString,
+        scoring: Bool = false,
+        iterations: Int = 0
+    ) -> Result<Network, l.Error> uses system.Files {
+        if opt.batch == 0 || opt.batch > 4096 / corpus.sequence || opt.width > 4096 ||
+            opt.layers > 128 || (opt.model.count() == 0 && opt.frozen_layers > opt.layers) ||
+            opt.keep < 1 || opt.keep > 100000 || (
+                opt.eval_every > 0 && corpus.validation.stats.windows == 0
+            ) {
+            return .err(.invalid_data)
+        }
+        if opt.intermediate_weight > 0 && (!opt.looped || opt.iterations < 2 ||
+            opt.model.count() > 0) {
+            io.eprint_line("Intermediate supervision needs at least two looped passes.")
+            return .err(.invalid_data)
+        }
+        if opt.model.count() > 0 {
+            let dir = data.directory(opt.model.span())?
+            let bundle = hf.Bundle.open(consume dir)?
+            return Network.llama(opt, corpus, backend, bundle, scoring: scoring)
+        }
+        if opt.layers < 1 || opt.iterations > 4096 / opt.layers || iterations > 4096 / opt.layers ||
+            (!opt.looped && (opt.iterations != 1 || iterations != 0)) {
+            io.eprint_line(
+                "Use --architecture looped-transformer for repeated blocks. Effective depth must be 1 to 4096."
+            )
+            return .err(.invalid_data)
+        }
+        if let _ = corpus.external {
+            return .err(.invalid_data)
+        }
+        let config = models.Config(
+            vocabulary: corpus.vocabulary(),
+            sequence: corpus.sequence,
+            width: opt.width,
+            heads: opt.heads,
+            layers: opt.layers,
+            batch: opt.batch,
+            iterations: if iterations > 0 { iterations } else { opt.iterations },
+            looped: opt.looped,
+            dropout: opt.dropout,
+            recompute: opt.recompute
+        )
+        let packed = runtime.Packed.local(config, seed: opt.stream(opt.init_seed))?
+        var identity = data.fingerprint(core.string_bytes(backend), corpus.identity)
+        for n in [opt.batch, opt.width, opt.heads, opt.layers] {
+            identity = (identity ^ u64(n)) &* 1099511628211
+        }
+        if opt.looped || opt.dropout > 0 {
+            identity = data.fingerprint(
+                core.string_bytes(if opt.looped { "looped-transformer" } else { "transformer" }),
+                identity
+            )
+            identity = (identity ^ u64(opt.iterations)) &* 1099511628211
+            identity = (identity ^ u64(core.bit_pattern32(opt.dropout))) &* 1099511628211
+        }
+        if opt.intermediate_weight > 0 {
+            identity = data.fingerprint(core.string_bytes("intermediate-loss-v1"), identity)
+            identity = (identity ^ u64(core.bit_pattern32(opt.intermediate_weight))) &* 1099511628211
+        }
+        return Network.compile(consume packed, opt, corpus, identity, scoring, false)
+    }
+}
+
+func transfer<B: l.Backend>(
+    _ backend: borrowing B,
+    _ options: Settings,
+    _ corpus: data.Corpus,
+    _ destination: borrowing nn.Parameters,
+    _ session: inout B.Engine
+) -> Result<(), l.Error> uses system.Files {
+    if options.initial.count() == 0 {
+        return .err(.checkpoint)
+    }
+    if options.source.count() > 0 {
+        let original = data.Corpus.open(options.source)?
+        if !original.tokenizer.compatible(corpus.tokenizer) || original.sequence !=
+            corpus.sequence || options.width != 32 || options.layers != 1 || options.heads != 2 {
+            return .err(.checkpoint)
+        }
+        let old = data.Experiment.create(
+            original,
+            backend: backend.name(),
+            batch: options.batch,
+            seed: u64(options.seed)
+        )?
+        let path = data.Path.resolve(options.initial.span())?
+        let file = train.load(path.parent, name: path.name.span(), limit: 268435456)?
+        var s = backend.prepare(old.update.plan)?
+        let _ = old.initialize(&s, archive: .some(file))?
+        return copy_weights(old.parameters, s, destination, &session)
+    }
+    let root = data.directory(options.initial.span())?
+    var opt = read_settings(root)?
+    if opt.limit == 0 {
+        opt.limit = Int.max_value
+    }
+    let original = data.Corpus.open(opt.path)?
+    if !original.tokenizer.compatible(corpus.tokenizer) || original.sequence != corpus.sequence ||
+        options.width != opt.width || options.layers != opt.layers || options.heads != opt.heads {
+        return .err(.checkpoint)
+    }
+    // Weight transfer may change the batch size. Check the source archive
+    // against its own Metal reduction policy before copying its weights.
+    var identity = backend.name()
+    if let _ = options.accelerator() {
+        if let source = opt.accelerator() {
+            identity = source.name()
+        }
+    }
+    var old = Network.make(opt, original, identity)?
+    let manager = train.CheckpointManager.open(root, create: false)?
+    let file = manager.read()?
+    var s = backend.prepare(old.trainer.plan())?
+    old.trainer.resume(&s, file.span())?
+    return copy_weights(old.parameters, s, destination, &session)
+}
+func copy_weights<S: l.Session>(
+    _ p: borrowing nn.Parameters,
+    _ source: borrowing S,
+    _ q: borrowing nn.Parameters,
+    _ target: inout S
+) -> Result<(), l.Error> {
+    let a = p.items()
+    let b = q.items()
+    if a.count != b.count {
+        return .err(.checkpoint)
+    }
+    for i in 0..<a.count {
+        if a[i].name != b[i].name || a[i].layer != b[i].layer {
+            return .err(.checkpoint)
+        }
+        target.upload(b[i].value, source.download(a[i].value)?)?
+    }
+    return .ok(())
+}
+
+struct PipeSink: train.ArchiveSink {
+    var out: io.Output
+    mutating func emit(_ data: ReadSpan<u8>) -> Result<(), l.Error> {
+        if case .err(_) = self.out.write_all(data) {
+            return .err(.checkpoint)
+        }
+        return .ok(())
+    }
+}
+func stream_final<S: l.Session>(_ trainer: borrowing train.Trainer, _ session: borrowing S)
+    -> Result<(), l.Error> {
+    var sink = PipeSink(out: io.stdout())
+    let n = trainer.archive_bytes()?
+    print("archive_bytes \(n)")
+    return trainer.stream(session, &sink)
+}
+struct Invocation {
+    let adapter: core.Array<u8>
+    let trace: core.Array<u8>
+    let profile_at: Int
+    let profile_mode: l.Mode
+    func console(_ every: Int) -> train.Console {
+        return train.Console(
+            every: every,
+            profile_at: self.profile_at,
+            profile_mode: self.profile_mode
+        )
+    }
+    func write_trace(_ console: borrowing train.Console) -> Result<(), l.Error> uses system.Files {
+        if self.trace.count() == 0 {
+            return .ok(())
+        }
+        guard let passes = console.captured else {
+            print("training ended before the requested profile step")
+            return .err(.invalid_data)
+        }
+        let bytes = l.chrome_trace(passes.span())?
+        let dest = data.Path.resolve(self.trace.span())?
+        var file = codec.create(dest.parent, dest.name)?
+        codec.write(&file, bytes.span())?
+        if case .err(_) = file.close() {
+            return .err(.checkpoint)
+        }
+        return .ok(())
+    }
+    let stream_final: Bool
+    let export_final: core.Array<u8>
+    let plan_only: Bool
+    let memory_limit: Int
+    let root: core.Array<u8>
+    let resume: Bool
+    let evaluate: Bool
+    let best: Bool
+    let steps: Int
+    let record: core.Array<u8>
+}
+func managed<B: l.WeightBackend>(_ backend: B, _ opt: Settings, _ job: Invocation) -> Result<(),
+    l.Error> uses system.Files, system.Clock, system.Entropy {
+    let corpus = data.Corpus.open(opt.path)?
+    let validation = corpus.validation.stats.windows > 0
+    if job.evaluate && !validation {
+        return .err(.invalid_data)
+    }
+    var net = Network.make(opt, corpus, backend.name())?
+    var initial: Optional<hf.Adapter> = .none
+    if job.adapter.count() > 0 {
+        guard let cfg = opt.lora()? else {
+            return .err(.invalid_data)
+        }
+        let dir = data.directory(job.adapter.span())?
+        initial = .some(hf.Adapter.read(dir, cfg, net.parameters, base: net.base_id)?)
+    }
+    if opt.looped || opt.dropout > 0 {
+        print(
+            "physical_layers \(opt.layers) iterations \(opt.iterations) effective_depth \(opt.layers*opt.iterations) dropout \(opt.dropout) parameters \(net.parameters.count())"
+        )
+    }
+    let planned = net.trainer.plan()
+    var plans = core.buffer<runtime.LocalPlan>(capacity: 1)
+    var sampling_bytes = 0
+    var sampling_workspace = 0
+    if opt.sample.requested && !job.evaluate && !job.stream_final {
+        let options = opt.sample.opt
+        if job.root.count() == 0 || opt.sample.every < 1 || options.count < 1 || options.top_p <=
+            0 || options.top_p > 1 || options.top_k >= corpus.vocabulary() ||
+            !core.is_finite(options.temperature) {
+            io.eprint_line(
+                "Sampling requires --run-dir, positive --sample-every and valid sampling parameters."
+            )
+            return .err(.invalid_data)
+        }
+        guard case .learned(let local) = net.model else {
+            io.eprint_line("Interval samples require a locally trained decoder.")
+            return .err(.unsupported)
+        }
+        let graph = runtime.LocalPlan.create(local.decoder.config, 1)?
+        if job.plan_only || job.memory_limit > 0 {
+            let estimate = backend.storage(graph.plan)?
+            sampling_bytes = estimate.plan_bytes + graph.params.count() * 4
+            sampling_workspace = estimate.workspace_bytes
+            print(
+                "sampling_bytes \(sampling_bytes) sampling_workspace_bytes \(sampling_workspace)"
+            )
+        }
+        plans.append(consume graph)
+    }
+    if job.plan_only || job.memory_limit > 0 {
+        let training = backend.storage(planned)?
+        var slots = training.plan_bytes
+        var workspace = training.workspace_bytes
+        var saved = training.eliminated_bytes()
+        var shared = 0
+        var host = 0
+        for p in net.base.items() {
+            host += backend.shared_host_bytes(p.initial)
+        }
+        if opt.eval_every > 0 || job.evaluate {
+            shared = net.base.count() * 4
+            let valid = backend.storage(net.trainer.forward)?
+            slots += valid.plan_bytes
+            workspace += valid.workspace_bytes
+            saved += valid.eliminated_bytes()
+        }
+        let resident = slots - shared + (net.parameters.count() + net.base.count()) * 4 - host +
+            sampling_bytes
+        workspace += sampling_workspace
+        print(
+            "training_slot_bytes \(training.plan_bytes) validation_slot_bytes \(slots - training.plan_bytes) eliminated_bytes \(saved) workspace_bytes \(workspace)"
+        )
+        print("shared_weight_bytes \(shared) shared_host_bytes \(host)")
+        print("planned_bytes \(resident) checkpoint_bytes \(net.trainer.archive_bytes()?)")
+        if job.memory_limit > 0 && (resident - 1) / 1048576 >= job.memory_limit {
+            return .err(.exhausted)
+        }
+        if job.plan_only {
+            let params = net.parameters.count() + net.base.count()
+            let stats = corpus.training.stats
+            print(
+                "{\"event\":\"plan\",\"yugo\":\"\(toolchain)\",\"identity\":\"\(net.trainer.identity)\",\"backend\":\"\(backend.name())\",\"dataset\":\"\(corpus.identity)\",\"tokenizer\":\"\(tokenizer_hash(corpus))\",\"sft\":\(corpus.sft),\"vocabulary\":\(corpus.vocabulary()),\"sequence\":\(corpus.sequence),\"windows\":\(stats.windows),\"supervised\":\(stats.supervised),\"validation_windows\":\(corpus.validation.stats.windows),\"width\":\(opt.width),\"heads\":\(opt.heads),\"layers\":\(opt.layers),\"iterations\":\(opt.iterations),\"intermediate_weight\":\(opt.intermediate_weight),\"effective_depth\":\(opt.layers*opt.iterations),\"parameters\":\(params),\"trainable\":\(net.trainer.trainable),\"frozen\":\(params-net.trainer.trainable),\"planned_bytes\":\(resident),\"workspace_bytes\":\(workspace),\"checkpoint_bytes\":\(net.trainer.archive_bytes()?),\"forward_flops\":\(net.trainer.forward.product_flops()),\"train_flops\":\(planned.product_flops())}"
+            )
+            return .ok(())
+        }
+    }
+    var samplers = core.buffer<TrainingSampler<B.Engine>>(capacity: 1)
+    if let graph = plans.pop() {
+        let engine = backend.prepare(graph.plan)?
+        let decoder = models.DecoderGenerationSession<B.Engine>.create(
+            graph.model,
+            consume engine
+        )?
+        samplers.append(
+            TrainingSampler<B.Engine>(
+                config: opt.sample,
+                prompts: local_prompts(corpus.tokenizer, opt.sample.texts())?,
+                tokenizer: corpus.tokenizer,
+                source: net.parameters.state_dict(),
+                params: graph.params.state_dict(),
+                session: consume decoder
+            )
+        )
+    }
+    let weights = nn.FrozenWeights<B>.create(consume backend, net.base)?
+    var session = weights.prepare(planned)?
+
+    let create = !job.resume && !job.evaluate
+    if create {
+        net.trainer.initialize(&session, net.parameters)?
+        if let adapter = initial {
+            net.parameters.load_state(&session, adapter.weights)?
+        }
+        if opt.initial.count() > 0 || opt.source.count() > 0 {
+            transfer(weights.backend, opt, corpus, net.parameters, &session)?
+        }
+    }
+    var evaluation = train.DeferredEvaluation<nn.FrozenWeights<B>>.create(
+        consume weights,
+        net.trainer.forward
+    )
+    var valid = data.CorpusTask.prepare(corpus, net.model, validation: validation)?
+    if job.root.count() == 0 {
+        var source = data.CorpusTask.prepare(corpus, net.model, seed: opt.stream(opt.data_seed))?
+        var console = job.console(opt.log_every)
+        let _ = net.trainer.fit(
+            &session,
+            &source,
+            evaluation: &evaluation,
+            validation: &valid,
+            callback: &console,
+            steps: job.steps
+        )?
+        job.write_trace(console)?
+        if job.export_final.count() > 0 {
+            let dir = data.directory(opt.model.span())?
+            let bundle = hf.Bundle.open(consume dir)?
+            let dest = new_directory(job.export_final)?
+            net.export_weights(bundle, session, dest, 200000000, opt, opt.rank > 0)?
+        }
+        if job.stream_final {
+            return stream_final(net.trainer, session)
+        }
+        return .ok(())
+    }
+    if create {
+        let dest = data.Path.resolve(job.root.span())?
+        if case .err(_) = dest.parent.create_directory(
+            dest.name.span(),
+            allocator: core.system_allocator()
+        ) {
+            print("choose a new run directory or use --resume-latest")
+            return .err(.checkpoint)
+        }
+    }
+    let root = data.directory(job.root.span())?
+    let manager = train.CheckpointManager.open(root, create: create, keep: opt.keep)?
+    if create {
+        let json = record(opt, corpus, net.parameters.count(), net.trainer.identity)?
+        if opt.sample.requested {
+            var config = core.copy_to_buffer(json)
+            config.truncate(count: json.count() - 2)
+            codec.append(&config, ",\"sampling\":")
+            opt.sample.json(&config)?
+            codec.append(&config, ",\"sample_prompts\":[")
+            let prompts = opt.sample.texts()
+            for i in 0..<prompts.count() {
+                if i > 0 {
+                    config.append(44)
+                }
+                codec.json_text(&config, prompts[i])
+            }
+            codec.append(&config, "]}\n")
+            train.save(root, name: core.string_bytes("config.json"), bytes: config.span())?
+        } else {
+            train.save(root, name: core.string_bytes("config.json"), bytes: json.span())?
+        }
+        train.save(root, name: core.string_bytes("run.bin"), bytes: job.record.span())?
+    } else {
+        net.trainer.resume_file(&session, manager, best: job.best)?
+    }
+    if job.evaluate {
+        let before = now()?
+        let mean = net.trainer.evaluate(session, &evaluation, &valid)?
+        let loss = mean.value()?
+        print(
+            "validation step \(net.trainer.state().step) loss \(loss) perplexity \(math.exp(loss)) supervised \(mean.count)"
+        )
+        print(
+            "{\"event\":\"validation\",\"step\":\(net.trainer.state().step),\"loss\":\(loss),\"supervised\":\(mean.count),\"duration_ms\":\(elapsed(before, now()?))}"
+        )
+        return .ok(())
+    }
+    var source = data.CorpusTask.prepare(
+        corpus,
+        net.model,
+        seed: opt.stream(opt.data_seed),
+        position: net.trainer.state().sample
+    )?
+    if job.stream_final {
+        var console = job.console(opt.log_every)
+        let _ = net.trainer.fit(
+            &session,
+            &source,
+            evaluation: &evaluation,
+            validation: &valid,
+            callback: &console,
+            steps: job.steps
+        )?
+        job.write_trace(console)?
+        return stream_final(net.trainer, session)
+    }
+    let metrics = train.JsonLogger.open(root, every: opt.log_every, language: true)?
+    var logger = train.RunLogger(
+        checkpoints: consume manager,
+        metrics: consume metrics,
+        console: job.console(opt.log_every)
+    )
+    let final: train.TrainState
+    if let sampler = samplers.pop() {
+        let dir = data.child(root, core.string_bytes("samples"), create: create)?
+        var sampling = SampleLogger<B.Engine>(
+            logger: consume logger,
+            sampler: consume sampler,
+            dir: consume dir
+        )
+        final = net.trainer.fit(
+            &session,
+            &source,
+            evaluation: &evaluation,
+            validation: &valid,
+            callback: &sampling,
+            steps: job.steps
+        )?
+        job.write_trace(sampling.logger.console)?
+    } else {
+        final = net.trainer.fit(
+            &session,
+            &source,
+            evaluation: &evaluation,
+            validation: &valid,
+            callback: &logger,
+            steps: job.steps
+        )?
+        job.write_trace(logger.console)?
+    }
+    let report = train.summary(final)?
+    train.save(root, name: core.string_bytes("summary.json"), bytes: report.span())?
+    print("completed updates \(final.step) tokens \(final.tokens) best_step \(final.best_step)")
+    return .ok(())
+}
+func train_command(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Clock, system.Entropy {
+    let evaluation = same(args[1], "evaluate")
+    var trace = literal("")
+    var adapter = literal("")
+    var profile_at = 0
+    var profile_mode = l.Mode.replay
+    var stream_final = false
+    var plan_only = false
+    var memory_limit = 0
+    var export_final = literal("")
+    var resume = false
+    var best = false
+    var root = literal("")
+    var cap = 0
+    var options = fresh_settings()
+    var values = core.buffer<core.Array<u8>>(capacity: args.count())
+    var overrides = core.buffer<core.Array<u8>>(capacity: 4)
+    var i = 2
+    while i < args.count() {
+        let k = args[i]
+        i += 1
+        if same(k, "--plan-only") {
+            plan_only = true
+            continue
+        }
+        if same(k, "--profile-eager") {
+            profile_mode = .eager
+            continue
+        }
+        if same(k, "--stream-final") {
+            stream_final = true
+            continue
+        }
+        if same(k, "--resume-latest") {
+            resume = true
+            continue
+        }
+        if same(k, "--best") {
+            best = true
+            continue
+        }
+        let flag = same(k, "--exact-tokens") || same(k, "--recompute") ||
+            same(k, "--freeze-embeddings") || same(k, "--no-decay-bias-norm")
+        if !flag && i == args.count() {
+            return .err(.invalid_data)
+        }
+        var v = if flag { literal("1") } else { args[i] }
+        if !flag {
+            i += 1
+        }
+        if same(k, "--adapter") {
+            if adapter.count() > 0 || v.count() == 0 {
+                return .err(.invalid_data)
+            }
+            adapter = v
+            continue
+        }
+        if same(k, "--profile") {
+            if v.count() == 0 || trace.count() > 0 {
+                return .err(.invalid_data)
+            }
+            trace = v
+            continue
+        }
+        if same(k, "--profile-step") {
+            profile_at = integer(v)?
+            if profile_at < 1 {
+                return .err(.invalid_data)
+            }
+            continue
+        }
+        if same(k, "--export-final") {
+            export_final = v
+            continue
+        }
+        if same(k, "--memory-limit-mib") {
+            memory_limit = integer(v)?
+            if memory_limit < 1 {
+                return .err(.invalid_data)
+            }
+            continue
+        }
+        if same(k, "--run-dir") {
+            root = v
+            continue
+        }
+        if same(k, "--steps") {
+            cap = integer(v)?
+            if cap == 0 {
+                return .err(.invalid_data)
+            }
+            continue
+        }
+        if same(k, "--log-every") || same(k, "--keep-last") {
+            overrides.append(k)
+            overrides.append(v)
+        }
+        if same(k, "--model") || same(k, "--data") || same(k, "--source-data") ||
+            same(k, "--init-from") {
+            v = absolute(v)?
+        }
+        options.parse(k, v)?
+        values.append(k)
+        values.append(v)
+    }
+    if trace.count() > 0 {
+        profile_at = core.max(1, profile_at)
+        if evaluation || plan_only || (cap > 0 && profile_at > cap) {
+            return .err(.invalid_data)
+        }
+    } else if profile_at != 0 || profile_mode == .eager {
+        return .err(.invalid_data)
+    }
+    if export_final.count() > 0 && (root.count() > 0 || options.model.count() == 0) {
+        return .err(.invalid_data)
+    }
+    if (stream_final && !resume && root.count() > 0) || (best && !evaluation) || (
+        evaluation && (resume || cap > 0)
+    ) {
+        return .err(.invalid_data)
+    }
+    if adapter.count() > 0 {
+        if resume || evaluation || options.rank != 0 || options.alpha != 0 || options.targets != 0 {
+            return .err(.invalid_data)
+        }
+        // The first checkpoint owns the factors. Save the resolved recipe
+        // so a resumed run no longer needs the source adapter directory.
+        let dir = data.directory(adapter.span())?
+        let cfg = hf.adapter_config(dir)?
+        var targets = core.buffer<u8>(capacity: 64)
+        for item in models.lora_targets() {
+            if (item.bit & cfg.targets) != 0 {
+                if targets.count() > 0 {
+                    targets.append(44)
+                }
+                codec.append(&targets, item.name)
+            }
+        }
+        let fields = [
+            literal("--lora-rank"),
+            train.formatted("\(cfg.rank)")?,
+            literal("--lora-alpha"),
+            train.formatted("\(cfg.alpha)")?,
+            literal("--lora-targets"),
+            core.freeze(consume targets)
+        ]
+        for i in 0..<3 {
+            options.parse(fields[2 * i], fields[2 * i + 1])?
+            values.append(fields[2 * i])
+            values.append(fields[2 * i + 1])
+        }
+    }
+    if resume || evaluation {
+        if root.count() == 0 || overrides.count() != values.count() {
+            return .err(.invalid_data)
+        }
+        let dir = data.directory(root.span())?
+        options = read_settings(dir)?
+        for j in 0..<overrides.count() / 2 {
+            options.parse(overrides[2 * j], overrides[2 * j + 1])?
+        }
+    }
+    if options.limit == 0 {
+        if !same(options.schedule, "constant") {
+            return .err(.invalid_data)
+        }
+        options.limit = Int.max_value
+        if cap == 0 {
+            cap = 10
+        }
+    }
+    let _ = options.lora()?
+    if options.model.count() > 0 {
+        if options.layout || options.initial.count() > 0 || options.source.count() > 0 {
+            return .err(.invalid_data)
+        }
+        let dir = data.directory(options.model.span())?
+        let config = codec.Json.parse(codec.load(dir, "config.json")?)?
+        options.width = config.int_field("hidden_size")?
+        options.layers = config.int_field("num_hidden_layers")?
+        options.heads = config.int_field("num_attention_heads")?
+    }
+    if options.path.count() == 0 || (root.count() == 0 && options.save_every > 0) {
+        return .err(.invalid_data)
+    }
+    let invocation = Invocation(
+        adapter: adapter,
+        trace: trace,
+        profile_at: profile_at,
+        profile_mode: profile_mode,
+        stream_final: stream_final,
+        export_final: export_final,
+        plan_only: plan_only,
+        memory_limit: memory_limit,
+        root: root,
+        resume: resume,
+        evaluate: evaluation,
+        best: best,
+        steps: cap,
+        record: encode_settings(values.span())
+    )
+    if same(options.device, "cpu") {
+        return managed(cpu.Cpu(workers: options.workers), options, invocation)
+    }
+    if let gpu = options.accelerator() {
+        return managed(gpu, options, invocation)
+    }
+    return .err(.invalid_data)
+}
+
+extension Network {
+    static func llama(
+        _ opt: Settings,
+        _ corpus: data.Corpus,
+        _ backend: StaticString,
+        _ bundle: borrowing hf.Bundle,
+        scoring: Bool = false
+    ) -> Result<Network, l.Error> {
+        guard let tok = corpus.external else {
+            return .err(.invalid_data)
+        }
+        let c = bundle.config
+        if tok.source != bundle.tokenizer.source || tok.bos != c.bos || tok.eos != c.eos ||
+            corpus.sequence > c.context || opt.batch < 1 || opt.batch > 4096 / corpus.sequence ||
+            opt.frozen_layers > c.layers {
+            return .err(.invalid_data)
+        }
+        let adapter = opt.lora()?
+        let packed = runtime.Packed.imported(
+            bundle,
+            rows: corpus.sequence,
+            batch: opt.batch,
+            seed: opt.stream(opt.init_seed),
+            recompute: opt.recompute,
+            adapter: adapter
+        )?
+        var id = data.fingerprint(core.string_bytes(backend), corpus.identity)
+        id = data.fingerprint(core.string_bytes("llama-v1"), id)
+        for n in [
+            c.width,
+            c.hidden,
+            c.layers,
+            c.heads,
+            c.kv_heads,
+            c.context,
+            opt.batch,
+            opt.workers
+        ] {
+            id = (id ^ u64(n)) &* 1099511628211
+        }
+        id = (id ^ core.bit_pattern(c.theta)) &* 1099511628211
+        id = (id ^ u64(core.bit_pattern32(c.epsilon))) &* 1099511628211
+        if let cfg = adapter {
+            id = data.fingerprint(core.string_bytes("lora-v1"), id)
+            for word in [
+                packed.identity,
+                u64(cfg.rank),
+                u64(cfg.targets),
+                u64(core.bit_pattern32(cfg.alpha))
+            ] {
+                id = (id ^ word) &* 1099511628211
+            }
+        }
+        return Network.compile(consume packed, opt, corpus, id, scoring, true)
+    }
+
+    static func compile(
+        _ graph: runtime.Packed,
+        _ opt: Settings,
+        _ corpus: data.Corpus,
+        _ id: u64,
+        _ scoring: Bool,
+        _ report: Bool
+    ) -> Result<Network, l.Error> {
+        var packed = consume graph
+        var scorer: Optional<evaluation.Scorer> = .none
+        if scoring {
+            scorer = .some(packed.scorer()?)
+        }
+        let cfg = opt.config(packed.definition.graph.parameters)?
+        var objective: Optional<l.Value> = .none
+        if !scoring && opt.intermediate_weight > 0 {
+            guard case .learned(let net) = packed.definition.model else {
+                return .err(.unsupported)
+            }
+            objective = .some(net.intermediate_loss(
+                &packed.definition.graph.tape,
+                weight: opt.intermediate_weight
+            )?)
+        }
+        let trainable = train.compile(
+            &packed.definition,
+            config: cfg,
+            identity: opt.training_id(id),
+            microbatches_per_epoch: 1 + (corpus.training.stats.windows - 1) / opt.batch,
+            training_loss: objective
+        )?
+        let p = core.replace(
+            &packed.definition.graph.parameters,
+            nn.Parameters.create(l.Key(state: 0))
+        )
+        let base = core.replace(&packed.base, nn.Parameters.create(l.Key(state: 0)))
+        let base_id = packed.identity
+        if report {
+            let bytes = trainable.archive_bytes()?
+            let planned = trainable.plan()
+            if opt.rank > 0 {
+                print(
+                    "trainable_parameters \(p.count()) frozen_parameters \(base.count()) base_identity \(base_id)"
+                )
+            }
+            print(
+                "weights_bytes \((p.count()+base.count())*4) training_plan_bytes \(planned.bytes) checkpoint_bytes \(bytes) validation_plan_bytes \(trainable.forward.bytes)"
+            )
+        }
+        return .ok(
+            Network(
+                model: packed.definition.model,
+                parameters: consume p,
+                trainer: trainable,
+                base: consume base,
+                base_id: base_id,
+                scorer: scorer
+            )
+        )
+    }
+}
+
+func export_trained<B: l.Backend>(
+    _ backend: B,
+    _ opt: Settings,
+    _ manager: borrowing train.CheckpointManager,
+    _ output: core.Array<u8>,
+    _ best: Bool,
+    _ shard: Int,
+    _ peft: Bool
+) -> Result<(), l.Error> uses system.Files {
+    let dir = data.directory(opt.model.span())?
+    let bundle = hf.Bundle.open(consume dir)?
+    let corpus = data.Corpus.open(opt.path)?
+    let net = Network.llama(opt, corpus, backend.name(), bundle)?
+    var session = backend.prepare(net.trainer.forward)?
+    let _ = net.trainer.restore_weights(&session, manager, best: best)?
+    if !peft {
+        net.base.bind(&session)?
+    }
+    let dest = new_directory(output)?
+    return net.export_weights(bundle, session, dest, shard, opt, peft)
+}
+func export_run(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Clock, system.Entropy {
+    if args.count() < 6 {
+        return .err(.invalid_data)
+    }
+    let dir = data.directory(args[3].span())?
+    var opt = read_settings(dir)?
+    if opt.model.count() == 0 {
+        return model_command(args)
+    }
+    if opt.limit == 0 {
+        opt.limit = Int.max_value
+    }
+    var out = literal("")
+    var best = false
+    var shard = 1073741824
+    var peft = opt.rank > 0
+    var i = 4
+    while i < args.count() {
+        let k = args[i]
+        i += 1
+        if same(k, "--best") {
+            best = true
+            continue
+        }
+        if i == args.count() {
+            return .err(.invalid_data)
+        }
+        if same(k, "--output") {
+            out = args[i]
+        } else if same(k, "--shard-bytes") {
+            shard = integer(args[i])?
+        } else if same(k, "--format") && same(args[i], "peft") && opt.rank > 0 {
+            peft = true
+        } else if same(k, "--format") && same(args[i], "huggingface") {
+            peft = false
+        } else {
+            return .err(.invalid_data)
+        }
+        i += 1
+    }
+    if out.count() == 0 || shard < 1 {
+        return .err(.invalid_data)
+    }
+    let manager = train.CheckpointManager.open(dir, create: false)?
+    if let gpu = opt.accelerator() {
+        return export_trained(gpu, opt, manager, out, best, shard, peft)
+    }
+    return export_trained(cpu.Cpu(workers: opt.workers), opt, manager, out, best, shard, peft)
+}

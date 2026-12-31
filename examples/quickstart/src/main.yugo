@@ -1,0 +1,45 @@
+import core
+import io
+import limba as l
+import limba_cpu as cpu
+
+@test func squares() -> Result<(), l.Error> {
+    let device = cpu.Cpu()
+    let input = l.Matrix.of(l.shape([3])?, [1, -2, 3])?
+    let squared = l.eager(device, l.op_multiply, input, rhs: .some(input))?
+    assert(squared.get(0, 1)? == 4)
+
+    var tape = l.Tape.create()
+    let x = tape.input(input.size, trainable: true)?
+    let xx = tape.mul(x, x)?
+    let loss = tape.sum(xx)?
+    let result = tape.value_and_grad(loss, wrt: core.read_span([x]))?
+    var session = device.prepare(result.plan)?
+    session.upload(x, input)?
+    session.run(.replay)?
+    let value = session.download(result.value)?
+    let dx = session.download(result.gradients[0])?
+    assert(value.get(0, 0)? == 14 && dx.get(0, 1)? == -4)
+    print("Sum of squares \(value.get(0, 0)?), gradient \(dx.dense())")
+
+    session.upload(x, l.full(input.size, 2)?)?
+    session.run(.replay)?
+    let updated = session.download(result.value)?
+    assert(updated.get(0, 0)? == 12 && value.get(0, 0)? == 14)
+    return .ok(())
+}
+
+func quickstart() -> Result<(), l.Error> {
+    squares()?
+    return fit_line()
+}
+
+func main() -> Int {
+    switch quickstart() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            print(error)
+            return 1
+    }
+}

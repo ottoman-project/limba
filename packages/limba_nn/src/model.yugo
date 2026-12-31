@@ -1,0 +1,217 @@
+import core
+import limba as l
+
+public protocol ModelSpec {
+    associatedtype Body: Model
+    func build(_ graph: inout Graph) -> Result<Self.Body, l.Error>
+}
+
+public protocol Model {
+    associatedtype Input
+    associatedtype Output
+    func feed_ports<S: l.Session>(
+        _ session: inout S,
+        _ input: borrowing Self.Input,
+        _ ports: ReadSpan<l.Value>
+    ) -> Result<(), l.Error> {
+        return .err(.unsupported)
+    }
+    func outputs() -> core.Array<l.Value>
+    func feed<S: l.Session>(_ session: inout S, _ input: borrowing Self.Input) -> Result<(),
+        l.Error>
+    func read<S: l.Session>(_ session: borrowing S) -> Result<Self.Output, l.Error>
+}
+
+public protocol TrainableModel: Model {
+    func objective() -> l.Value
+}
+
+public protocol StatefulModel: Model {
+    func reset<S: l.Session>(_ session: inout S) -> Result<(), l.Error>
+    func advance<S: l.Session>(_ session: inout S) -> Result<(), l.Error>
+}
+
+public typealias ModelState = NamedState
+
+public struct ExecutionOptions {
+    public let mode: Mode = .inference
+    public let execution: l.Mode = .replay
+}
+
+public struct ModelInfo {
+    public let parameters: Int
+    public let trainable: Int
+    public let aliases: Int
+    public let mode: Mode
+}
+
+public struct ModelGraph<M: Model> {
+    public var graph: Graph
+    public let model: M
+    public func info() -> ModelInfo {
+        var n = 0
+        for p in self.graph.parameters.items() {
+            if p.trainable && self.graph.mode != .inference {
+                n += p.value.size.count()
+            }
+        }
+        let aliases = if let ties = self.graph.parameters.aliases { ties.count() } else { 0 }
+        return ModelInfo(
+            parameters: self.graph.parameters.count(),
+            trainable: n,
+            aliases: aliases,
+            mode: self.graph.mode
+        )
+    }
+    public func plan() -> Result<l.Plan, l.Error> {
+        let outputs = self.model.outputs()
+        if outputs.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        return self.graph.tape.plan(outputs.span())
+    }
+}
+
+public func build<D: ModelSpec>(
+    _ spec: borrowing D,
+    _ registry: borrowing Registry,
+    mode: Mode = .inference
+) -> Result<ModelGraph<D.Body>, l.Error> {
+    var graph = Graph.create(registry, mode: mode)?
+    let model = spec.build(&graph)?
+    return .ok(ModelGraph<D.Body>(graph: consume graph, model: consume model))
+}
+
+public struct PreparedModel<M: Model, S: l.Session> {
+    public var definition: ModelGraph<M>
+    public var session: S
+    public let plan: l.Plan
+    public let execution: l.Mode
+    public mutating func predict(_ input: borrowing M.Input) -> Result<M.Output, l.Error> {
+        self.definition.model.feed(&self.session, input)?
+        self.session.run(self.execution)?
+        return self.definition.model.read(self.session)
+    }
+    public mutating func load(_ state: ModelState) -> Result<(), l.Error> {
+        self.definition.graph.parameters.initialize(state)?
+        return self.definition.graph.bind(&self.session, self.plan)
+    }
+    public func snapshot() -> Result<ModelState, l.Error> {
+        // The snapshot includes parameters that inference never uploads.
+        return .ok(self.definition.graph.parameters.state_dict().named())
+    }
+}
+
+public func prepare<M: Model,
+    B: l.Backend>(
+        _ definition: ModelGraph<M>,
+        _ backend: borrowing B,
+        state: Optional<ModelState> = .none,
+        execution: l.Mode = .replay
+    ) -> Result<PreparedModel<M, B.Engine>, l.Error> {
+    if definition.graph.mode == .training {
+        return .err(.invalid_binding)
+    }
+    let plan = definition.plan()?
+    var session = backend.prepare(plan)?
+    var d = consume definition
+    if let weights = state {
+        d.graph.parameters.initialize(weights)?
+    }
+    d.graph.bind(&session, plan)?
+    return .ok(
+        PreparedModel<M,
+            B.Engine>(
+                definition: consume d,
+                session: consume session,
+                plan: plan,
+                execution: execution
+            )
+    )
+}
+
+public func predict<D: ModelSpec,
+    B: l.Backend>(
+        _ spec: borrowing D,
+        _ registry: borrowing Registry,
+        _ backend: borrowing B,
+        _ input: borrowing D.Body.Input,
+        state: Optional<ModelState> = .none,
+        options: ExecutionOptions = ExecutionOptions()
+    ) -> Result<D.Body.Output, l.Error> {
+    let definition = build(spec, registry, mode: options.mode)?
+    var ready = prepare(consume definition, backend, state: state, execution: options.execution)?
+    return ready.predict(input)
+}
+
+public func single(_ output: l.Value) -> core.Array<l.Value> {
+    var values = core.buffer<l.Value>(capacity: 1)
+    values.append(output)
+    return core.freeze(consume values)
+}
+
+public struct TensorModel: Model {
+    public typealias Input = l.Matrix
+    public typealias Output = l.Matrix
+    public let input: l.Value
+    public let output: l.Value
+    public func outputs() -> core.Array<l.Value> {
+        return single(self.output)
+    }
+    public func feed<S: l.Session>(_ session: inout S, _ input: borrowing l.Matrix) -> Result<(),
+        l.Error> {
+        return session.upload(self.input, input)
+    }
+    public func read<S: l.Session>(_ session: borrowing S) -> Result<l.Matrix, l.Error> {
+        return session.download(self.output)
+    }
+}
+
+public struct Applied<M: Module>: ModelSpec {
+    public typealias Body = TensorModel
+    public let module: M
+    public let shape: l.Shape
+    public func build(_ graph: inout Graph) -> Result<TensorModel, l.Error> {
+        let input = graph.tape.input(self.shape, trainable: graph.mode == .inspection)?
+        let output = self.module.forward(&graph, input)?
+        return .ok(TensorModel(input: input, output: output))
+    }
+}
+
+public struct RegressionBatch {
+    public let inputs: l.Matrix
+    public let targets: l.Matrix
+}
+
+public struct Regression: TrainableModel, MappableModel {
+    public typealias Input = RegressionBatch
+    public typealias Output = l.Matrix
+    public let network: TensorModel
+    public let targets: l.Value
+    public let loss: l.Value
+    public func objective() -> l.Value {
+        return self.loss
+    }
+    public func outputs() -> core.Array<l.Value> {
+        return core.array_from<l.Value, 2>([self.network.output, self.loss])
+    }
+    public func feed<S: l.Session>(_ s: inout S, _ batch: borrowing RegressionBatch) -> Result<(),
+        l.Error> {
+        self.network.feed(&s, batch.inputs)?
+        return s.upload(self.targets, batch.targets)
+    }
+    public func read<S: l.Session>(_ s: borrowing S) -> Result<l.Matrix, l.Error> {
+        return self.network.read(s)
+    }
+}
+
+public struct MeanSquaredError<M: Module>: ModelSpec {
+    public typealias Body = Regression
+    public let network: Applied<M>
+    public func build(_ graph: inout Graph) -> Result<Regression, l.Error> {
+        let x = self.network.build(&graph)?
+        let target = graph.tape.input(x.output.size)?
+        let loss = mse(&graph.tape, x.output, target)?
+        return .ok(Regression(network: x, targets: target, loss: loss))
+    }
+}

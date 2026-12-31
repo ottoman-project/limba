@@ -1,0 +1,192 @@
+import core
+import simd
+import raw
+import limba as l
+
+func adam_input(
+    _ slot: Int,
+    _ a: ReadSpan<CpuSlot>,
+    _ b: ReadSpan<CpuSlot>,
+    _ c: ReadSpan<CpuSlot>,
+    _ d: ReadSpan<CpuSlot>
+) -> ReadSpan<f32> from (a, b, c, d) {
+    if slot < a.count {
+        return a[slot].span()
+    }
+    let j = slot - a.count - 1
+    if j < b.count {
+        return b[j].span()
+    }
+    let k = j - b.count - 1
+    if k < c.count {
+        return c[k].span()
+    }
+    return d[k - c.count - 1].span()
+}
+
+func fused_adam(
+    _ pool: borrowing RowPool,
+    _ m: l.Dispatch,
+    _ v: l.Dispatch,
+    _ w: l.Dispatch,
+    _ slots: WriteSpan<CpuSlot>
+) {
+    let weight_first = w.out < m.out
+    let left = if weight_first { w.out } else { m.out }
+    let mid = if weight_first { m.out } else { v.out }
+    let right = if weight_first { v.out } else { w.out }
+    let (r0, x0) = core.split_write(consume slots, at: left)
+    let (lo, x1) = core.split_write(consume x0, at: 1)
+    let (r1, x2) = core.split_write(consume x1, at: mid - left - 1)
+    let (middle, x3) = core.split_write(consume x2, at: 1)
+    let (r2, x4) = core.split_write(consume x3, at: right - mid - 1)
+    let (hi, r3) = core.split_write(consume x4, at: 1)
+    let a = core.read_only(consume r0)
+    let b = core.read_only(consume r1)
+    let c = core.read_only(consume r2)
+    let d = core.read_only(consume r3)
+    let old_m = adam_input(m.a, a, b, c, d)
+    let old_v = adam_input(v.a, a, b, c, d)
+    let old_w = adam_input(w.a, a, b, c, d)
+    let clip = adam_input(m.c, a, b, c, d)[0]
+    let correction = adam_input(w.d, a, b, c, d)
+    let reuse = w.out == m.b
+    // A recycled gradient is read through the weight span. Use a
+    // full-size placeholder for uniform slicing in the worker loop.
+    let grad = if reuse { old_w } else { adam_input(m.b, a, b, c, d) }
+    let factors = AdamFactors(
+        clip: clip,
+        step: correction[0],
+        correction: correction[1],
+        shrink: if correction.count == 3 { correction[2] } else { w.factor },
+        reuse: reuse
+    )
+    if weight_first {
+        adam_pass(
+            pool,
+            old_m,
+            old_v,
+            old_w,
+            grad,
+            factors,
+            middle[0].mutable_span(),
+            hi[0].mutable_span(),
+            lo[0].mutable_span()
+        )
+    } else {
+        adam_pass(
+            pool,
+            old_m,
+            old_v,
+            old_w,
+            grad,
+            factors,
+            lo[0].mutable_span(),
+            middle[0].mutable_span(),
+            hi[0].mutable_span()
+        )
+    }
+}
+
+struct AdamFactors {
+    let clip: f32
+    let step: f32
+    let correction: f32
+    let shrink: f32
+    let reuse: Bool
+}
+func adam_pass(
+    _ pool: borrowing RowPool,
+    _ old_m: ReadSpan<f32>,
+    _ old_v: ReadSpan<f32>,
+    _ old_w: ReadSpan<f32>,
+    _ grad: ReadSpan<f32>,
+    _ factors: AdamFactors,
+    _ m: WriteSpan<f32>,
+    _ v: WriteSpan<f32>,
+    _ w: WriteSpan<f32>
+) {
+    let threads = pool.threads()
+    let n = w.count
+    if threads == 1 || n / threads < 4096 {
+        adam_chunk(old_m, old_v, old_w, grad, factors, consume m, consume v, consume w)
+        return
+    }
+    let grain = ((n - 1) / (threads * 2 * 16) + 1) * 16
+    write_triples(
+        pool,
+        consume m,
+        consume v,
+        consume w,
+        grain: grain,
+        { [old_m, old_v, old_w, grad, factors] (
+            x: WriteSpan<f32>,
+            y: WriteSpan<f32>,
+            z: WriteSpan<f32>,
+            offset: Int
+        ) -> () in
+            let end = offset + x.count
+            adam_chunk(
+                old_m[offset..<end],
+                old_v[offset..<end],
+                old_w[offset..<end],
+                grad[offset..<end],
+                factors,
+                consume x,
+                consume y,
+                consume z
+            )
+            return ()
+        }
+    )
+}
+
+func adam_chunk(
+    _ old_m: ReadSpan<f32>,
+    _ old_v: ReadSpan<f32>,
+    _ old_w: ReadSpan<f32>,
+    _ grad: ReadSpan<f32>,
+    _ f: AdamFactors,
+    _ m: WriteSpan<f32>,
+    _ v: WriteSpan<f32>,
+    _ w: WriteSpan<f32>
+) {
+    let n = w.count
+    let end = n / 16 * 16
+    for block in 0..<n / 16 {
+        let i = block * 16
+        if i % 32 == 0 && n - i > 512 {
+            let p = i + 512
+            unsafe {
+                raw.prefetch_write(&m[p])
+                raw.prefetch_write(&v[p])
+                raw.prefetch_write(&w[p])
+                raw.prefetch(&old_m[p])
+                raw.prefetch(&old_v[p])
+                raw.prefetch(&old_w[p])
+                if !f.reuse {
+                    raw.prefetch(&grad[p])
+                }
+            }
+        }
+        let raw = if f.reuse {
+            simd.load<f32, 16>(core.read_only(inout w[i..<i + 16]), at: 0)
+        } else { simd.load<f32, 16>(grad, at: i) }
+        let g = raw * f.clip
+        let first = simd.load<f32, 16>(old_m, at: i) * 0.9 + g * 0.1
+        let second = simd.load<f32, 16>(old_v, at: i) * 0.999 + (g * g) * 0.001
+        let inv = splat<16>(1) / (core.sqrt(second * f.correction) + splat<16>(1e-8))
+        let weight = simd.load<f32, 16>(old_w, at: i) * f.shrink + (first * inv) * f.step
+        simd.store(first, into: inout m[0..<n], at: i)
+        simd.store(second, into: inout v[0..<n], at: i)
+        simd.store(weight, into: inout w[0..<n], at: i)
+    }
+    for i in end..<n {
+        let g = (if f.reuse { w[i] } else { grad[i] }) * f.clip
+        let first = l.first_moment(old_m[i], g)
+        let second = l.second_moment(old_v[i], g)
+        m[i] = first
+        v[i] = second
+        w[i] = l.adam_weight(old_w[i], first, second, f.step, f.correction, f.shrink)
+    }
+}

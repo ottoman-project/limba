@@ -1,0 +1,313 @@
+import core
+import math
+import limba as l
+import limba_text as tokens
+
+public struct Sampling {
+    public let temperature: f32 = 0
+    public let top_k: Int = 0
+    public let top_p: f32 = 1
+    func valid(_ n: Int) -> Bool {
+        return self.temperature >= 0 && core.is_finite(self.temperature) && self.top_p > 0 &&
+            self.top_p <= 1 && core.is_finite(self.top_p) && self.top_k >= 0 && self.top_k <= n
+    }
+    public func select(_ logits: l.Matrix, key: inout l.Key, row: Int = 0) -> Result<i32, l.Error> {
+        let n = logits.size.cols
+        if row < 0 || row >= logits.size.rows || !self.valid(n) {
+            return .err(.invalid_data)
+        }
+        if self.temperature == 0 {
+            return .ok(i32(tokens.greedy(logits, row: row)?))
+        }
+        let dense = logits.dense()
+        let values = dense.span()
+        let scores = values[row * n..<(row + 1) * n]
+        var heap = core.buffer<Int>(capacity: n)
+        let count = if self.top_k == 0 { n } else { self.top_k }
+        for i in 0..<n {
+            if !core.is_finite(scores[i]) {
+                return .err(.invalid_data)
+            }
+            heap.append(i)
+            var p = i
+            while p > 0 {
+                let parent = (p - 1) / 2
+                let id = heap[parent]
+                if scores[id] >= scores[i] {
+                    break
+                }
+                heap[p] = id
+                p = parent
+            }
+            heap[p] = i
+        }
+        let max = scores[heap[0]]
+        var sum: f64 = 0
+        var cdf = core.buffer<f64>(capacity: count)
+        var order = core.buffer<Int>(capacity: count)
+        for i in 0..<count {
+            let id = heap[0]
+            order.append(id)
+            sum += math.exp(f64(scores[id] - max) / f64(self.temperature))
+            cdf.append(sum)
+            let end = n - i - 1
+            let last = heap[end]
+            var p = 0
+            while 2 * p + 1 < end {
+                var child = 2 * p + 1
+                if child + 1 < end && scores[heap[child + 1]] > scores[heap[child]] {
+                    child += 1
+                }
+                let next = heap[child]
+                if scores[last] >= scores[next] {
+                    break
+                }
+                heap[p] = next
+                p = child
+            }
+            heap[p] = last
+        }
+        var end = 0
+        while end + 1 < count && cdf[end] < f64(self.top_p) * sum {
+            end += 1
+        }
+        let draw = f64(key.uniform()) * cdf[end]
+        var i = 0
+        while i < end && cdf[i] <= draw {
+            i += 1
+        }
+        return .ok(i32(order[i]))
+    }
+}
+
+extension Llama {
+    public func bind_prompts<S: l.Session>(
+        _ engine: inout S,
+        _ ids: ReadSpan<i32>,
+        lengths: ReadSpan<Int>
+    ) -> Result<(), l.Error> {
+        let shape = self.ids.size
+        let width = shape.cols
+        if self.capacity != 0 || ids.count != shape.count() || lengths.count != shape.rows ||
+            width > self.config.context {
+            return .err(.shape)
+        }
+        var last = core.buffer<i32>(capacity: lengths.count)
+        for i in 0..<lengths.count {
+            let length = lengths[i]
+            if length <= 0 || length > width {
+                return .err(.bounds)
+            }
+            if case .none = self.last {
+                if length != width {
+                    return .err(.invalid_binding)
+                }
+            }
+            last.append(i32(i * width + length - 1))
+        }
+        var input = core.buffer<i32>(capacity: ids.count)
+        var positions = core.buffer<Int>(capacity: ids.count)
+        for i in 0..<ids.count {
+            if ids[i] < 0 || Int(ids[i]) >= self.config.vocabulary {
+                return .err(.bounds)
+            }
+            input.append(ids[i])
+            positions.append(i % width)
+        }
+        let starts = core.buffer_zeroed<i32>(count: ids.count)
+        engine.upload_indices(self.ids, l.Indices.from(shape, consume input)?)?
+        engine.upload_indices(self.starts, l.Indices.from(shape, consume starts)?)?
+        engine.upload(self.table, self.config.rotary_table(positions.span())?)?
+        if let row = self.last {
+            engine.upload_indices(row, l.Indices.from(row.size, consume last)?)?
+        }
+        return .ok(())
+    }
+}
+
+public struct GenerationSession<S: l.Session> {
+    let model: Llama
+    var engine: S
+    var lengths: core.Buffer<Int>
+    let rotations: l.Matrix
+    public static func create(_ decoder: Llama, _ session: S) -> Result<GenerationSession<S>,
+        l.Error> {
+        if decoder.capacity < 1 {
+            return .err(.shape)
+        }
+        var positions = core.buffer<Int>(capacity: decoder.capacity)
+        for i in 0..<decoder.capacity {
+            positions.append(i)
+        }
+        let table = decoder.config.rotary_table(positions.span())?
+        return .ok(
+            GenerationSession<S>(
+                model: decoder,
+                engine: consume session,
+                lengths: core.buffer_zeroed<Int>(count: decoder.ids.size.rows),
+                rotations: table
+            )
+        )
+    }
+    public func position() -> Int {
+        return self.lengths[0]
+    }
+    public func positions() -> ReadSpan<Int> from self {
+        return self.lengths.span()
+    }
+    public mutating func reset() {
+        for i in 0..<self.lengths.count() {
+            self.lengths[i] = 0
+        }
+    }
+    public mutating func prefill(_ pre: Llama, _ source: inout S, _ ids: ReadSpan<i32>)
+        -> Result<l.Matrix, l.Error> {
+        return self.prefill_batch(pre, &source, ids, lengths: core.read_span([ids.count]))
+    }
+    public mutating func prefill_batch(
+        _ pre: Llama,
+        _ source: inout S,
+        _ ids: ReadSpan<i32>,
+        lengths: ReadSpan<Int>
+    ) -> Result<l.Matrix, l.Error> {
+        let batch = self.lengths.count()
+        if !pre.config.matches(self.model.config) || pre.ids.size.cols > self.model.capacity ||
+            pre.keys.count() != self.model.keys.count() || pre.ids.size.rows != batch ||
+            pre.logits.size.rows != batch || lengths.count != batch {
+            return .err(.shape)
+        }
+        pre.bind_prompts(&source, ids, lengths: lengths)?
+        source.run(.replay)?
+        let logits = source.download(pre.logits)?
+        self.reset()
+        for i in 0..<pre.keys.count() {
+            self.engine.seed_cache(i * 2, from: source, value: pre.keys[i])?
+            self.engine.seed_cache(i * 2 + 1, from: source, value: pre.values[i])?
+        }
+        for i in 0..<batch {
+            self.lengths[i] = lengths[i]
+        }
+        return .ok(logits)
+    }
+    public mutating func step(_ token: i32) -> Result<l.Matrix, l.Error> {
+        return self.step_batch(core.read_span([token]))
+    }
+    // A token of -1 pauses a row of a multi-stream batch. The corresponding
+    // logits are unspecified. No position or KV entry changes for that row.
+    public mutating func step_batch(_ tokens: ReadSpan<i32>) -> Result<l.Matrix, l.Error> {
+        let batch = self.lengths.count()
+        if tokens.count != batch {
+            return .err(.shape)
+        }
+        let shape = self.model.ids.size
+        let width = self.model.table.size.cols
+        let table = self.rotations.dense()
+        var ids = core.buffer<i32>(capacity: batch)
+        var offsets = core.buffer<i32>(capacity: batch)
+        var rotary = core.buffer<f32>(capacity: batch * width)
+        for i in 0..<batch {
+            let paused = batch > 1 && tokens[i] == -1
+            let pos = if paused { 0 } else { self.lengths[i] }
+            if !paused && (
+                tokens[i] < 0 || Int(tokens[i]) >= self.model.config.vocabulary || pos >=
+                    self.model.capacity
+            ) {
+                return .err(.bounds)
+            }
+            ids.append(if paused { i32(0) } else { tokens[i] })
+            offsets.append(if paused { i32(-1) } else { i32(pos) })
+            for j in 0..<width {
+                rotary.append(table[pos * width + j])
+            }
+        }
+        self.engine.upload_indices(self.model.ids, l.Indices.from(shape, consume ids)?)?
+        self.engine.upload_indices(self.model.starts, l.Indices.from(shape, consume offsets)?)?
+        self.engine.upload(
+            self.model.table,
+            l.Matrix.from(self.model.table.size, consume rotary)?
+        )?
+        self.engine.run(.replay)?
+        let logits = self.engine.download(self.model.logits)?
+        for i in 0..<batch {
+            if tokens[i] >= 0 {
+                self.lengths[i] += 1
+            }
+        }
+        return .ok(logits)
+    }
+}
+
+public protocol NextTokenModel {
+    mutating func next(_ prefix: ReadSpan<i32>, reset: Bool) -> Result<l.Matrix, l.Error>
+}
+public struct Autoregressive<M: NextTokenModel>: GenerativeModel {
+    public var model: M
+    public let eos: i32
+    var request: Optional<GenerationRequest> = .none
+    var ids: core.Buffer<i32>
+    var key: l.Key = l.Key(state: 0)
+    public static func create(_ model: M, eos: i32) -> Autoregressive<M> {
+        return Autoregressive<M>(
+            model: consume model,
+            eos: eos,
+            ids: core.buffer<i32>(capacity: 0)
+        )
+    }
+    public func active() -> Int {
+        return if let _ = self.request { 1 } else { 0 }
+    }
+    public func available() -> Int {
+        return 1 - self.active()
+    }
+    public mutating func submit(_ request: GenerationRequest) -> Result<(), l.Error> {
+        if self.active() > 0 {
+            return .err(.exhausted)
+        }
+        if request.prompt.count() < 1 || request.max_new_tokens < 1 ||
+            request.max_new_tokens > Int.max_value - request.prompt.count() {
+            return .err(.invalid_data)
+        }
+        self.request = .some(request)
+        self.ids = core.copy_to_buffer(request.prompt)
+        self.key = l.Key(state: request.seed)
+        return .ok(())
+    }
+    public mutating func step() -> Result<core.Array<GeneratedToken>, l.Error> {
+        guard let current = self.request else {
+            return .err(.exhausted)
+        }
+        let count = self.ids.count() - current.prompt.count()
+        let scores = self.model.next(self.ids.span(), reset: count == 0)?
+        if scores.size.rows != 1 || self.eos < 0 || Int(self.eos) >= scores.size.cols {
+            return .err(.shape)
+        }
+        let token = current.sampling.select(scores, key: &self.key)?
+        self.ids.append(token)
+        let finished = count + 1 == current.max_new_tokens || (
+            token == self.eos && !current.ignore_eos
+        )
+        if finished {
+            self.request = .none
+        }
+        let event = GeneratedToken(id: current.id, token: token, finished: finished)
+        return .ok(core.array_from<GeneratedToken, 1>([event]))
+    }
+}
+
+public func generate<M: GenerativeModel>(_ model: inout M, _ request: GenerationRequest)
+    -> Result<core.Array<i32>, l.Error> {
+    if model.active() != 0 {
+        return .err(.invalid_binding)
+    }
+    model.submit(request)?
+    var result = core.buffer<i32>(capacity: core.min(64, request.max_new_tokens))
+    while model.active() > 0 {
+        for token in model.step()? {
+            if token.id != request.id || result.count() >= request.max_new_tokens {
+                return .err(.invalid_binding)
+            }
+            result.append(token.token)
+        }
+    }
+    return .ok(core.freeze(consume result))
+}

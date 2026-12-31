@@ -1,0 +1,41 @@
+import core
+import math
+import limba as l
+
+public typealias Reference = l.Tensor<f64>
+
+public func reference_mm(_ x: Reference, _ y: Reference) -> Result<Reference, l.Error> {
+    let shape = l.matrix_shape(x.size.rows, y.size.cols)
+    if !shape.valid() || x.size.cols != y.size.rows {
+        return .err(.shape)
+    }
+    var out = core.buffer<f64>(capacity: shape.count())
+    for i in 0..<shape.rows {
+        for j in 0..<shape.cols {
+            var total: f64 = 0
+            for k in 0..<x.size.cols {
+                total += x.get(i, k)? * y.get(k, j)?
+            }
+            out.append(total)
+        }
+    }
+    return Reference.from(shape, consume out)
+}
+
+public func reference_log_softmax(_ x: Reference) -> Result<Reference, l.Error> {
+    var out = core.buffer<f64>(capacity: x.size.count())
+    for i in 0..<x.size.rows {
+        var high = x.get(i, 0)?
+        for j in 1..<x.size.cols {
+            high = core.maximum(high, x.get(i, j)?)
+        }
+        var total: f64 = 0
+        for j in 0..<x.size.cols {
+            total += math.exp(x.get(i, j)? - high)
+        }
+        for j in 0..<x.size.cols {
+            out.append((x.get(i, j)? - high) - math.log(total))
+        }
+    }
+    return Reference.from(x.size, consume out)
+}

@@ -1,0 +1,94 @@
+import core
+import dylib
+import raw
+import limba as l
+import limba_cpu as cpu
+
+// Apple vecLib cblas_new.h, LP64 (32-bit BLAS integers).
+typealias Sgemm = unsafe (
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    f32,
+    *f32,
+    i32,
+    *f32,
+    i32,
+    f32,
+    *mut f32,
+    i32
+) -> Void
+
+struct Accelerate: cpu.MatrixKernel {
+    let symbol: dylib.Symbol
+    func name() -> StaticString {
+        return "limba.cpu.accelerate"
+    }
+    func multiply(
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ y: WriteSpan<f32>,
+        _ m: Int,
+        _ n: Int,
+        _ k: Int,
+        left: Bool,
+        right: Bool
+    ) -> Result<(), l.Error> {
+        if m <= 0 || n <= 0 || k <= 0 || m > 2147483647 || n > 2147483647 || k > 2147483647 ||
+            a.count != m * k || b.count != k * n || y.count != m * n {
+            return .err(.shape)
+        }
+        // This call is synchronous. The symbol retains the system library,
+        // all spans are nonempty and the unique output cannot alias either input.
+        unsafe {
+            let address = self.symbol.address()
+            if address == nil {
+                return .err(.device)
+            }
+            let gemm = raw.read_copy<Sgemm>(raw.cast_const<*mut Void, Sgemm>(&address))
+            // Leading dimensions use the physical row strides even for
+            // transposed inputs.
+            let ta: i32 = if left { 112 } else { 111 }
+            let tb: i32 = if right { 112 } else { 111 }
+            let lda = if left { m } else { k }
+            let ldb = if right { k } else { n }
+            gemm(
+                101,
+                ta,
+                tb,
+                i32(m),
+                i32(n),
+                i32(k),
+                1,
+                &a[0],
+                i32(lda),
+                &b[0],
+                i32(ldb),
+                0,
+                &y[0],
+                i32(n)
+            )
+        }
+        return .ok(())
+    }
+}
+
+public func device(workers: Int = 1) -> Result<cpu.Cpu, l.Error> {
+    if workers < 1 || workers > 64 {
+        return .err(.invalid_data)
+    }
+    unsafe {
+        let path = core.string_bytes("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+        guard case .ok(let library) = dylib.open(path, allocator: core.allocator()) else {
+            return .err(.device)
+        }
+        guard case .ok(let symbol) = library.symbol(core.string_bytes("cblas_sgemm$NEWLAPACK")) else {
+            return .err(.unsupported)
+        }
+        let kernel = Shared<any cpu.MatrixKernel>(core.shared(Accelerate(symbol: symbol)))
+        return .ok(cpu.Cpu(workers: workers, matrix: .some(kernel)))
+    }
+}

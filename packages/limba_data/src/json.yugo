@@ -1,0 +1,95 @@
+import limba_io as codec
+import core
+import text
+import limba as l
+
+public func copy_bytes(_ bytes: ReadSpan<u8>) -> core.Array<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count)
+    for b in bytes {
+        out.append(b)
+    }
+    return core.freeze(consume out)
+}
+
+public struct Record {
+    public let line: Int
+    public let language: Optional<core.Array<u8>> = .none
+    public let prompt: core.Array<u8>
+    public let body: core.Array<u8>
+}
+
+func space(_ c: u8) -> Bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+func blank(_ bytes: ReadSpan<u8>) -> Bool {
+    for b in bytes {
+        if !space(b) {
+            return false
+        }
+    }
+    return true
+}
+
+public struct JsonlSource {
+    public let body: core.Array<u8>
+    public let prompt: core.Array<u8>
+    public let read_language: Bool = false
+    public func parse(_ line: core.Array<u8>, at number: Int) -> Result<Record, l.Error> {
+        if case .err(_) = text.validate(line.span()) {
+            return .err(.invalid_data)
+        }
+        var json = codec.Json(bytes: line)
+        json.ws()
+        if !json.take(123) {
+            return .err(.invalid_data)
+        }
+        var language: Optional<core.Array<u8>> = .none
+        var response: Optional<core.Array<u8>> = .none
+        var question = copy_bytes(core.string_bytes(""))
+        while true {
+            let key = json.string()?
+            json.ws()
+            if !json.take(58) {
+                return .err(.invalid_data)
+            }
+            if key == self.body {
+                if let _ = response {
+                    return .err(.duplicate)
+                }
+                response = .some(json.string()?)
+            } else if self.prompt.count() > 0 && key == self.prompt {
+                if question.count() > 0 {
+                    return .err(.duplicate)
+                }
+                question = json.string()?
+                if question.count() == 0 {
+                    return .err(.invalid_data)
+                }
+            } else if self.read_language && codec.same(key, "language") {
+                if let _ = language {
+                    return .err(.duplicate)
+                }
+                language = .some(json.string()?)
+            } else {
+                json.skip(1)?
+            }
+            json.ws()
+            if json.take(125) {
+                break
+            }
+            if !json.take(44) {
+                return .err(.invalid_data)
+            }
+        }
+        json.ws()
+        guard let body = response else {
+            return .err(.invalid_data)
+        }
+        if json.i != line.count() || body.count() == 0 || (
+            self.prompt.count() > 0 && question.count() == 0
+        ) {
+            return .err(.invalid_data)
+        }
+        return .ok(Record(line: number, language: language, prompt: question, body: body))
+    }
+}

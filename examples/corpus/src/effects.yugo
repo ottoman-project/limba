@@ -1,0 +1,220 @@
+import core
+import system
+import limba as l
+import limba_interp as inspect
+import limba_io as codec
+
+struct Effect {
+    var estimate: f64 = 0
+    var verified: Int = 0
+    var sender_delta: f64 = 0
+    var delta: f64 = 0
+    var recovery: f64 = 0
+    var valid: Int = 0
+}
+
+struct GroupStats {
+    let rows: Int
+    var count: Int = 0
+    var clean: f64 = 0
+    var corrupt: f64 = 0
+    var total_ms: f64 = 0
+    var sweep_ms: f64 = 0
+    var receiver_delta: f64 = 0
+    let receiver_position: Int
+    var cells: core.Buffer<Effect>
+    var reverse: Optional<l.StorageEstimate> = .none
+    var rank_ms: f64 = 0
+    var absolute_error: f64 = 0
+    var verified: Int = 0
+
+    static func create(_ sites: Int, _ rows: Int, _ receiver: Optional<inspect.Receiver>)
+        -> Result<GroupStats, l.Error> {
+        var position = -1
+        if let dest = receiver {
+            position = dest.row(rows)?
+        }
+        return .ok(
+            GroupStats(
+                rows: rows,
+                receiver_position: position,
+                cells: core.buffer_repeating(Effect(), count: sites * rows)
+            )
+        )
+    }
+
+    mutating func record(
+        _ pair: PromptPair,
+        _ results: core.Array<inspect.PatchResult>,
+        _ file: inout system.File,
+        _ ms: f64,
+        _ sweep: f64,
+        ranking: Optional<inspect.Ranking> = .none
+    ) -> Result<(), l.Error> {
+        var ranks = core.freeze(core.buffer<Int>(capacity: 0))
+        if let ranked = ranking {
+            if ranked.candidates.count() != self.cells.count() {
+                return .err(.shape)
+            }
+            ranks = verified_ranks(results)
+        } else if results.count() != self.cells.count() {
+            return .err(.shape)
+        }
+        self.count += 1
+        self.total_ms += ms
+        self.sweep_ms += sweep
+        self.clean += results[0].clean
+        self.corrupt += results[0].corrupt
+        var lines = core.buffer<u8>(capacity: 65536)
+        for j in 0..<self.cells.count() {
+            if lines.count() >= 65536 {
+                codec.write(&file, lines.span())?
+                lines.clear()
+            }
+            var i = j
+            append_json(&lines, "{\"index\":\(pair.index),\"length\":\(self.rows),\"site\":")?
+            if let ranked = ranking {
+                let cell = ranked.candidates[j]
+                i = cell.index * self.rows + cell.position
+                self.cells[i].estimate += cell.estimate
+                codec.quote(&lines, inspect.activation_key(cell.site)?)?
+                append_json(
+                    &lines,
+                    ",\"position\":\(cell.position),\"rank\":\(j+1),\"estimate\":\(cell.estimate),\"verified_rank\":"
+                )?
+                if j >= results.count() {
+                    codec.append(
+                        &lines,
+                        "null,\"delta\":null,\"patched\":null,\"recovery\":null}\n"
+                    )
+                    continue
+                }
+                self.cells[i].verified += 1
+                self.verified += 1
+                self.absolute_error += core.abs(cell.estimate - results[j].delta())
+                append_json(&lines, ranks[j])?
+            } else {
+                codec.quote(&lines, inspect.activation_key(results[j].site)?)?
+                append_json(&lines, ",\"position\":\(results[j].position)")?
+            }
+            let r = results[j]
+            self.cells[i].delta += r.delta()
+            append_json(
+                &lines,
+                ",\"clean\":\(r.clean),\"corrupt\":\(r.corrupt),\"patched\":\(r.patched),\"delta\":\(r.delta()),\"recovery\":"
+            )?
+            if let value = r.recovery() {
+                self.cells[i].valid += 1
+                self.cells[i].recovery += value
+                append_json(&lines, value)?
+            } else {
+                codec.append(&lines, "null")
+            }
+            if let trace = r.trace {
+                if j == 0 {
+                    self.receiver_delta += trace.receiver - r.corrupt
+                }
+                self.cells[i].sender_delta += trace.sender - r.corrupt
+                append_json(
+                    &lines,
+                    ",\"receiver_position\":\(self.receiver_position),\"sender_patched\":\(trace.sender),\"sender_delta\":\(trace.sender-r.corrupt),\"receiver_patched\":\(trace.receiver),\"receiver_delta\":\(trace.receiver-r.corrupt)"
+                )?
+            }
+            codec.append(&lines, "}\n")
+        }
+        return codec.write(&file, lines.span())
+    }
+
+    func mean(_ i: Int) -> f64 {
+        if let _ = self.reverse {
+            return self.cells[i].estimate / f64(self.count)
+        }
+        return self.cells[i].delta / f64(self.count)
+    }
+
+    func report(
+        _ out: inout core.Buffer<u8>,
+        _ patch: borrowing inspect.Patch,
+        _ storage: l.StorageEstimate,
+        _ sizes: inspect.CaptureSize
+    ) -> Result<(), l.Error> {
+        let n = f64(self.count)
+        append_json(
+            &out,
+            "{\"length\":\(self.rows),\"count\":\(self.count),\"mean_clean\":\(self.clean/n),\"mean_corrupt\":\(self.corrupt/n),\"total_ms\":\(self.total_ms),\"sweep_ms\":\(self.sweep_ms),"
+        )?
+        append_json(
+            &out,
+            "\"capture_bytes\":\(patch.bytes()),\"head_bytes\":\(sizes.head_bytes),\"value_bytes\":\(sizes.value_bytes),\"kv_value_bytes\":\(sizes.kv_value_bytes),\"pattern_bytes\":\(sizes.pattern_bytes),\"plan_bytes\":\(storage.plan_bytes),\"workspace_bytes\":\(storage.workspace_bytes)"
+        )?
+        let selected = patch.senders()
+        if let reverse = self.reverse {
+            append_json(
+                &out,
+                ",\"reverse_plan_bytes\":\(reverse.plan_bytes),\"reverse_workspace_bytes\":\(reverse.workspace_bytes),\"rank_ms\":\(self.rank_ms),\"verified_count\":\(self.verified),\"mean_absolute_error\":\(self.absolute_error/f64(self.verified))"
+            )?
+            if self.receiver_position >= 0 {
+                append_json(
+                    &out,
+                    ",\"receiver_position\":\(self.receiver_position),\"mean_receiver_delta\":\(self.receiver_delta/n)"
+                )?
+            }
+        } else if self.receiver_position >= 0 {
+            var peak = 0
+            for i in 1..<self.cells.count() {
+                if core.abs(self.cells[i].delta) > core.abs(self.cells[peak].delta) {
+                    peak = i
+                }
+            }
+            append_json(
+                &out,
+                ",\"receiver_position\":\(self.receiver_position),\"mean_receiver_delta\":\(self.receiver_delta/n),\"strongest\":{\"site\":"
+            )?
+            codec.quote(&out, inspect.activation_key(selected[peak / self.rows])?)?
+            append_json(
+                &out,
+                ",\"position\":\(peak%self.rows),\"mean_delta\":\(self.mean(peak))}"
+            )?
+        }
+        codec.append(&out, ",\"effects\":[")
+        for i in 0..<self.cells.count() {
+            if i > 0 {
+                out.append(44)
+            }
+            let c = self.cells[i]
+            codec.append(&out, "{\"site\":")
+            codec.quote(&out, inspect.activation_key(selected[i / self.rows])?)?
+            append_json(&out, ",\"position\":\(i%self.rows)")?
+            var denominator = n
+            if let _ = self.reverse {
+                append_json(
+                    &out,
+                    ",\"mean_estimate\":\(self.mean(i)),\"verified_count\":\(c.verified)"
+                )?
+                if c.verified == 0 {
+                    codec.append(
+                        &out,
+                        ",\"mean_delta\":null,\"recovery_count\":0,\"mean_recovery\":null}"
+                    )
+                    continue
+                }
+                denominator = f64(c.verified)
+            }
+            append_json(
+                &out,
+                ",\"mean_delta\":\(c.delta/denominator),\"recovery_count\":\(c.valid),\"mean_recovery\":"
+            )?
+            if c.valid == 0 {
+                codec.append(&out, "null")
+            } else {
+                append_json(&out, c.recovery / f64(c.valid))?
+            }
+            if self.receiver_position >= 0 {
+                append_json(&out, ",\"mean_sender_delta\":\(c.sender_delta/denominator)")?
+            }
+            out.append(125)
+        }
+        codec.append(&out, "]}")
+        return .ok(())
+    }
+}

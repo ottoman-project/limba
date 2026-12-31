@@ -1,0 +1,86 @@
+import core
+import limba as l
+import limba_io as codec
+
+func payload(_ words: ReadSpan<core.Array<u8>>) -> Int {
+    var n = 0
+    for word in words {
+        n += word.count()
+    }
+    return n
+}
+
+public enum TokenizerModel {
+    case local(Bpe)
+    case imported(HfTokenizer)
+    case pieces(PieceModel)
+
+    public static func parse(_ source: core.Array<u8>) -> Result<TokenizerModel, l.Error> {
+        let root = codec.Json.parse(source)?
+        if codec.same(root.field("decoder")?.str_field("type")?, "ByteLevel") {
+            return .ok(.imported(HfTokenizer.parse(source, bos: 0, eos: 0)?))
+        }
+        return .ok(.pieces(PieceModel.parse(source)?))
+    }
+    public func vocabulary() -> Int {
+        switch self {
+            case .local(let model):
+                return model.vocabulary() + 2
+            case .imported(let model):
+                return model.vocabulary()
+            case .pieces(let model):
+                return model.vocabulary()
+        }
+    }
+    public func payload_bytes() -> Int {
+        switch self {
+            case .local(let m):
+                return m.ranks.count() * 32 + m.merges.count() * 4 + m.cached.count() +
+                    (m.offsets.count() + m.lengths.count()) * 8 + payload(m.specials.span())
+            case .imported(let m):
+                return m.source.count() + payload(m.words.span()) + m.table.count() * 32 +
+                    (m.alphabet_.count() + m.special.count()) * 8
+            case .pieces(let m):
+                return m.source.count() + payload(m.words.span()) + m.merges.count() * 32 +
+                    (m.slots.count() + m.scores.count()) * 8
+        }
+    }
+    public func rules() -> Rules {
+        switch self {
+            case .local(let model):
+                return model.rules
+            case .imported(let model):
+                return model.rules
+            case .pieces(let model):
+                return model.rules
+        }
+    }
+    public func tokenize(_ bytes: ReadSpan<u8>, special: SpecialPolicy = .literal)
+        -> Result<core.Array<i32>, l.Error> {
+        switch self {
+            case .local(let model):
+                return model.tokenize(bytes, special: special)
+            case .imported(let model):
+                let ids = model.tokenize(bytes, special: special != .literal)?
+                if special == .reject && ids != model.tokenize(bytes, special: false)? {
+                    return .err(.invalid_data)
+                }
+                return .ok(ids)
+            case .pieces(let model):
+                if special != .literal {
+                    return .err(.unsupported)
+                }
+                return model.tokenize(bytes)
+        }
+    }
+    public func decode_ids(_ ids: ReadSpan<i32>) -> Result<core.Array<u8>, l.Error> {
+        switch self {
+            case .local(let model):
+                return model.decode_ids(ids)
+            case .imported(let model):
+                return model.decode_ids(ids)
+            case .pieces(let model):
+                return model.decode_ids(ids)
+        }
+    }
+}

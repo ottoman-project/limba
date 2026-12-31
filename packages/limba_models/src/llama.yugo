@@ -1,0 +1,494 @@
+import core
+import math
+import limba as l
+import limba_nn as nn
+import limba_interp as inspect
+import limba_text as tokens
+
+public struct LlamaConfig {
+    public let vocabulary: Int
+    public let width: Int
+    public let hidden: Int
+    public let layers: Int
+    public let heads: Int
+    public let kv_heads: Int
+    public let context: Int
+    public let epsilon: f32
+    public let theta: f64
+    public let tied: Bool
+    public let bos: Int
+    public let eos: Int
+    func matches(_ other: LlamaConfig) -> Bool {
+        return self.vocabulary == other.vocabulary && self.width == other.width && self.hidden ==
+            other.hidden && self.layers == other.layers && self.heads == other.heads &&
+            self.kv_heads == other.kv_heads && self.context == other.context && self.epsilon ==
+            other.epsilon && self.theta == other.theta && self.tied == other.tied && self.bos ==
+            other.bos && self.eos == other.eos
+    }
+    public func valid() -> Bool {
+        return self.width > 0 && self.width <= 65536 && self.hidden > 0 && self.hidden <= 262144 &&
+            self.heads > 0 && self.kv_heads > 0 && self.heads % self.kv_heads == 0 && self.width %
+            self.heads == 0 && self.width / self.heads % 2 == 0 && self.layers > 0 && self.layers <=
+            256 && self.context > 0 && self.context <= 16777216 && self.vocabulary > 1 &&
+            self.vocabulary <= 1048576 && self.bos >= 0 && self.bos < self.vocabulary && self.eos >=
+            0 && self.eos < self.vocabulary && self.theta > 0 && core.is_finite(self.theta) &&
+            self.epsilon > 0 && core.is_finite(self.epsilon)
+    }
+    public func head() -> Int {
+        return self.width / self.heads
+    }
+    public func kv() -> Int {
+        return self.head() * self.kv_heads
+    }
+    public func rotary_table(_ positions: ReadSpan<Int>) -> Result<l.Matrix, l.Error> {
+        if !self.valid() {
+            return .err(.shape)
+        }
+        return RotaryEmbedding(width: self.head(), context: self.context, theta: self.theta).table(
+            positions
+        )
+    }
+}
+
+public struct Llama: nn.Model, LensModel {
+    public typealias Input = core.Array<i32>
+    public typealias Output = l.Matrix
+    public func outputs() -> core.Array<l.Value> {
+        return nn.single(self.logits)
+    }
+    public func read<S: l.Session>(_ s: borrowing S) -> Result<l.Matrix, l.Error> {
+        return s.download(self.logits)
+    }
+    public func feed<S: l.Session>(_ s: inout S, _ ids: borrowing core.Array<i32>) -> Result<(),
+        l.Error> {
+        if self.ids.size.rows > 1 {
+            let lengths = core.buffer_repeating(self.ids.size.cols, count: self.ids.size.rows)
+            return self.bind_prompts(&s, ids.span(), lengths: lengths.span())
+        }
+        return self.bind(&s, ids.span())
+    }
+    public let config: LlamaConfig
+    public let ids: l.Value
+    public let table: l.Value
+    public let starts: l.Value
+    public let logits: l.Value
+    public let block_outputs: core.Array<l.Value>
+    public let final_gain: l.Value
+    public let unembedding: l.Value
+    public let keys: core.Array<l.Value>
+    public let values: core.Array<l.Value>
+    public let last: Optional<l.Value>
+    public let capacity: Int
+    public func lens(_ t: inout l.Tape, layer: Int, position: Int) -> Result<l.Value, l.Error> {
+        if layer < 0 || layer >= self.block_outputs.count() {
+            return .err(.bounds)
+        }
+        return inspect.rms_logit_lens(
+            &t,
+            self.block_outputs[layer],
+            self.final_gain,
+            self.unembedding,
+            epsilon: self.config.epsilon,
+            position: position
+        )
+    }
+    public func bind<S: l.Session>(_ s: inout S, _ ids: ReadSpan<i32>, offset: Int = 0)
+        -> Result<(), l.Error> {
+        if self.ids.size.rows != 1 || ids.count != self.ids.size.count() || offset < 0 ||
+            offset > self.config.context - ids.count || (
+                self.capacity > 0 && offset >= self.capacity
+            ) {
+            return .err(.shape)
+        }
+        var pos = core.buffer<Int>(capacity: ids.count)
+        var index = core.buffer<i32>(capacity: ids.count)
+        for i in 0..<ids.count {
+            if ids[i] < 0 || Int(ids[i]) >= self.config.vocabulary {
+                return .err(.bounds)
+            }
+            index.append(ids[i])
+            pos.append(offset + i)
+        }
+        s.upload_indices(self.ids, l.Indices.from(self.ids.size, consume index)?)?
+        s.upload(self.table, self.config.rotary_table(pos.span())?)?
+        let positions = core.buffer_repeating(
+            if self.capacity > 0 { i32(offset) } else { i32(0) },
+            count: ids.count
+        )
+        s.upload_indices(self.starts, l.Indices.from(self.starts.size, consume positions)?)?
+        if let row = self.last {
+            s.upload_indices(row, l.Indices.of(row.size, [i32(ids.count - 1)])?)?
+        }
+        return .ok(())
+    }
+    public func plan(_ t: borrowing l.Tape, retain_kv: Bool = false) -> Result<l.Plan, l.Error> {
+        var out = core.buffer<l.Value>(capacity: self.keys.count() * 2 + 1)
+        out.append(self.logits)
+        if retain_kv {
+            for i in 0..<self.keys.count() {
+                out.append(self.keys[i])
+                out.append(self.values[i])
+            }
+        }
+        return t.plan(out.span())
+    }
+}
+
+public struct PackedLlama {
+    public let decoder: Llama
+    public let labels: l.Value
+    public let inverse: l.Value
+    public let losses: l.Value
+    public let loss: l.Value
+    public func bind<S: l.Session>(_ s: inout S, _ batch: borrowing tokens.PackedBatch)
+        -> Result<(), l.Error> {
+        let rows = batch.rows()
+        if self.labels.size != l.matrix_shape(batch.batch, batch.sequence) ||
+            self.labels.size.count() != rows.count || batch.valid() < 1 {
+            return .err(.shape)
+        }
+        var raw = core.buffer<i32>(capacity: rows.count)
+        var targets = core.buffer<i32>(capacity: rows.count)
+        var starts = core.buffer<i32>(capacity: rows.count)
+        var positions = core.buffer<Int>(capacity: rows.count)
+        for i in 0..<rows.count {
+            let r = rows[i]
+            if Int(r.input) >= self.decoder.config.vocabulary || Int(r.target) >=
+                self.decoder.config.vocabulary {
+                return .err(.bounds)
+            }
+            raw.append(i32(r.input))
+            targets.append(if r.supervise { i32(r.target) } else { -1 })
+            let pos = core.max(0, r.position)
+            starts.append(i32(i % batch.sequence - pos))
+            positions.append(pos)
+        }
+        s.upload_indices(self.decoder.ids, l.Indices.from(self.labels.size, consume raw)?)?
+        s.upload_indices(self.labels, l.Indices.from(self.labels.size, consume targets)?)?
+        s.upload_indices(self.decoder.starts, l.Indices.from(self.labels.size, consume starts)?)?
+        s.upload(self.decoder.table, self.decoder.config.rotary_table(positions.span())?)?
+        return s.upload(self.inverse, l.full(self.inverse.size, 1.0 / f32(batch.valid()))?)
+    }
+}
+
+func project(_ t: inout l.Tape, _ x: l.Value, _ matrix: l.Value, _ vector: Bool) -> Result<l.Value,
+    l.Error> {
+    if vector {
+        return t.vector_product(x, matrix)
+    }
+    let w = t.matrix_transpose(matrix)?
+    return t.matmul(x, w)
+}
+
+public func explicit_attention<H: inspect.Hooks>(
+    _ t: inout l.Tape,
+    _ hooks: inout H,
+    _ i: Int,
+    _ c: LlamaConfig,
+    _ queries: l.Value,
+    _ keys: l.Value,
+    _ values: l.Value,
+    _ starts: l.Value
+) -> Result<l.Value, l.Error> {
+    if !c.valid() || queries.size.cols != c.width || keys.size.cols != c.kv() || keys.size !=
+        values.size {
+        return .err(.shape)
+    }
+    return attention_heads(
+        &t,
+        &hooks,
+        i,
+        c.heads,
+        c.kv_heads,
+        queries,
+        keys,
+        values,
+        .packed(starts)
+    )
+}
+
+func imported<W: nn.WeightSource>(
+    _ p: inout nn.Registry,
+    _ source: borrowing W,
+    _ layer: Int,
+    _ name: StaticString,
+    _ shape: l.Shape,
+    _ trainable: Bool,
+    role: nn.Role = .weight
+) -> Result<nn.ParameterRef, l.Error> {
+    let matrix = source.weight(layer, name, shape)?
+    if matrix.size != shape {
+        return .err(.shape)
+    }
+    return p.insert(
+        nn.Path.layer(layer).child(name),
+        matrix,
+        role: role,
+        trainable: trainable,
+        layer: layer,
+        name: name
+    )
+}
+func projection<W: nn.WeightSource>(
+    _ p: inout nn.Registry,
+    _ source: borrowing W,
+    _ layer: Int,
+    _ name: StaticString,
+    _ rows: Int,
+    _ cols: Int,
+    _ trainable: Bool
+) -> Result<nn.Linear, l.Error> {
+    let weight = imported(&p, source, layer, name, l.matrix_shape(rows, cols), trainable)?
+    return .ok(nn.Linear(weight: weight, transposed: true))
+}
+
+public struct LlamaModules {
+    public let config: LlamaConfig
+    public let embedding: nn.Embedding
+    public let blocks: core.Array<TransformerBlock>
+    public let norm: nn.RMSNorm
+    public let head: nn.Linear
+    public static func create<W: nn.WeightSource>(
+        _ p: inout nn.Registry,
+        _ source: borrowing W,
+        _ c: LlamaConfig,
+        trainable: Bool = true
+    ) -> Result<LlamaModules, l.Error> {
+        if !c.valid() {
+            return .err(.shape)
+        }
+        let w = c.width
+        let size = l.shape([w])?
+        let word = imported(
+            &p,
+            source,
+            -1,
+            "embed_tokens.weight",
+            l.matrix_shape(c.vocabulary, w),
+            trainable,
+            role: .embedding
+        )?
+        let embedding = nn.Embedding(weight: word)
+        var blocks = core.buffer<TransformerBlock>(capacity: c.layers)
+        for i in 0..<c.layers {
+            let gain = imported(
+                &p,
+                source,
+                i,
+                "input_layernorm.weight",
+                size,
+                trainable,
+                role: .norm
+            )?
+            let q = projection(&p, source, i, "self_attn.q_proj.weight", w, w, trainable)?
+            let k = projection(&p, source, i, "self_attn.k_proj.weight", c.kv(), w, trainable)?
+            let v = projection(&p, source, i, "self_attn.v_proj.weight", c.kv(), w, trainable)?
+            let o = projection(&p, source, i, "self_attn.o_proj.weight", w, w, trainable)?
+            let attn = MultiHeadAttention(
+                query: q,
+                key: k,
+                value: v,
+                output: o,
+                heads: c.heads,
+                kv_heads: c.kv_heads
+            )
+            let second = imported(
+                &p,
+                source,
+                i,
+                "post_attention_layernorm.weight",
+                size,
+                trainable,
+                role: .norm
+            )?
+            let gate = projection(&p, source, i, "mlp.gate_proj.weight", c.hidden, w, trainable)?
+            let up = projection(&p, source, i, "mlp.up_proj.weight", c.hidden, w, trainable)?
+            let down = projection(&p, source, i, "mlp.down_proj.weight", w, c.hidden, trainable)?
+            let ff = SwiGLUFeedForward(gate: gate, up: up, down: down)
+            blocks.append(
+                TransformerBlock(
+                    first: .rms(nn.RMSNorm(gain: gain, epsilon: c.epsilon)),
+                    attention: attn,
+                    second: .rms(nn.RMSNorm(gain: second, epsilon: c.epsilon)),
+                    mlp: .swiglu(ff)
+                )
+            )
+        }
+        let final = imported(&p, source, c.layers, "norm.weight", size, trainable, role: .norm)?
+        let head = if c.tied {
+            nn.Linear.tied(&p, nn.Path.layer(c.layers).child("lm_head"), embedding)?
+        } else { projection(&p, source, c.layers, "lm_head.weight", c.vocabulary, w, trainable)? }
+        return .ok(
+            LlamaModules(
+                config: c,
+                embedding: embedding,
+                blocks: core.freeze(consume blocks),
+                norm: nn.RMSNorm(gain: final, epsilon: c.epsilon),
+                head: head
+            )
+        )
+    }
+    public func forward<H: inspect.Hooks>(
+        _ g: inout nn.Graph,
+        _ hooks: inout H,
+        rows: Int,
+        batch: Int = 1,
+        capacity: Int = 0,
+        last_only: Bool = false,
+        dynamic_last: Bool = false,
+        reference: Bool = false,
+        recompute: Bool = false,
+        adapter: Optional<LoRAPlan> = .none
+    ) -> Result<Llama, l.Error> {
+        let c = self.config
+        if (capacity > 0 && hooks.inspect_heads()) || (
+            dynamic_last && (!last_only || capacity > 0)
+        ) {
+            return .err(.unsupported)
+        }
+        if !c.valid() || rows < 1 || batch < 1 || core.max(rows, capacity) > 16777216 / batch ||
+            capacity < 0 || capacity > c.context || (capacity > 0 && (rows != 1 || reference)) {
+            return .err(.shape)
+        }
+
+        if let plan = adapter {
+            if !plan.model.matches(c) {
+                return .err(.invalid_binding)
+            }
+        }
+        let w = c.width
+        let vector = capacity > 0
+        let ids = g.tape.input(l.shape([batch, rows])?, dtype: .int32)?
+        let table = g.tape.input(l.matrix_shape(batch * rows, c.head()))?
+        let starts = g.tape.input(ids.size, dtype: .int32)?
+        var x = self.embedding.forward(&g, ids)?
+        var keys = core.buffer<l.Value>(capacity: c.layers)
+        var values = core.buffer<l.Value>(capacity: c.layers)
+        var outputs = core.buffer<l.Value>(capacity: c.layers)
+        for i in 0..<c.layers {
+            let boundary = x
+            let call = Invocation(
+                layer: i,
+                rotary: .some(table),
+                capacity: capacity,
+                reference: reference,
+                adapter: adapter
+            )
+            let result = self.blocks[i].observed(&g, x, .packed(starts), call, &hooks)?
+            keys.append(result.key)
+            values.append(result.value)
+            x = result.output
+            outputs.append(x)
+            if recompute {
+                g.tape.recompute(x, after: boundary)?
+            }
+        }
+        let normalized = self.norm.forward(&g, x)?
+        var y = hooks.visit(
+            &g.tape,
+            inspect.Site(layer: c.layers, kind: .final_norm),
+            normalized
+        )?
+        var last: Optional<l.Value> = .none
+        if dynamic_last {
+            let row = g.tape.input(l.matrix_shape(batch, 1), dtype: .int32)?
+            last = .some(row)
+            let table2 = g.tape.reshape(y, l.matrix_shape(batch * rows, w))?
+            y = g.tape.gather(table2, row)?
+        } else if last_only && rows > 1 {
+            y = g.tape.narrow(y, 1, start: rows - 1, count: 1)?
+        }
+        let scores = self.head.project(&g, y, vector: vector || last_only)?
+        let logits = hooks.visit(&g.tape, inspect.Site(layer: c.layers, kind: .logits), scores)?
+        return .ok(
+            Llama(
+                config: c,
+                ids: ids,
+                table: table,
+                starts: starts,
+                logits: logits,
+                block_outputs: core.freeze(consume outputs),
+                final_gain: g.value(self.norm.gain)?,
+                unembedding: g.value(self.head.weight)?,
+                keys: core.freeze(consume keys),
+                values: core.freeze(consume values),
+                last: last,
+                capacity: capacity
+            )
+        )
+    }
+}
+public func llama<H: inspect.Hooks,
+    W: nn.WeightSource>(
+        _ t: inout l.Tape,
+        _ p: inout nn.Parameters,
+        _ source: borrowing W,
+        _ c: LlamaConfig,
+        _ hooks: inout H,
+        rows: Int,
+        batch: Int = 1,
+        capacity: Int = 0,
+        last_only: Bool = false,
+        dynamic_last: Bool = false,
+        reference: Bool = false,
+        recompute: Bool = false,
+        frozen: Bool = false,
+        adapter: Optional<LoRAPlan> = .none
+    ) -> Result<Llama, l.Error> {
+    if (capacity > 0 && hooks.inspect_heads()) || (dynamic_last && (!last_only || capacity > 0)) {
+        return .err(.unsupported)
+    }
+    if !c.valid() || rows < 1 || batch < 1 || core.max(rows, capacity) > 16777216 / batch ||
+        capacity < 0 || capacity > c.context || (capacity > 0 && (rows != 1 || reference)) {
+        return .err(.shape)
+    }
+    var trainable = !frozen
+    if let plan = adapter {
+        if !plan.model.matches(c) {
+            return .err(.invalid_binding)
+        }
+        trainable = false
+    }
+    var registry = p.registry()
+    let model = LlamaModules.create(&registry, source, c, trainable: trainable)?
+    var g = nn.Graph.attach(
+        &t,
+        &p,
+        registry,
+        mode: if trainable { .training } else { .inference },
+        named: false
+    )?
+    let result = model.forward(
+        &g,
+        &hooks,
+        rows: rows,
+        batch: batch,
+        capacity: capacity,
+        last_only: last_only,
+        dynamic_last: dynamic_last,
+        reference: reference,
+        recompute: recompute,
+        adapter: adapter
+    )
+    g.detach(&t, &p)
+    return result
+}
+public func supervised(_ t: inout l.Tape, _ decoder: Llama) -> Result<PackedLlama, l.Error> {
+    if decoder.capacity > 0 || decoder.logits.size.rows != decoder.ids.size.count() {
+        return .err(.shape)
+    }
+    let labels = t.input(decoder.ids.size, dtype: .int32)?
+    let inverse = t.input(l.scalar())?
+    let losses = t.indexed_loss(decoder.logits, labels)?
+    let sum = t.sum(losses)?
+    let loss = t.mul(sum, inverse)?
+    return .ok(
+        PackedLlama(
+            decoder: decoder,
+            labels: labels,
+            inverse: inverse,
+            losses: losses,
+            loss: loss
+        )
+    )
+}

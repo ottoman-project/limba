@@ -1,0 +1,43 @@
+import core
+import gpu
+import io
+
+@kernel
+func index_value(_ t: gpu.ThreadInfo, _ y: gpu.GridWrite<f32>) {
+    let i = t.global_index
+    y.write(i, f32(i.value) + 1)
+}
+
+func probe() -> Result<(), gpu.Error> {
+    let device = gpu.Device.system()?
+    var dst = device.buffer<f32>(count: 67)?
+    var previous: f64 = 0
+    for i in 0..<2 {
+        let pending = device.submit { [out = inout dst] batch in
+            batch.run(index_value, grid: (67, 1, 1), group: (16, 1, 1), out.pointee.write())
+        }
+        let result = gpu.wait_profiled(consume pending)?
+        assert(dst.read()[66] == 67)
+        if let window = result {
+            assert(i == 0 || previous > 0)
+            assert(window.start_seconds > 0 && window.start_seconds >= previous)
+            assert(window.end_seconds >= window.start_seconds)
+            previous = window.end_seconds
+            print("device us \(window.elapsed_seconds() * 1e6)")
+        } else {
+            assert(previous == 0)
+            print("timing unavailable")
+        }
+    }
+    return .ok(())
+}
+
+func main() -> Int {
+    switch probe() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            print(error)
+            return 1
+    }
+}

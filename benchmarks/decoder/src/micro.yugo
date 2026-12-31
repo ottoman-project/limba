@@ -1,0 +1,117 @@
+import core
+import system
+import io
+import limba as l
+
+func measure<B: l.Backend>(_ device: borrowing B, _ name: StaticString, _ op: Int) -> Result<(),
+    l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    var key = l.Key(state: 67)
+    let size = l.matrix_shape(256, 192)
+    let x = t.input(size)?
+    var y = x
+    var weight: Optional<l.Value> = .none
+    if op == l.op_mm {
+        let w = t.input(l.matrix_shape(192, 192))?
+        weight = .some(w)
+        y = t.mm(x, w)?
+    } else if op == l.op_sum_rows {
+        y = t.sum_rows(x)?
+    } else if op == l.op_softmax {
+        let kt = t.matrix_transpose(x)?
+        let scores = t.mm(x, kt)?
+        let scaled = t.affine(scores, 1.0 / core.sqrt(f32(size.cols)))?
+        let pattern = t.causal(scaled, sequence: size.rows)?
+        y = t.mm(pattern, x)?
+    } else {
+        y = t.unary(op, x)?
+    }
+    let plan = t.plan(core.read_span([y]))?
+    var session = device.prepare(plan)?
+    session.upload(x, key.matrix(size, scale: 0.125)?)?
+    if let w = weight {
+        session.upload(w, key.matrix(w.size, scale: 0.125)?)?
+    }
+    for _ in 0..<8 {
+        session.run(.replay)?
+    }
+    let begin = now()?
+    for _ in 0..<64 {
+        session.run(.replay)?
+    }
+    let duration = elapsed(begin, now()?)
+    let result = session.download(y)?
+    let value = result.get(0, 0)?
+    if !core.is_finite(value) {
+        return .err(.invalid_data)
+    }
+    print(
+        "kernel \(name) backend \(device.name()) slots \(plan.slots.count()) bytes \(plan.bytes) mean_ms \(duration / 64) sample \(value)"
+    )
+    return .ok(())
+}
+
+func microbenchmarks<B: l.Backend>(_ device: B) -> Result<(), l.Error> uses system.Clock {
+    measure(device, "matmul", l.op_mm)?
+    measure(device, "sum_rows", l.op_sum_rows)?
+    measure(device, "normalization", l.op_norm)?
+    measure(device, "causal_attention", l.op_softmax)?
+    measure(device, "dispatch_copy", l.op_detach)?
+    return .ok(())
+}
+
+func measure_adam<B: l.Backend>(_ device: borrowing B, _ rows: Int, _ cols: Int, _ repeats: Int)
+    -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let size = l.matrix_shape(rows, cols)
+    let w = t.input(size)?
+    let g = t.input(size)?
+    let m = t.input(size)?
+    let v = t.input(size)?
+    let clip = t.input(l.scalar())?
+    let step = t.input(l.matrix_shape(1, 3))?
+    let (weight, first, second) = t.adam_step(
+        w,
+        gradient: g,
+        first: m,
+        second: v,
+        scale: clip,
+        correction: step,
+        shrink: 1
+    )?
+    var s = device.prepare(t.plan(core.read_span([weight, first, second]))?)?
+    s.upload(w, l.full(size, 0.75)?)?
+    s.upload(g, l.full(size, -0.25)?)?
+    s.upload(m, l.full(size, 0.125)?)?
+    s.upload(v, l.full(size, 0.5)?)?
+    s.upload(clip, l.full(clip.size, 0.5)?)?
+    s.upload(step, l.Matrix.of(step.size, [-0.01, 2, 0.99])?)?
+    for _ in 0..<3 {
+        s.run(.replay)?
+    }
+    for _ in 0..<7 {
+        let start = now()?
+        for _ in 0..<repeats {
+            s.run(.replay)?
+        }
+        let us = elapsed(start, now()?) * 1000.0 / f64(repeats)
+        print("adam \(rows) \(cols) us \(us)")
+    }
+    let fm: f64 = 0.125 * 0.9 - 0.125 * 0.1
+    let sm: f64 = 0.5 * 0.999 + 0.125 * 0.125 * 0.001
+    let value = 0.75 * 0.99 - 0.01 * fm / (core.sqrt(sm * 2) + 1e-8)
+    for pair in [(weight, value), (first, fm), (second, sm)] {
+        let result = s.download(pair.0)?
+        for i in [0, rows / 2, rows - 1] {
+            if !(core.abs(f64(result.get(i, cols - 1)?) - pair.1) < 1e-6) {
+                return .err(.invalid_data)
+            }
+        }
+    }
+    return .ok(())
+}
+func adam_cases<B: l.Backend>(_ device: B) -> Result<(), l.Error> uses system.Clock {
+    measure_adam(device, 192, 192, 64)?
+    measure_adam(device, 1536, 576, 8)?
+    return measure_adam(device, 49152, 576, 1)
+}

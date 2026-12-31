@@ -1,0 +1,381 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_models as models
+import limba_cpu as cpu
+import limba_interp as inspect
+
+func blocks() -> inspect.SiteSelector {
+    return inspect.SiteSelector(
+        first: 0,
+        end: 2,
+        kinds: core.array_from<inspect.Kind, 3>([.residual, .attention, .mlp])
+    )
+}
+
+@test func interp_capture_all_sites() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var capture = inspect.Capture.create(blocks(), limit: 576)?
+    let m = models.llama(&t, &p, Fixture(), tiny(false), &capture, rows: 3, frozen: true)?
+    assert(!capture.inspect_heads() && capture.bytes() == 576)
+    var s = cpu.Cpu().prepare(capture.plan(t, logits: m.logits)?)?
+    p.bind(&s)?
+    let ids = core.array_from<i32, 3>([1, 2, 3])
+    m.bind(&s, ids.span())?
+    s.run(.replay)?
+    let cache = capture.download(s)?
+    let logits = s.download(m.logits)?
+    assert(cache.entries.count() == 6 && cache.bytes == 576)
+    m.bind(&s, core.read_span([i32(3), 4, 5]))?
+    s.run(.replay)?
+    for site in capture.selected() {
+        var u = l.Tape.create()
+        var q = nn.Parameters.create(l.Key(state: 0))
+        var hook = inspect.Selection(target: site, limit: 96)
+        let single = models.llama(&u, &q, Fixture(), tiny(false), &hook, rows: 3, frozen: true)?
+        let value = hook.output()?
+        var engine = cpu.Cpu().prepare(u.plan(core.read_span([single.logits, value]))?)?
+        q.bind(&engine)?
+        single.bind(&engine, ids.span())?
+        engine.run(.replay)?
+        verify_close(logits, engine.download(single.logits)?)?
+        let saved = cache.get(site)?
+        assert(saved.size == l.shape([1, 3, 8])?)
+        verify_close(saved, engine.download(value)?)?
+    }
+    return .ok(())
+}
+
+@test func interp_capture_rejects_incomplete_and_over_budget() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.shape([1, 3, 8])?)?
+    var c = inspect.Capture.create(blocks(), limit: 191)?
+    let site = inspect.Site(layer: 0, kind: .residual)
+    let _ = c.visit(&t, site, x)?
+    if case .ok(_) = c.visit(&t, site, x) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = c.visit(&t, inspect.Site(layer: 0, kind: .mlp), x) {
+        return .err(.invalid_data)
+    }
+    assert(c.bytes() == 96)
+    if case .ok(_) = c.plan(t, logits: x) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = inspect.Capture.create(
+        inspect.SiteSelector(
+            first: 0,
+            end: 1,
+            kinds: core.array_from<inspect.Kind, 2>([.mlp, .mlp])
+        )
+    ) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = inspect.Capture.create(
+        inspect.SiteSelector(
+            first: 0,
+            end: 1,
+            kinds: core.array_from<inspect.Kind, 1>([.head])
+        )
+    ) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func interp_patch_controls_and_sweep() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var hook = inspect.Patch.create(blocks())?
+    let net = models.llama(
+        &t,
+        &p,
+        Fixture(),
+        tiny(false),
+        &hook,
+        rows: 3,
+        last_only: true,
+        frozen: true
+    )?
+    var s = cpu.Cpu().prepare(hook.plan(t, logits: net.logits)?)?
+    p.bind(&s)?
+    net.bind(&s, core.read_span([i32(1), 4, 2]))?
+    hook.bind(&s)?
+    s.run(.replay)?
+    let clean = s.download(net.logits)?
+    let score = inspect.logit_difference(clean, positive: 5, negative: 6)?
+    let cache = hook.download(s)?
+    let residual = inspect.Site(layer: 1, kind: .residual)
+    let mask = l.shape([1, 3, 1])?
+    let all = l.Mask.from(mask, core.buffer_repeating(true, count: 3))?
+    hook.bind(&s, source: .some(cache))?
+    hook.set(&s, residual, mask: all)?
+    s.run(.replay)?
+    verify_close(clean, s.download(net.logits)?)?
+    net.bind(&s, core.read_span([i32(3), 7, 2]))?
+    s.run(.replay)?
+    verify_close(clean, s.download(net.logits)?)?
+    let before = hook.download(s)?
+    let results = hook.sweep(
+        &s,
+        logits: net.logits,
+        source: cache,
+        clean: score,
+        positive: 5,
+        negative: 6
+    )?
+    assert(results.count() == 18)
+    s.run(.replay)?
+    let baseline = s.download(net.logits)?
+    let corrupt = inspect.logit_difference(baseline, positive: 5, negative: 6)?
+    assert(core.abs(score - corrupt) > 1e-6)
+    verify_close(before.get(residual)?, hook.download(s)?.get(residual)?)?
+    for r in results {
+        assert(r.clean == score && r.corrupt == corrupt)
+        if r.site.kind == .mlp && r.site.layer == 1 && r.position != 2 {
+            assert(r.delta() == 0)
+        }
+    }
+    var u = l.Tape.create()
+    var q = nn.Parameters.create(l.Key(state: 0))
+    var one = inspect.Selection(target: residual, limit: 96, action: .replace)
+    let ref = models.llama(
+        &u,
+        &q,
+        Fixture(),
+        tiny(false),
+        &one,
+        rows: 3,
+        last_only: true,
+        frozen: true
+    )?
+    var engine = cpu.Cpu().prepare(ref.plan(u)?)?
+    q.bind(&engine)?
+    ref.bind(&engine, core.read_span([i32(3), 7, 2]))?
+    guard let value = one.patch else {
+        return .err(.invalid_binding)
+    }
+    guard let m = one.mask else {
+        return .err(.invalid_binding)
+    }
+    engine.upload(value, cache.get(residual)?)?
+    engine.upload_mask(m, inspect.token_mask(value.size, batch: 0, time: 1)?)?
+    engine.run(.replay)?
+    let expected = inspect.logit_difference(
+        engine.download(ref.logits)?,
+        positive: 5,
+        negative: 6
+    )?
+    assert(results[10].site == residual && results[10].position == 1)
+    assert(core.abs(results[10].patched - expected) < 1e-6)
+    return .ok(())
+}
+
+@test func interp_recovery_preserves_sign_and_overshoot() -> Result<(), l.Error> {
+    let site = inspect.Site(layer: 0, kind: .attention)
+    let flat = inspect.PatchResult(site: site, position: 1, clean: 1, corrupt: 1, patched: 2)
+    if let _ = flat.recovery() {
+        return .err(.invalid_data)
+    }
+    for x in [2.0, -1.0] {
+        let r = inspect.PatchResult(site: site, position: 0, clean: 0, corrupt: 1, patched: x)
+        guard let recovery = r.recovery() else {
+            return .err(.invalid_data)
+        }
+        assert(recovery == 1 - x)
+    }
+    return .ok(())
+}
+
+@test func interp_patch_only_selected_coordinates() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let shape = l.shape([2, 3, 4])?
+    let site = inspect.Site(layer: 0, kind: .residual)
+    var patch = inspect.Patch.create(
+        inspect.SiteSelector(
+            first: 0,
+            end: 1,
+            kinds: core.array_from<inspect.Kind, 1>([.residual])
+        )
+    )?
+    let x = t.input(shape)?
+    let y = patch.visit(&t, site, x)?
+    var s = cpu.Cpu().prepare(patch.plan(t, logits: y)?)?
+    patch.bind(&s)?
+    s.upload(x, l.full(shape, 4)?)?
+    s.run(.replay)?
+    let cache = patch.download(s)?
+    s.upload(x, l.full(shape, 2)?)?
+    patch.bind(&s, source: .some(cache))?
+    s.run(.replay)?
+    verify_close(s.download(y)?, l.full(shape, 2)?)?
+    patch.set(&s, site, mask: inspect.token_mask(l.shape([2, 3, 1])?, batch: 1, time: 1)?)?
+    s.run(.replay)?
+    let values = s.download(y)?
+    for row in 0..<6 {
+        for column in 0..<4 {
+            let expected: f32 = if row == 4 { 4 } else { 2 }
+            assert(values.get(row, column)? == expected)
+        }
+    }
+    verify_close(patch.download(s)?.get(site)?, l.full(shape, 2)?)?
+    return .ok(())
+}
+
+@test func interp_head_budget_and_bounds() -> Result<(), l.Error> {
+    let sites = inspect.SiteSelector(
+        first: 1,
+        end: 3,
+        kinds: core.array_from<inspect.Kind,
+            3>([.attention, .head, .pattern]),
+        first_head: 1,
+        end_head: 3
+    )
+    let size = sites.estimate(rows: 5, width: 16, heads: 4, limit: 1360)?
+    assert(size.block_bytes == 640 && size.head_bytes == 320 && size.pattern_bytes == 400)
+    assert(size.bytes() == 1360)
+    if case .ok(_) = sites.estimate(rows: 5, width: 16, heads: 4, limit: 1359) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = sites.estimate(rows: Int.max_value, width: 16, heads: 4) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = sites.estimate(rows: 5, width: 16, heads: 2) {
+        return .err(.invalid_data)
+    }
+    assert(sites.matches(inspect.Site(layer: 2, kind: .attention)))
+    assert(sites.matches(inspect.Site(layer: 2, kind: .head, head: 1)))
+    assert(!sites.matches(inspect.Site(layer: 2, kind: .head, head: 0)))
+    assert(!sites.matches(inspect.Site(layer: 2, kind: .pattern, head: 3)))
+    assert(!sites.matches(inspect.Site(layer: 0, kind: .head, head: 2)))
+    return .ok(())
+}
+
+@test func interp_grouped_heads_and_pattern_patch() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    let sites = inspect.SiteSelector(
+        first: 1,
+        end: 2,
+        kinds: core.array_from<inspect.Kind,
+            3>([.attention, .head, .pattern]),
+        first_head: 0,
+        end_head: 2
+    )
+    var patch = inspect.Patch.create(sites)?
+    assert(patch.inspect_heads() && !patch.inspect_layer(0) && patch.inspect_layer(1))
+    let net = models.llama(
+        &t,
+        &p,
+        Fixture(),
+        tiny(false),
+        &patch,
+        rows: 3,
+        last_only: true,
+        frozen: true
+    )?
+    let plan = patch.plan(t, logits: net.logits)?
+    assert(patch.bytes() == 264 && patch.selected().count == 5)
+    var session = cpu.Cpu().prepare(plan)?
+    p.bind(&session)?
+    patch.bind(&session)?
+    net.bind(&session, core.read_span([i32(1), 4, 2]))?
+    session.run(.replay)?
+    let cache = patch.download(session)?
+    let clean = session.download(net.logits)?
+    let source = inspect.Site(layer: 1, kind: .attention)
+    for h in 0..<2 {
+        let pattern = cache.get(inspect.Site(layer: 1, kind: .pattern, head: h))?
+        let head = cache.get(inspect.Site(layer: 1, kind: .head, head: h))?
+        assert(pattern.size == l.shape([1, 3, 3])? && head.size == l.shape([1, 3, 4])?)
+        for row in 0..<3 {
+            var total: f32 = 0
+            for col in 0..<3 {
+                let prob = pattern.get(row, col)?
+                assert(prob >= 0 && (col <= row || prob == 0))
+                total += prob
+            }
+            assert(core.abs(total - 1) < 1e-5)
+        }
+    }
+    net.bind(&session, core.read_span([i32(1), 7, 2]))?
+    let mask = inspect.token_mask(l.shape([1, 3, 1])?, batch: 0, time: 2)?
+    patch.bind(&session, source: .some(cache))?
+    for h in 0..<2 {
+        patch.set(&session, inspect.Site(layer: 1, kind: .head, head: h), mask: mask)?
+    }
+    session.run(.replay)?
+    let combined = session.download(net.logits)?
+    patch.bind(&session, source: .some(cache))?
+    patch.set(&session, source, mask: mask)?
+    session.run(.replay)?
+    verify_close(combined, session.download(net.logits)?)?
+    let score = inspect.logit_difference(clean, positive: 3, negative: 5)?
+    let sweep = patch.sweep(
+        &session,
+        logits: net.logits,
+        source: cache,
+        clean: score,
+        positive: 3,
+        negative: 5
+    )?
+    assert(sweep.count() == 15)
+    var changed = false
+    for cell in sweep {
+        if cell.position != 2 {
+            assert(cell.delta() == 0)
+        } else if cell.site.kind == .pattern && core.abs(cell.delta()) > 1e-8 {
+            changed = true
+        }
+    }
+    assert(changed)
+    return .ok(())
+}
+
+@test func interp_normalized_lens_matches_readout() -> Result<(), l.Error> {
+    for tied in [true, false] {
+        var t = l.Tape.create()
+        var p = nn.Parameters.create(l.Key(state: 0))
+        var pass = inspect.Pass()
+        let net = models.llama(
+            &t,
+            &p,
+            Fixture(),
+            tiny(tied),
+            &pass,
+            rows: 3,
+            last_only: true,
+            frozen: true
+        )?
+        let a = net.lens(&t, layer: 0, position: 2)?
+        let b = net.lens(&t, layer: 1, position: 2)?
+        if case .ok(_) = net.lens(&t, layer: 2, position: 0) {
+            return .err(.invalid_data)
+        }
+        if case .ok(_) = net.lens(&t, layer: 0, position: 3) {
+            return .err(.invalid_data)
+        }
+        var s = cpu.Cpu().prepare(t.plan(core.read_span([a, b, net.logits]))?)?
+        p.bind(&s)?
+        net.bind(&s, core.read_span([i32(1), 4, 2]))?
+        s.run(.replay)?
+        let final = s.download(b)?
+        verify_close(final, s.download(net.logits)?)?
+        let early = s.download(a)?
+        assert(early.size == final.size && early.get(0, 3)? != final.get(0, 3)?)
+    }
+    return .ok(())
+}
+
+@test func interp_lens_rank_ties() -> Result<(), l.Error> {
+    let x = l.Matrix.of(l.shape([1, 1, 5])?, [1, 3, 2, 3, 1])?
+    let r = inspect.LensRow.score(x, layer: 4, positive: 3, negative: 4)?
+    assert(r.top == 1 && r.top_logit == 3 && r.positive_rank == 2 && r.negative_rank == 5)
+    let one = inspect.LensRow.score(x, layer: 4, positive: 2)?
+    assert(one.positive_rank == 3 && one.negative_rank == 0)
+    if case .ok(_) = inspect.LensRow.score(x, layer: 4, positive: 5) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}

@@ -1,0 +1,264 @@
+import core
+import limba as l
+import simd
+
+func four_dots(
+    _ x: ReadSpan<f32>,
+    _ packed: ReadSpan<Panel>,
+    _ col: Int,
+    _ kv: Int,
+    _ origin: Int,
+    _ stride: Int,
+    _ first: Int,
+    _ length: Int,
+    _ dst: WriteSpan<f32>
+) {
+    let x0 = x[origin + 0 * stride..<origin + 0 * stride + 64]
+    let x1 = x[origin + 1 * stride..<origin + 1 * stride + 64]
+    let x2 = x[origin + 2 * stride..<origin + 2 * stride + 64]
+    let x3 = x[origin + 3 * stride..<origin + 3 * stride + 64]
+    for block in 0..<length / 16 {
+        let base = (first / 16 + block) * kv + col
+        let panel = packed[base..<base + 64]
+        var sum0: Panel = [0; 16]
+        var sum1: Panel = [0; 16]
+        var sum2: Panel = [0; 16]
+        var sum3: Panel = [0; 16]
+        for p in 0..<64 {
+            let strip = panel[p]
+            let scale0: Panel = [x0[p]; 16]
+            sum0 = core.fma(strip, scale0, sum0)
+            let scale1: Panel = [x1[p]; 16]
+            sum1 = core.fma(strip, scale1, sum1)
+            let scale2: Panel = [x2[p]; 16]
+            sum2 = core.fma(strip, scale2, sum2)
+            let scale3: Panel = [x3[p]; 16]
+            sum3 = core.fma(strip, scale3, sum3)
+        }
+        simd.store(sum0, into: inout dst[0..<dst.count], at: 0 * length + block * 16)
+        simd.store(sum1, into: inout dst[0..<dst.count], at: 1 * length + block * 16)
+        simd.store(sum2, into: inout dst[0..<dst.count], at: 2 * length + block * 16)
+        simd.store(sum3, into: inout dst[0..<dst.count], at: 3 * length + block * 16)
+    }
+}
+
+func differentiate_scores(_ p: WriteSpan<f32>, _ ds: WriteSpan<f32>, _ start: Int, _ end: Int) {
+    let masked = core.f32_from_bits(0xff800000)
+    for i in 0..<start {
+        p[i] = masked
+    }
+    for i in end..<p.count {
+        p[i] = masked
+    }
+    scaled_causal(inout p[0..<p.count], 0, p.count, 0.125, 0)
+    var dot: f32 = 0
+    for j in start..<end {
+        dot += p[j] * ds[j]
+    }
+    for j in 0..<ds.count {
+        ds[j] = p[j] * (ds[j] - dot) * 0.125
+    }
+}
+
+@inline(.always)
+func add_four(
+    _ old: Panel,
+    _ x0: Panel,
+    _ x1: Panel,
+    _ x2: Panel,
+    _ x3: Panel,
+    _ w: ReadSpan<f32>,
+    _ j: Int,
+    _ stride: Int
+) -> Panel {
+    let a0: Panel = [w[j + 0 * stride]; 16]
+    let s0 = core.fma(x0, a0, old)
+    let a1: Panel = [w[j + 1 * stride]; 16]
+    let s1 = core.fma(x1, a1, s0)
+    let a2: Panel = [w[j + 2 * stride]; 16]
+    let s2 = core.fma(x2, a2, s1)
+    let a3: Panel = [w[j + 3 * stride]; 16]
+    let s3 = core.fma(x3, a3, s2)
+    return s3
+}
+
+func reverse_head(
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ seed: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ keys: ReadSpan<Panel>,
+    _ values: ReadSpan<Panel>,
+    _ out: WriteSpan<f32>,
+    _ head: Int,
+    _ replicas: Int,
+    _ width: Int,
+    _ words: Bool
+) {
+    let rows = starts.count
+    let kv = width / replicas
+    let col = head / replicas * 64
+    let plane = rows * 64
+    let (dq, rest) = core.split_write(consume out, at: plane)
+    let (dk, dv) = core.split_write(consume rest, at: plane)
+    var weights: [f32; 4096] = [0; 4096]
+    var scores: [f32; 4096] = [0; 4096]
+    for i in 0..<plane {
+        dk[i] = 0
+        dv[i] = 0
+    }
+    for block in 0..<rows / 4 {
+        let row = block * 4
+        var minrow = row
+        for i in 0..<4 {
+            minrow = core.min(minrow, l.token_index(starts[row + i], rows, words))
+        }
+        let first = minrow / 16 * 16
+        let count = row + 4 - first
+        let length = (count + 15) / 16 * 16
+        let base = row * width + head * 64
+        let pw = core.write_span(&weights)
+        let sw = core.write_span(&scores)
+        four_dots(q, keys, col, kv, base, width, first, length, inout pw[0..<length * 4])
+        four_dots(seed, values, col, kv, base, width, first, length, inout sw[0..<length * 4])
+        for i in 0..<4 {
+            let start = i * length
+            differentiate_scores(
+                inout pw[start..<start + length],
+                inout sw[start..<start + length],
+                l.token_index(starts[row + i], rows, words) - first,
+                row + i + 1 - first
+            )
+        }
+        let p = core.read_only(consume pw)
+        let ds = core.read_only(consume sw)
+        for group in 0..<4 {
+            let channel = group * 16
+            let q0 = simd.load<f32, 16>(q, at: base + 0 * width + channel)
+            let g0 = simd.load<f32, 16>(seed, at: base + 0 * width + channel)
+            var grad0: Panel = [0; 16]
+            let q1 = simd.load<f32, 16>(q, at: base + 1 * width + channel)
+            let g1 = simd.load<f32, 16>(seed, at: base + 1 * width + channel)
+            var grad1: Panel = [0; 16]
+            let q2 = simd.load<f32, 16>(q, at: base + 2 * width + channel)
+            let g2 = simd.load<f32, 16>(seed, at: base + 2 * width + channel)
+            var grad2: Panel = [0; 16]
+            let q3 = simd.load<f32, 16>(q, at: base + 3 * width + channel)
+            let g3 = simd.load<f32, 16>(seed, at: base + 3 * width + channel)
+            var grad3: Panel = [0; 16]
+            for j in 0..<count {
+                let offset = (first + j) * 64 + channel
+                let old_k = simd.load<f32, 16>(
+                    core.read_only(inout dk[offset..<offset + 16]),
+                    at: 0
+                )
+                let old_v = simd.load<f32, 16>(
+                    core.read_only(inout dv[offset..<offset + 16]),
+                    at: 0
+                )
+                let nk = add_four(old_k, q0, q1, q2, q3, ds, j, length)
+                let nv = add_four(old_v, g0, g1, g2, g3, p, j, length)
+                simd.store(nk, into: inout dk[offset..<offset + 16], at: 0)
+                simd.store(nv, into: inout dv[offset..<offset + 16], at: 0)
+                let key = simd.load<f32, 16>(k, at: (first + j) * kv + col + channel)
+                let coeff0: Panel = [ds[j + 0 * length]; 16]
+                grad0 = core.fma(key, coeff0, grad0)
+                let coeff1: Panel = [ds[j + 1 * length]; 16]
+                grad1 = core.fma(key, coeff1, grad1)
+                let coeff2: Panel = [ds[j + 2 * length]; 16]
+                grad2 = core.fma(key, coeff2, grad2)
+                let coeff3: Panel = [ds[j + 3 * length]; 16]
+                grad3 = core.fma(key, coeff3, grad3)
+            }
+            simd.store(grad0, into: inout dq[0..<plane], at: (row + 0) * 64 + channel)
+            simd.store(grad1, into: inout dq[0..<plane], at: (row + 1) * 64 + channel)
+            simd.store(grad2, into: inout dq[0..<plane], at: (row + 2) * 64 + channel)
+            simd.store(grad3, into: inout dq[0..<plane], at: (row + 3) * 64 + channel)
+        }
+    }
+}
+
+extension WorkerPool {
+    mutating func reverse_group(
+        _ d: l.Dispatch,
+        _ q: ReadSpan<f32>,
+        _ k: ReadSpan<f32>,
+        _ v: ReadSpan<f32>,
+        _ starts: ReadSpan<f32>,
+        _ seed: ReadSpan<f32>,
+        _ dest: WriteSpan<f32>
+    ) -> Result<(), l.Error> {
+        let width = d.source.cols
+        let replicas = Int(d.factor)
+        let kv = width / replicas
+        let strip = k.count / 16
+        for i in 0..<starts.count {
+            if l.token_index(starts[i], i % d.sequence + 1, d.index_words) < 0 {
+                return .err(.bounds)
+            }
+        }
+        let all = self.panels.mutable_span()
+        pack_keys(k, inout all[0..<strip], 0, kv)
+        pack_keys(v, inout all[strip..<strip * 2], 0, kv)
+        let storage = self.panels.span()
+        let keys = storage[0..<strip]
+        let values = storage[strip..<strip * 2]
+        let grain = d.size.cols
+        let seq = d.sequence
+        let words = d.index_words
+        write_chunks(
+            self.pool,
+            consume dest,
+            grain: grain,
+            reverse: false,
+            { [q, k, seed, starts, keys, values, grain, replicas, width, seq, kv, words] (
+                part: WriteSpan<f32>,
+                offset: Int,
+                worker: Int
+            ) -> () in
+                let h = offset / grain
+                let base = h / (width / 64) * seq
+                let end = base + seq
+                reverse_head(
+                    q[base * width..<end * width],
+                    k[base * kv..<end * kv],
+                    seed[base * width..<end * width],
+                    starts[base..<end],
+                    keys[base * kv / 16..<end * kv / 16],
+                    values[base * kv / 16..<end * kv / 16],
+                    consume part,
+                    h % (width / 64),
+                    replicas,
+                    width,
+                    words
+                )
+                return ()
+            }
+        )
+        return .ok(())
+    }
+}
+func collapse_heads(_ d: l.Dispatch, _ triples: ReadSpan<f32>, _ dest: WriteSpan<f32>) {
+    let rows = d.sequence
+    let plane = rows * 64
+    let replicas = Int(d.factor)
+    for window in 0..<d.size.rows / rows {
+        for h in 0..<d.size.cols / 64 {
+            let first = ((window * (d.size.cols / 64) + h) * replicas * 3 + d.arg) * plane
+            for i in 0..<rows {
+                for group in 0..<4 {
+                    let base = first + i * 64 + group * 16
+                    var acc = simd.load<f32, 16>(triples, at: base)
+                    for r in 1..<replicas {
+                        acc = acc + simd.load<f32, 16>(triples, at: base + r * 3 * plane)
+                    }
+                    simd.store(
+                        acc,
+                        into: inout dest[0..<dest.count],
+                        at: (window * rows + i) * d.size.cols + h * 64 + group * 16
+                    )
+                }
+            }
+        }
+    }
+}

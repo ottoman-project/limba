@@ -1,0 +1,156 @@
+import gpu
+import limba as l
+
+func use_layout(_ d: l.Dispatch) -> Bool {
+    let supported = d.op == l.op_transpose || (d.op >= l.op_expand_rows && d.op <= l.op_pad)
+    return supported && d.size.count() <= 2147483647 && d.source.count() <= 2147483647
+}
+
+@kernel
+func layout(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>,
+    _ op: Int,
+    _ width: u32,
+    _ cols: u32,
+    _ offset: u32
+) {
+    let i = t.global_index.value
+    if Int(i) < y.count() {
+        let row = i / width
+        let col = i % width
+        var value: f32 = 0
+        if op == l.op_transpose {
+            value = a[Int(col * cols + row)]
+        } else if op == l.op_expand_rows {
+            value = a[Int(col)]
+        } else if op == l.op_expand_cols {
+            value = a[Int(row)]
+        } else if op == l.op_slice {
+            value = a[Int(row * cols + col + offset)]
+        } else if col >= offset && col - offset < cols {
+            value = a[Int(row * cols + (col - offset))]
+        }
+        y.write(t.global_index, value)
+    }
+}
+
+// Stay within u32 even for the last increment past the matrix. At most
+// 2^26 inputs and a minimum length of 32 also bound the thread grid.
+func use_subgroup(_ d: l.Dispatch) -> Bool {
+    if d.op != l.op_sum_rows && d.op != l.op_sum_cols {
+        return false
+    }
+    let length = if d.op == l.op_sum_rows { d.source.rows } else { d.source.cols }
+    return length >= 32 && d.source.count() <= 67108864
+}
+
+// One complete Metal SIMD group per output. All lanes participate in the
+// reduction, including lanes with no final element. Only lane zero writes
+// and its index is the unique group number, in [0, y.count()).
+@kernel
+func sum_axis(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ length: u32,
+    _ stride: u32,
+    _ spacing: u32
+) {
+    let i = t.group_index.value
+    let lane = t.local_index.value
+    let base = i * spacing
+    let end = base + length * stride
+    var j = base + lane * stride
+    var partial: f32 = 0
+    while j < end {
+        partial += a[Int(j)]
+        j += 32 * stride
+    }
+    let result = gpu.subgroup_sum(partial)
+    if lane == 0 {
+        unsafe {
+            y.write(Int(i), result)
+        }
+    }
+}
+
+func column_groups(_ d: l.Dispatch) -> Bool {
+    return d.op == l.op_sum_rows && d.source.rows >= 256 && d.size.cols >= 256 && d.size.cols % 8 ==
+        0
+}
+
+func run_columns<const Product: Bool>(
+    _ batch: inout gpu.Batch,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ previous: ReadSpan<f32>,
+    _ out: WriteSpan<f32>,
+    accumulate: Bool
+) {
+    let width = out.count
+    let grid = (width * 32, 1, 1)
+    let group = (256, 1, 1)
+    let args = (a, b, consume out, previous, accumulate)
+    if width == 256 {
+        batch.run(reduce_columns<Product, 256>, grid: grid, group: group, consume args)
+    } else if width == 1024 {
+        batch.run(reduce_columns<Product, 1024>, grid: grid, group: group, consume args)
+    } else {
+        batch.run(reduce_columns<Product, 0>, grid: grid, group: group, consume args)
+    }
+}
+
+// Transpose the partial sums so each lane reduces the same rows in the same
+// order as sum_axis.
+@kernel
+func reduce_columns<const Product: Bool,
+    const Width: Int>(
+        _ t: gpu.ThreadInfo,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ out: gpu.UnsafeGridWrite<f32>,
+        _ previous: ReadSpan<f32>,
+        _ accumulate: Bool,
+        _ scratch: gpu.GroupWrite<f32, 256>
+    ) {
+    let width = if Width == 0 { u32(out.count()) } else { u32(Width) }
+    assert(width >= 256 && width % 8 == 0 && Int(width) == out.count())
+    assert(a.count <= 67108864 && a.count >= 256 * Int(width))
+    assert(t.group_index.value < width / 8 && t.group_size.x == 256)
+    const if Product {
+        assert(b.count == a.count)
+    }
+    let base = t.group_index.value * 8
+    let local = t.local_index.value
+    var i = (local / 8) * width + base + local % 8
+    let end = u32(a.count)
+    let step = 32 * width
+    var sum: f32 = 0
+    // With width at most 2^18, even four strides past the input fit in u32.
+    while i &+ (step &* 3) < end {
+        const for j in 0..<4 {
+            let k = Int(i &+ (u32(j) &* step))
+            sum += if Product { a[k] * b[k] } else { a[k] }
+        }
+        i = i &+ (step &* 4)
+    }
+    while i < end {
+        sum += if Product { a[Int(i)] * b[Int(i)] } else { a[Int(i)] }
+        i = i &+ step
+    }
+    scratch.write(t.local_index, sum)
+    let partial = gpu.barrier(consume scratch)
+    let col = t.subgroup_index
+    let lane = t.subgroup_lane
+    let value = gpu.subgroup_sum(partial.read(Int(lane * 8 + col)))
+    if lane == 0 {
+        // Each complete group owns eight columns. Only the first lane
+        // of subgroup c writes column base+c, which is below width.
+        unsafe {
+            let at = Int(base + col)
+            out.write(at, if accumulate { previous[at] + value } else { value })
+        }
+    }
+}

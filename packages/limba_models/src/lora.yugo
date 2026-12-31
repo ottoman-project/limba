@@ -1,0 +1,181 @@
+import core
+import limba as l
+import limba_nn as nn
+
+public const lora_q = 1
+public const lora_k = 2
+public const lora_v = 4
+public const lora_o = 8
+public const lora_gate = 16
+public const lora_up = 32
+public const lora_down = 64
+public const lora_all = 127
+
+public struct LoRATarget {
+    public let bit: Int
+    public let name: StaticString
+    public let weight: StaticString
+    public let a: StaticString
+    public let b: StaticString
+    public func shape(_ c: LlamaConfig) -> l.Shape {
+        if self.bit == lora_k || self.bit == lora_v {
+            return l.matrix_shape(c.kv(), c.width)
+        }
+        if self.bit == lora_down {
+            return l.matrix_shape(c.width, c.hidden)
+        }
+        if self.bit == lora_gate || self.bit == lora_up {
+            return l.matrix_shape(c.hidden, c.width)
+        }
+        return l.matrix_shape(c.width, c.width)
+    }
+}
+
+public func lora_targets() -> core.Array<LoRATarget> {
+    return core.array_from<LoRATarget,
+        7>(
+            [
+                LoRATarget(
+                    bit: lora_q,
+                    name: "q_proj",
+                    weight: "self_attn.q_proj.weight",
+                    a: "self_attn.q_proj.lora_A.weight",
+                    b: "self_attn.q_proj.lora_B.weight"
+                ),
+                LoRATarget(
+                    bit: lora_k,
+                    name: "k_proj",
+                    weight: "self_attn.k_proj.weight",
+                    a: "self_attn.k_proj.lora_A.weight",
+                    b: "self_attn.k_proj.lora_B.weight"
+                ),
+                LoRATarget(
+                    bit: lora_v,
+                    name: "v_proj",
+                    weight: "self_attn.v_proj.weight",
+                    a: "self_attn.v_proj.lora_A.weight",
+                    b: "self_attn.v_proj.lora_B.weight"
+                ),
+                LoRATarget(
+                    bit: lora_o,
+                    name: "o_proj",
+                    weight: "self_attn.o_proj.weight",
+                    a: "self_attn.o_proj.lora_A.weight",
+                    b: "self_attn.o_proj.lora_B.weight"
+                ),
+                LoRATarget(
+                    bit: lora_gate,
+                    name: "gate_proj",
+                    weight: "mlp.gate_proj.weight",
+                    a: "mlp.gate_proj.lora_A.weight",
+                    b: "mlp.gate_proj.lora_B.weight"
+                ),
+                LoRATarget(
+                    bit: lora_up,
+                    name: "up_proj",
+                    weight: "mlp.up_proj.weight",
+                    a: "mlp.up_proj.lora_A.weight",
+                    b: "mlp.up_proj.lora_B.weight"
+                ),
+                LoRATarget(
+                    bit: lora_down,
+                    name: "down_proj",
+                    weight: "mlp.down_proj.weight",
+                    a: "mlp.down_proj.lora_A.weight",
+                    b: "mlp.down_proj.lora_B.weight"
+                )
+            ]
+        )
+}
+
+public struct LoRA {
+    public let rank: Int
+    public let alpha: f32
+    public let targets: Int = lora_q | lora_v
+
+    public func validate(_ c: LlamaConfig) -> Result<(), l.Error> {
+        if !c.valid() || self.rank < 1 || self.targets < 1 || self.targets > lora_all ||
+            !core.is_finite(self.alpha) || self.alpha / f32(self.rank) <= 0 {
+            return .err(.invalid_data)
+        }
+        for target in lora_targets() {
+            let size = target.shape(c)
+            if (self.targets & target.bit) != 0 && self.rank > core.min(size.rows, size.cols) {
+                return .err(.shape)
+            }
+        }
+        return .ok(())
+    }
+
+    public func plan(_ t: inout l.Tape, _ p: inout nn.Parameters, _ c: LlamaConfig)
+        -> Result<LoRAPlan, l.Error> {
+        self.validate(c)?
+        if p.items().count != 0 {
+            return .err(.invalid_binding)
+        }
+        let targets = lora_targets()
+        var pairs = core.buffer<LoRAPair>(capacity: c.layers * 2)
+        for i in 0..<c.layers {
+            for target in targets {
+                if (self.targets & target.bit) == 0 {
+                    continue
+                }
+                let size = target.shape(c)
+                let a = p.weight(
+                    &t,
+                    i,
+                    target.a,
+                    l.matrix_shape(self.rank, size.cols),
+                    scale: 1 / core.sqrt(f32(size.cols))
+                )?
+                let b = p.insert(
+                    &t,
+                    i,
+                    target.b,
+                    l.full(l.matrix_shape(size.rows, self.rank), 0)?
+                )?
+                pairs.append(LoRAPair(layer: i, bit: target.bit, a: a, b: b))
+            }
+        }
+        return .ok(LoRAPlan(config: self, model: c, pairs: core.freeze(consume pairs)))
+    }
+}
+
+struct LoRAPair {
+    let layer: Int
+    let bit: Int
+    let a: l.Value
+    let b: l.Value
+}
+public struct LoRAPlan {
+    public let config: LoRA
+    let model: LlamaConfig
+    let pairs: core.Array<LoRAPair>
+}
+
+func adapted(
+    _ t: inout l.Tape,
+    _ x: l.Value,
+    _ w: l.Value,
+    _ vector: Bool,
+    _ adapter: Optional<LoRAPlan>,
+    _ layer: Int,
+    _ bit: Int
+) -> Result<l.Value, l.Error> {
+    let base = project(&t, x, w, vector)?
+    guard let plan = adapter else {
+        return .ok(base)
+    }
+    if (plan.config.targets & bit) == 0 {
+        return .ok(base)
+    }
+    for pair in plan.pairs {
+        if pair.layer == layer && pair.bit == bit {
+            let low = project(&t, x, pair.a, vector)?
+            let delta = project(&t, low, pair.b, vector)?
+            let scaled = t.affine(delta, plan.config.alpha / f32(plan.config.rank))?
+            return t.add(base, scaled)
+        }
+    }
+    return .err(.invalid_binding)
+}

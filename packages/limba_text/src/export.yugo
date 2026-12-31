@@ -1,0 +1,148 @@
+import core
+import system
+import limba as l
+import limba_io as codec
+
+func normalization_code(_ root: codec.Json) -> Result<Int, l.Error> {
+    var norm = root.field("normalizer")?
+    if norm.peek() == 110 {
+        norm.literal("null")?
+        return .ok(0)
+    }
+    let kind = norm.str_field("type")?
+    var i = 1
+    for name in ["NFC", "NFD", "NFKC", "NFKD"] {
+        if codec.same(kind, name) {
+            return .ok(i)
+        }
+        i += 1
+    }
+    return .err(.unsupported)
+}
+
+func byte_word(_ bytes: ReadSpan<u8>) -> core.Array<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count)
+    for byte in bytes {
+        let cp = alphabet(Int(byte))
+        if cp < 128 {
+            out.append(u8(cp))
+        } else {
+            out.append(u8(192 | (cp >> 6)))
+            out.append(u8(128 | (cp & 63)))
+        }
+    }
+    return core.freeze(consume out)
+}
+
+extension Bpe {
+    public func export_hf(_ dir: borrowing system.Directory) -> Result<(), l.Error> {
+        var words = core.buffer<core.Array<u8>>(capacity: self.vocabulary() + 2)
+        var seen = core.hash_set<core.Array<u8>>(capacity: self.vocabulary() + 2)
+        var total = 0
+        for id in 0..<self.regular() {
+            total += self.lengths[id]
+            if total > 16777216 {
+                return .err(.exhausted)
+            }
+            let raw = self.decode_ids(core.read_span([i32(id)]))?
+            words.append(byte_word(raw.span()))
+        }
+        for name in self.specials {
+            words.append(name)
+        }
+        words.append(codec.bytes("<|bos|>"))
+        words.append(codec.bytes("<|eos|>"))
+        for word in words.span() {
+            if !seen.insert(word) {
+                return .err(.duplicate)
+            }
+        }
+        var out = core.buffer<u8>(capacity: 4096)
+        codec.append(
+            &out,
+            "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":["
+        )
+        for i in self.regular()..<words.count() {
+            if i > self.regular() {
+                out.append(44)
+            }
+            codec.append(&out, "{\"id\":")
+            codec.decimal(&out, i)
+            codec.append(&out, ",\"content\":")
+            codec.json_text(&out, words[i])
+            codec.append(
+                &out,
+                ",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}"
+            )
+        }
+        codec.append(&out, "],\"normalizer\":")
+        if self.rules.normalization == 0 {
+            codec.append(&out, "null")
+        } else {
+            let forms = ["NFC", "NFD", "NFKC", "NFKD"]
+            codec.append(&out, "{\"type\":\"")
+            codec.append(&out, forms[self.rules.normalization - 1])
+            codec.append(&out, "\"}")
+        }
+        codec.append(&out, ",\"pre_tokenizer\":")
+        if self.rules.split != 0 {
+            codec.append(
+                &out,
+                "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":"
+            )
+            codec.json_text(&out, codec.bytes(expression(self.rules.split)))
+            codec.append(&out, "},\"behavior\":\"Isolated\",\"invert\":false},")
+        }
+        codec.append(
+            &out,
+            "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}"
+        )
+        if self.rules.split != 0 {
+            codec.append(&out, "]}")
+        }
+        codec.append(
+            &out,
+            ",\"post_processor\":null,\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false},\"model\":{\"type\":\"BPE\",\"vocab\":{"
+        )
+        for i in 0..<words.count() {
+            if i > 0 {
+                out.append(44)
+            }
+            codec.json_text(&out, words[i])
+            out.append(58)
+            codec.decimal(&out, i)
+        }
+        codec.append(&out, "},\"merges\":[")
+        for i in 0..<self.merges.count() / 2 {
+            if i > 0 {
+                out.append(44)
+            }
+            out.append(91)
+            codec.json_text(&out, words[Int(self.merges[2 * i])])
+            out.append(44)
+            codec.json_text(&out, words[Int(self.merges[2 * i + 1])])
+            out.append(93)
+        }
+        codec.append(&out, "]}}\n")
+        if out.count() > 16777216 {
+            return .err(.exhausted)
+        }
+        codec.save(dir, "tokenizer.json", core.freeze(consume out))?
+        codec.save(
+            dir,
+            "tokenizer_config.json",
+            codec.bytes(
+                "{\"tokenizer_class\":\"PreTrainedTokenizerFast\",\"bos_token\":\"<|bos|>\",\"eos_token\":\"<|eos|>\"}\n"
+            )
+        )?
+        var config = core.buffer<u8>(capacity: 128)
+        codec.append(&config, "{\"bos_token_id\":")
+        codec.decimal(&config, self.vocabulary())
+        codec.append(&config, ",\"eos_token_id\":")
+        codec.decimal(&config, self.vocabulary() + 1)
+        codec.append(&config, ",\"vocab_size\":")
+        codec.decimal(&config, self.vocabulary() + 2)
+        codec.append(&config, "}\n")
+        return codec.save(dir, "config.json", core.freeze(consume config))
+    }
+}

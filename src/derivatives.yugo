@@ -1,0 +1,171 @@
+import core
+
+public struct DenseOptions {
+    public let chunk: Int = 16
+    public let max_bytes: Int = Int.max_value
+}
+
+extension Tape {
+    public mutating func derivatives(_ loss: Value, wrt inputs: ReadSpan<Value>)
+        -> Result<core.Array<Value>, Error> {
+        if loss.size.count() != 1 {
+            return .err(.shape)
+        }
+        if !self.owns(loss) {
+            return .err(.foreign_value)
+        }
+        let unit = self.literal(loss.size, -1)?
+        return self.cotangents(loss, wrt: inputs, seed: unit)
+    }
+
+    // Symbolic transforms define a zero for disconnected floating-point ports.
+    // Legacy Gradients.get retains its strict missing-gradient contract.
+    public mutating func cotangents(_ output: Value, wrt inputs: ReadSpan<Value>, seed: Value)
+        -> Result<core.Array<Value>, Error> {
+        if !self.owns(seed) {
+            return .err(.foreign_value)
+        }
+        if inputs.count == 0 || seed.dtype != .float32 || output.dtype != .float32 || output.size !=
+            seed.size {
+            return .err(.shape)
+        }
+        var through = self.reachable(core.read_span([output]), inputs)?
+        var active = core.buffer_repeating(false, count: through.count())
+        for x in inputs {
+            if x.dtype != .float32 {
+                return .err(.shape)
+            }
+            if !x.watched_ {
+                return .err(.invalid_binding)
+            }
+            active[x.id] = true
+        }
+        // Each target stops differentiation even when it depends on another
+        // target.
+        for i in 0..<through.count() {
+            if !through[i] {
+                continue
+            }
+            through[i] = false
+            if active[i] {
+                continue
+            }
+            let n = self.nodes_[i]
+            if n.op == op_literal || n.op == op_detach || !n.value.watched_ {
+                continue
+            }
+            if n.op == op_custom {
+                active[i] = active[n.b]
+            } else {
+                for j in [n.a, n.b, n.c, n.d, n.seed] {
+                    if j >= 0 && active[j] {
+                        active[i] = true
+                    }
+                }
+            }
+            through[i] = active[i]
+        }
+        let g = self.pullback(output, seed, 0, through: .some(core.freeze(consume through)))?
+        var result = core.buffer<Value>(capacity: inputs.count)
+        for x in inputs {
+            if let dx = g.entries_[x.id] {
+                result.append(dx)
+            } else {
+                result.append(self.literal(x.size, -2)?)
+            }
+        }
+        return .ok(core.freeze(consume result))
+    }
+
+    public mutating func symbolic_value_and_grad(_ loss: Value, wrt inputs: ReadSpan<Value>)
+        -> Result<core.Array<Value>, Error> {
+        let grads = self.derivatives(loss, wrt: inputs)?
+        var result = core.buffer_from([loss])
+        for dx in grads {
+            result.append(dx)
+        }
+        return .ok(core.freeze(consume result))
+    }
+
+    public mutating func hvp(_ loss: Value, wrt x: Value, direction: Value) -> Result<Value,
+        Error> {
+        let g = self.derivatives(loss, wrt: core.read_span([x]))?
+        return self.jvp(g[0], wrt: x, tangent: direction)
+    }
+
+    public mutating func hvp_many(
+        _ loss: Value,
+        wrt targets: ReadSpan<Value>,
+        directions: ReadSpan<Value>
+    ) -> Result<core.Array<Value>, Error> {
+        let grads = self.derivatives(loss, wrt: targets)?
+        return self.pushforward(grads.span(), wrt: targets, tangents: directions)
+    }
+
+    public mutating func jacfwd(_ y: Value, wrt x: Value, options: DenseOptions = DenseOptions())
+        -> Result<Value, Error> {
+        return self.jacobian(y, x, true, options)
+    }
+
+    public mutating func jacrev(_ y: Value, wrt x: Value, options: DenseOptions = DenseOptions())
+        -> Result<Value, Error> {
+        return self.jacobian(y, x, false, options)
+    }
+
+    public mutating func hessian(
+        _ loss: Value,
+        wrt x: Value,
+        options: DenseOptions = DenseOptions()
+    ) -> Result<Value, Error> {
+        let g = self.derivatives(loss, wrt: core.read_span([x]))?
+        return self.jacfwd(g[0], wrt: x, options: options)
+    }
+
+    mutating func jacobian(_ y: Value, _ x: Value, _ forward: Bool, _ options: DenseOptions)
+        -> Result<Value, Error> {
+        if !self.owns(y) || !self.owns(x) {
+            return .err(.foreign_value)
+        }
+        if options.chunk < 1 || x.dtype != .float32 || y.dtype != .float32 {
+            return .err(.shape)
+        }
+        if y.size.count() > options.max_bytes / 4 / x.size.count() {
+            return .err(.exhausted)
+        }
+        var dims = core.copy_to_buffer(y.size.dimensions())
+        for n in x.size.dimensions() {
+            dims.append(n)
+        }
+        let target = dimensions(dims.span())?
+        let size = if forward { x.size } else { y.size }
+        let seed = self.input(size)?
+        let direction: Value
+        if forward {
+            direction = self.jvp(y, wrt: x, tangent: seed)?
+        } else {
+            let gradients = self.cotangents(y, wrt: core.read_span([x]), seed: seed)?
+            direction = gradients[0]
+        }
+        let width = size.count()
+        var blocks = core.buffer<Value>(capacity: 4)
+        var start = 0
+        while start < width {
+            let count = core.min(width - start, options.chunk)
+            let basis = self.literal(leading(count, size)?, start, width: width)?
+            let binding = MappedInput(source: seed, batch: basis)
+            let out = self.vmap(
+                core.read_span([direction]),
+                inputs: core.read_span([binding])
+            )?
+            blocks.append(out[0])
+            start += count
+        }
+        let flat = self.join_range(blocks.span())?
+        if forward {
+            let matrix = self.reshape(flat, matrix_shape(x.size.count(), y.size.count()))?
+            let transposed = self.transpose(matrix, 0, 1)?
+            return self.reshape(transposed, target)
+        }
+        return self.reshape(flat, target)
+    }
+}

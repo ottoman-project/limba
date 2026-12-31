@@ -1,0 +1,6 @@
+{"clean": "The capital of Japan is", "corrupt": "The capital of Italy is", "positive": " Tokyo", "negative": " Rome"}
+{"clean": "The capital city of Japan is", "corrupt": "The capital city of Germany is", "positive": " Tokyo", "negative": " Berlin"}
+{"clean": "The country of Japan has its capital in", "corrupt": "The country of France has its capital in", "positive": " Tokyo", "negative": " Paris"}
+{"clean": "The national capital of Japan is", "corrupt": "The national capital of Spain is", "positive": " Tokyo", "negative": " Madrid"}
+{"clean": "The city that serves as the capital of Japan is", "corrupt": "The city that serves as the capital of China is", "positive": " Tokyo", "negative": " Beijing"}
+{"clean": "In Japan, the capital is", "corrupt": "In Italy, the capital is", "positive": " Tokyo", "negative": " Rome"}

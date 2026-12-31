@@ -1,0 +1,106 @@
+import core
+import limba as l
+import limba_interp as inspect
+import limba_sae as sae
+
+@test func interp_sae_contrasts_and_peaks() -> Result<(), l.Error> {
+    var search = sae.FeatureSearch.create(features: 4)?
+    if case .ok(_) = search.ranking() {
+        return .err(.invalid_data)
+    }
+    let a = l.Matrix.of(l.matrix_shape(2, 4), [0, 0, 100, 0, 4, 3, 0, 1])?
+    let b = l.Matrix.of(a.size, [0, 0, 0, 0, 0, 0, 0, 9])?
+    let c = l.Matrix.of(a.size, [0, 0, 0, 0, 0, 3, 0, 1])?
+    let d = l.Matrix.of(a.size, [0, 0, 0, 0, 2, 0, 0, 1])?
+    search.update(a, b, position: 1, index: 5)?
+    search.update(c, d, position: 1, index: 2)?
+    let order = search.ranking()?
+    assert(order.count() == 4 && order[0].feature == 3 && order[0].score == 4)
+    assert(
+        order[1].feature == 0 && order[2].feature == 1 && order[1].score == 3 && order[2].score ==
+            3
+    )
+    assert(order[3].feature == 2 && order[3].score == 0)
+    let peak = search.contrast(1)?.clean
+    assert(peak.index == 2 && peak.activation == 3 && peak.sum == 6 && peak.fires == 2)
+    assert(search.contrast(2)?.clean.index == -1)
+    assert(search.contrast(3)?.corrupt.index == 5)
+    let bad = l.Matrix.of(a.size, [0, 0, 0, 0, 1, 1, 1, -1])?
+    if case .ok(_) = search.update(a, bad, position: 1, index: 3) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = search.update(a, b, position: 2, index: 3) {
+        return .err(.bounds)
+    }
+    assert(search.pairs == 2 && search.contrast(0)?.clean.sum == 4)
+    return .ok(())
+}
+
+@test func interp_sae_coefficient_transfer() -> Result<(), l.Error> {
+    let x = l.Matrix.of(l.shape([1, 2, 2])?, [10, 20, 30, 40])?
+    let clean = l.Matrix.of(l.matrix_shape(2, 2), [2, 8, 7, 0])?
+    let corrupt = l.Matrix.of(clean.size, [5, 0, 3, 6])?
+    let directions = l.Matrix.of(clean.size, [0, 1, -1, 0])?
+    let y = sae.transfer(
+        x,
+        clean: clean,
+        corrupt: corrupt,
+        directions: directions,
+        feature: 0,
+        position: 0
+    )?
+    verify_close(y, l.Matrix.of(x.size, [10, 17, 30, 40])?)?
+    let z = sae.transfer(
+        x,
+        clean: clean,
+        corrupt: corrupt,
+        directions: directions,
+        feature: 1,
+        position: 0
+    )?
+    verify_close(z, l.Matrix.of(x.size, [2, 20, 30, 40])?)?
+    verify_close(
+        x,
+        sae.transfer(
+            x,
+            clean: corrupt,
+            corrupt: corrupt,
+            directions: directions,
+            feature: 0,
+            position: 1
+        )?
+    )?
+    if case .ok(_) = sae.transfer(
+        x,
+        clean: clean,
+        corrupt: corrupt,
+        directions: directions,
+        feature: 0,
+        position: -1
+    ) {
+        return .err(.bounds)
+    }
+    return .ok(())
+}
+
+@test func interp_sae_specificity_and_recovery() -> Result<(), l.Error> {
+    let site = inspect.Site(layer: 0, kind: .residual)
+    var held = sae.FeatureEffects()
+    var control = sae.FeatureEffects()
+    let a = inspect.PatchResult(site: site, position: 0, clean: 5, corrupt: 1, patched: 3)
+    let b = inspect.PatchResult(site: site, position: 0, clean: 1, corrupt: 1, patched: -3)
+    held.record(a, clean: 1, corrupt: 3)?
+    held.record(b, clean: 0, corrupt: 0)?
+    assert(held.positive == 1 && held.negative == 1 && held.count == 2)
+    assert(held.delta == -2 && held.magnitude() == 3 && held.gap == 2)
+    assert(held.recovery == 0.5 && held.valid == 1)
+    if let _ = held.specificity(control) {
+        return .err(.invalid_data)
+    }
+    control.record(b, clean: 3, corrupt: 1)?
+    guard let score = held.specificity(control) else {
+        return .err(.invalid_data)
+    }
+    assert(score == -1 && control.valid == 0)
+    return .ok(())
+}

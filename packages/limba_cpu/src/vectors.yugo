@@ -1,0 +1,102 @@
+import core
+import simd
+import limba as l
+
+func vector_panels(_ d: l.Dispatch) -> Int {
+    if d.op != l.op_vector || d.size.rows < 2 || d.source.cols < 64 || d.source.cols % 8 != 0 ||
+        d.size.cols < 32 {
+        return 0
+    }
+    return (d.size.cols + 3) / 4
+}
+
+func sum_lanes(_ x: simd.Vector<f32, 8>) -> f32 {
+    var s: f32 = 0
+    for lane in 0..<8 {
+        s += x.lanes[lane]
+    }
+    return s
+}
+
+func project_columns(
+    _ input: ReadSpan<f32>,
+    _ weights: ReadSpan<f32>,
+    _ panels: WriteSpan<Panel>,
+    _ start: Int,
+    _ width: Int,
+    _ cols: Int,
+    _ rows: Int
+) {
+    for i in 0..<panels.count {
+        var panel: Panel = [0; 16]
+        let first = (start + i) * 4
+        for j in 0..<core.min(4, cols - first) {
+            let offset = (first + j) * width
+            var a = splat<8>(0)
+            var b = splat<8>(0)
+            var c = splat<8>(0)
+            var d = splat<8>(0)
+            var k = 0
+            while k < width {
+                let weight = simd.load<f32, 8>(weights, at: offset + k)
+                a = core.fma(simd.load<f32, 8>(input, at: k), weight, a)
+                if rows > 1 {
+                    b = core.fma(simd.load<f32, 8>(input, at: width + k), weight, b)
+                }
+                if rows > 2 {
+                    c = core.fma(simd.load<f32, 8>(input, at: 2 * width + k), weight, c)
+                }
+                if rows > 3 {
+                    d = core.fma(simd.load<f32, 8>(input, at: 3 * width + k), weight, d)
+                }
+                k += 8
+            }
+            panel.lanes[j] = sum_lanes(a)
+            panel.lanes[j + 4] = sum_lanes(b)
+            panel.lanes[j + 8] = sum_lanes(c)
+            panel.lanes[j + 12] = sum_lanes(d)
+        }
+        panels[i] = panel
+    }
+}
+
+extension WorkerPool {
+    mutating func vectors(
+        _ d: l.Dispatch,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ y: WriteSpan<f32>
+    ) {
+        let cols = d.size.cols
+        let width = d.source.cols
+        let count = vector_panels(d)
+        var first = 0
+        while first < d.size.rows {
+            let rows = core.min(4, d.size.rows - first)
+            let input = a[first * width..<(first + rows) * width]
+            let scratch = self.panels.mutable_span()
+            write_chunks(
+                self.pool,
+                inout scratch[0..<count],
+                grain: core.max(8, count / (self.pool.threads() *
+                        4)),
+                reverse: false,
+                { [input, b, width, cols, rows] (part: WriteSpan<Panel>, offset: Int, worker: Int)
+                        -> () in
+                    project_columns(input, b, consume part, offset, width, cols, rows)
+                    return ()
+                }
+            )
+            for i in 0..<count {
+                let panel = scratch[i]
+                for row in 0..<rows {
+                    let dest = (first + row) * cols + i * 4
+                    for j in 0..<core.min(4, cols - i * 4) {
+                        y[dest + j] = panel.lanes[row * 4 + j]
+                    }
+                }
+            }
+            first += rows
+        }
+    }
+}

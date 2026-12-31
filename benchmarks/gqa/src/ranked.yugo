@@ -1,0 +1,249 @@
+import core
+import math
+import limba as l
+import limba_cpu as cpu
+import limba_metal as metal
+
+func engine_cases<B: l.Backend>(_ device: B) -> Result<(), l.Error> {
+    index_cases(device)?
+    cache_views(device)?
+    broadcast_cases(device)?
+    tiled_products(device)?
+    var t = l.Tape.create()
+    let x = t.input(l.shape([2, 2, 3])?, trainable: true)?
+    let p = t.transpose(x, 0, 1)?
+    let v = t.narrow(p, 2, start: 1, count: 2)?
+    let aliases = t.plan(core.read_span([v, p]))?
+    assert(aliases.bytes == 48 && aliases.calls.count() == 0 && aliases.aliases == 2)
+    let z = t.reshape(v, l.shape([2, 4])?)?
+    let b = t.input(l.shape([4])?, trainable: true)?
+    let y = t.add(z, b)?
+    let w = t.input(l.shape([2, 3, 2])?, trainable: true)?
+    let prod = t.bmm(x, w)?
+    let both = t.sum(prod)?
+    let cost = t.sum(y)?
+    let loss = t.add(both, cost)?
+    let gs = t.backward(loss)?
+    let dx = gs.get(x)?
+    let db = gs.get(b)?
+    let dw = gs.get(w)?
+    let soft = t.softmax(x, axis: 1)?
+    let peak = t.max(x, core.read_span([-1]))?
+    let mean = t.mean(x, core.read_span([0, 1]))?
+    let ids = t.input(l.shape([3])?, dtype: .int32)?
+    let mask = t.input(l.shape([2, 1, 1])?, dtype: .boolean)?
+    let pick = t.select(mask, x, t.affine(x, -1)?)?
+    let rows = t.gather(x, ids)?
+    let summed = t.scatter_add(rows, ids, into: x.size)?
+    let cols = t.input(l.shape([3, 2])?)?
+    let flat = t.matmul(x, cols)?
+    let fp = t.plan(core.read_span([flat]))?
+    assert(fp.calls.count() == 1 && fp.calls[0].op == l.op_mm)
+    let plan = t.plan(
+        core.read_span(
+            [loss, x, v, p, y, dx, db, dw, prod, soft, peak, mean, rows, summed, pick, ids, mask]
+        )
+    )?
+    var s = device.prepare(plan)?
+    let values = l.Matrix.of(x.size, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])?
+    s.upload(x, values)?
+    s.upload(b, l.full(b.size, 1)?)?
+    s.upload(w, l.full(w.size, 1)?)?
+    s.upload_indices(ids, l.Indices.of(ids.size, [1, 0, 1])?)?
+    s.upload_mask(mask, l.Mask.of(mask.size, [true, false])?)?
+    if case .ok(_) = s.download(v) {
+        return .err(.invalid_binding)
+    }
+    s.run(.replay)?
+    assert(s.download(v)?.get(1, 0)? == 8)
+    assert(s.download(p)?.get(1, 0)? == 7)
+    assert(s.download(y)?.get(0, 2)? == 9)
+    assert(s.download(prod)?.get(3, 1)? == 33)
+    assert(s.download(dw)?.get(0, 1)? == 5)
+    assert(s.download(dx)?.get(0, 0)? == 2 && s.download(dx)?.get(2, 1)? == 3)
+    assert(s.download(db)?.get(0, 3)? == 2)
+    assert(s.download(peak)?.get(1, 1)? == 12 && s.download(mean)?.get(0, 0)? == 5.5)
+    assert(core.abs(s.download(soft)?.get(0, 0)? - 0.04742587) < 0.00001)
+    assert(s.download_indices(ids)?.get(0, 0)? == 1 && !s.download_mask(mask)?.get(1, 0)?)
+    assert(s.download(summed)?.get(3, 1)? == 22 && s.download(pick)?.get(3, 1)? == -11)
+    s.upload(x, l.full(x.size, 2)?)?
+    s.run(.eager)?
+    assert(s.download(y)?.get(0, 2)? == 3)
+    return .ok(())
+}
+
+func broadcast_cases<B: l.Backend>(_ device: borrowing B) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(l.shape([2, 1, 2, 3])?, trainable: true)?
+    let b = t.input(l.shape([1, 3, 3, 2])?, trainable: true)?
+    let y = t.matmul(a, b)?
+    assert(y.size == l.shape([2, 3, 2, 2])?)
+    let cost = t.sum(y)?
+    let g = t.backward(cost)?
+    let da = g.get(a)?
+    let db = g.get(b)?
+    let ids = t.input(l.shape([3])?, dtype: .int32)?
+    let copy = t.clone(ids)?
+    var s = device.prepare(t.plan(core.read_span([y, da, db, copy]))?)?
+    var rng = l.Key(state: 161)
+    let lhs = rng.matrix(a.size, scale: 1)?
+    let rhs = rng.matrix(b.size, scale: 1)?
+    s.upload(a, lhs)?
+    s.upload(b, rhs)?
+    let index = l.Indices.of(ids.size, [16777217, -2147483647, 2147483647])?
+    s.upload_indices(ids, index)?
+    s.run(.replay)?
+    assert(s.download_indices(copy)?.dense() == index.dense())
+    let out = s.download(y)?.dense()
+    let x = lhs.dense()
+    let w = rhs.dense()
+    var gx = core.buffer_zeroed<f64>(count: x.count())
+    var gw = core.buffer_zeroed<f64>(count: w.count())
+    for i in 0..<out.count() {
+        var sum: f64 = 0
+        for j in 0..<3 {
+            let ax = i / 12 * 6 + i / 2 % 2 * 3 + j
+            let bx = i / 4 % 3 * 6 + j * 2 + i % 2
+            sum += f64(x[ax]) * f64(w[bx])
+            gx[ax] += f64(w[bx])
+            gw[bx] += f64(x[ax])
+        }
+        assert(core.abs(f64(out[i]) - sum) < 1e-5)
+    }
+    let dx = s.download(da)?.dense()
+    let dw = s.download(db)?.dense()
+    for i in 0..<dx.count() {
+        assert(core.abs(f64(dx[i]) - gx[i]) < 1e-5)
+    }
+    for i in 0..<dw.count() {
+        assert(core.abs(f64(dw[i]) - gw[i]) < 1e-5)
+    }
+    return .ok(())
+}
+
+func tiled_products<B: l.Backend>(_ device: borrowing B) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.shape([2, 1, 32, 16])?)?
+    let w = t.input(l.shape([1, 3, 16, 33])?)?
+    let y = t.matmul(x, w)?
+    var s = device.prepare(t.plan(core.read_span([y]))?)?
+    var a = core.buffer<f32>(capacity: x.size.count())
+    var b = core.buffer<f32>(capacity: w.size.count())
+    for i in 0..<x.size.count() {
+        a.append(f32(i / 16 + 1))
+    }
+    for j in 0..<w.size.count() {
+        b.append(f32(j / 528 * 33 + j % 33 + 1))
+    }
+    s.upload(x, l.Matrix.from(x.size, consume a)?)?
+    s.upload(w, l.Matrix.from(w.size, consume b)?)?
+    s.run(.replay)?
+    let out = s.download(y)?.dense()
+    for i in 0..<out.count() {
+        let r = i / 33
+        let left = r / 96 * 32 + r % 32 + 1
+        let right = r / 32 % 3 * 33 + i % 33 + 1
+        assert(out[i] == f32(left * right * 16))
+    }
+    return .ok(())
+}
+
+func cache_views<B: l.Backend>(_ device: borrowing B) -> Result<(), l.Error> {
+    var pre = l.Tape.create()
+    let x = pre.input(l.shape([1, 2, 4])?)?
+    let view = pre.narrow(x, 2, start: 1, count: 2)?
+    var source = device.prepare(pre.plan(core.read_span([view]))?)?
+    source.upload(x, l.Matrix.of(x.size, [1, 2, 3, 4, 5, 6, 7, 8])?)?
+    source.run(.replay)?
+    var t = l.Tape.create()
+    let token = t.input(l.shape([1, 1, 2])?)?
+    let pos = t.input(l.scalar(), dtype: .int32)?
+    let cache = t.cache_row(token, position: pos, capacity: 3)?
+    let step = t.input(l.matrix_shape(1, 2))?
+    if case .ok(_) = t.adam_step(
+        token,
+        gradient: token,
+        first: token,
+        second: token,
+        scale: pos,
+        correction: step,
+        shrink: 1
+    ) {
+        return .err(.shape)
+    }
+    var s = device.prepare(t.plan(core.read_span([cache]))?)?
+    s.upload(token, l.Matrix.of(token.size, [9, 10])?)?
+    s.upload_indices(pos, l.Indices.of(pos.size, [2])?)?
+    s.seed_cache(0, from: source, value: view)?
+    s.run(.replay)?
+    let seeded = s.download(cache)?.dense()
+    let expected: [f32; 6] = [2, 3, 6, 7, 9, 10]
+    for i in 0..<6 {
+        assert(seeded[i] == expected[i])
+    }
+    s.seed_cache(0, from: source, value: view)?
+    if case .ok(_) = s.download(cache) {
+        return .err(.invalid_binding)
+    }
+    return .ok(())
+}
+
+func index_cases<B: l.Backend>(_ device: borrowing B) -> Result<(), l.Error> {
+    for rows in [5, 6, 7, 29] {
+        var t = l.Tape.create()
+        let table = t.input(l.matrix_shape(rows, 11), trainable: true)?
+        let ids = t.input(l.shape([2, 3])?, dtype: .int32)?
+        let x = t.lookup(table, ids)?
+        let raw = t.input(l.shape([3, 2])?, dtype: .int32)?
+        let labels = t.transpose(raw, 0, 1)?
+        let losses = t.indexed_loss(x, labels)?
+        let seed = t.input(losses.size)?
+        let gradient = t.vjp(losses, seed: seed)?.get(table)?
+        let plan = t.plan(core.read_span([x, losses, gradient]))?
+        for d in plan.calls {
+            assert(d.op != l.op_index_values)
+        }
+        var engine = device.prepare(plan)?
+        var random = l.Key(state: 7)
+        let values = random.matrix(table.size, scale: 1)?
+        let weights = values.dense()
+        engine.upload(table, values)?
+        engine.upload(seed, l.full(seed.size, 0.5)?)?
+        engine.upload_indices(raw, l.Indices.of(raw.size, [10, 3, -1, 2, 0, -1])?)?
+        let targets = [10, -1, 0, 3, 2, -1]
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let r = if mode == l.Mode.eager { 1 } else { rows - 1 }
+            let indices = l.Indices.of(ids.size, [i32(r), 2, 2, i32(r), 0, 0])?
+            engine.upload_indices(ids, indices)?
+            engine.run(mode)?
+            let actual = engine.download(losses)?.dense()
+            let tokens = engine.download(x)?.dense()
+            let grad = engine.download(gradient)?.dense()
+            var expected = core.buffer_zeroed<f64>(count: grad.count())
+            let index = indices.dense()
+            for i in 0..<6 {
+                let base = Int(index[i]) * 11
+                var z: f64 = 0
+                for j in 0..<11 {
+                    assert(tokens[i * 11 + j] == weights[base + j])
+                    z += math.exp(f64(weights[base + j]))
+                }
+                let target = targets[i]
+                if target < 0 {
+                    assert(actual[i] == 0)
+                    continue
+                }
+                let loss = math.log(z) - f64(weights[base + target])
+                assert(core.abs(f64(actual[i]) - loss) < 1e-5)
+                for j in 0..<11 {
+                    let p = math.exp(f64(weights[base + j])) / z
+                    expected[base + j] += 0.5 * (p - (if target == j { 1.0 } else { 0.0 }))
+                }
+            }
+            for i in 0..<grad.count() {
+                assert(core.abs(f64(grad[i]) - expected[i]) < 1e-6)
+            }
+        }
+    }
+    return .ok(())
+}

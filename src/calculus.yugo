@@ -1,0 +1,240 @@
+import core
+
+// The first slot anchors the dispatch. A literal never reads it.
+public const op_literal = 65
+public const op_join = 66
+public const op_labels = 67
+
+func transformable(_ n: Node) -> Bool {
+    return n.op != op_cache && !(n.op == op_grouped && n.bias != 0) && (
+        n.op < op_adam_inverse || n.op > op_adam_weight
+    )
+}
+
+func composite(_ op: Int) -> Bool {
+    return op == op_gelu_grad || op == op_log_grad || op == op_softmax_grad || op == op_norm_grad ||
+        op == op_sigmoid_grad || op == op_gate_grad || op == op_up_grad || op == op_rms_grad ||
+        op == op_ce_grad || op == op_group_vjp || op == op_group_reduce
+}
+
+extension Tape {
+    mutating func literal(_ size: Shape, _ code: Int, width: Int = 1) -> Result<Value, Error> {
+        if self.nodes_.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        let anchor = self.nodes_[0].value
+        return self.raw(
+            op_literal,
+            anchor,
+            anchor,
+            size,
+            arg: code,
+            info: .some(core.freeze(core.buffer_from([width])))
+        )
+    }
+
+    mutating func join(_ x: Value, _ y: Value) -> Result<Value, Error> {
+        if x.dtype != y.dtype || x.size.count() > Int.max_value / 8 - y.size.count() {
+            return .err(.shape)
+        }
+        let a = self.contiguous(x)?
+        let b = self.contiguous(y)?
+        return self.raw(
+            op_join,
+            a,
+            b,
+            shape([x.size.count() + y.size.count()])?,
+            arg: x.size.count(),
+            dtype: x.dtype
+        )
+    }
+
+    mutating func subtract(_ a: Value, _ b: Value) -> Result<Value, Error> {
+        let neg = self.affine(b, -1)?
+        return self.add(a, neg)
+    }
+
+    mutating func rowsum(_ x: Value) -> Result<Value, Error> {
+        if x.size.rank == 0 {
+            return .ok(x)
+        }
+        return self.reduce_sum(x, core.read_span([-1]), keepdim: true)
+    }
+
+    mutating func center(_ x: Value) -> Result<Value, Error> {
+        let sum = self.rowsum(x)?
+        let avg = self.affine(sum, 1 / f32(x.size.cols))?
+        return self.subtract(x, avg)
+    }
+
+    mutating func norm_diff(_ x: Value, _ v: Value, _ eps: f32, centered: Bool) -> Result<Value,
+        Error> {
+        let u = if centered { self.center(x)? } else { x }
+        let d = if centered { self.center(v)? } else { v }
+        let scale = 1 / f32(u.size.cols)
+        let square = self.mul(u, u)?
+        let ss = self.rowsum(square)?
+        let variance = self.affine(ss, scale, eps)?
+        let inv = self.unary(op_rsqrt, variance)?
+        let y = self.mul(u, inv)?
+        let p = self.mul(y, d)?
+        let dot = self.rowsum(p)?
+        let mean = self.affine(dot, scale)?
+        let proj = self.mul(y, mean)?
+        let diff = self.subtract(d, proj)?
+        return self.mul(diff, inv)
+    }
+
+    mutating func sigmoid(_ x: Value) -> Result<Value, Error> {
+        let logs = self.unary(op_log_sigmoid, x)?
+        return self.unary(op_exp, logs)
+    }
+
+    mutating func expansion(_ n: Node) -> Result<Value, Error> {
+        let x = self.nodes_[n.a].value
+        let b = self.nodes_[n.b].value
+        let g = self.nodes_[n.c].value
+        if n.op == op_gelu_grad {
+            let xx = self.mul(x, x)?
+            let poly = self.affine(xx, 0.044715, 1)?
+            let linear = self.affine(x, 2 * 0.7978845608)?
+            let u = self.mul(linear, poly)?
+            let s = self.sigmoid(u)?
+            let t = self.affine(s, 2, -1)?
+            let square = self.mul(t, t)?
+            let ds = self.affine(square, -0.7978845608, 0.7978845608)?
+            let slope = self.affine(xx, 0.134145, 1)?
+            let dt = self.mul(ds, slope)?
+            let xd = self.mul(x, dt)?
+            let half = self.affine(xd, 0.5)?
+            let f = self.add(s, half)?
+            return self.mul(b, f)
+        }
+        if n.op == op_softmax_grad {
+            let p = self.mul(x, b)?
+            let sum = self.rowsum(p)?
+            let diff = self.subtract(b, sum)?
+            return self.mul(x, diff)
+        }
+        if n.op == op_log_grad {
+            let p = self.unary(op_exp, x)?
+            let sum = self.rowsum(b)?
+            let correction = self.mul(p, sum)?
+            return self.subtract(b, correction)
+        }
+        if n.op == op_norm_grad {
+            return self.norm_diff(x, b, 0.00001, centered: true)
+        }
+        if n.op == op_sigmoid_grad {
+            let neg = self.affine(x, -1)?
+            let slope = self.sigmoid(neg)?
+            return self.mul(b, slope)
+        }
+        if n.op == op_rms_grad {
+            let scaled = self.mul(b, g)?
+            return self.norm_diff(x, scaled, n.factor, centered: false)
+        }
+        if n.op == op_gate_grad || n.op == op_up_grad {
+            let s = self.sigmoid(x)?
+            let gate = self.mul(x, s)?
+            if n.op == op_up_grad {
+                return self.mul(gate, b)
+            }
+            let complement = self.affine(s, -1, 1)?
+            let part = self.mul(gate, complement)?
+            let slope = self.add(s, part)?
+            let seed = self.mul(b, g)?
+            return self.mul(seed, slope)
+        }
+        if n.op == op_ce_grad {
+            let words = if b.dtype == .int32 { 1 } else { 0 }
+            let valid = self.raw(op_labels, b, b, b.size, arg: words + 2)?
+            let hot = self.raw(op_labels, b, b, x.size, arg: words)?
+            let p = self.unary(op_softmax, x)?
+            let diff = self.subtract(p, hot)?
+            let scaled = self.mul(valid, g)?
+            return self.mul(diff, scaled)
+        }
+        if n.op == op_group_reduce {
+            let out = n.value.size
+            let batch = out.rows / n.sequence
+            let heads = out.cols / 64
+            let blocks = self.reshape(
+                x,
+                shape([batch, heads, Int(n.factor), 3, n.sequence, 64])?
+            )?
+            let part = self.narrow(blocks, 3, start: n.arg, count: 1)?
+            let total = self.reduce_sum(part, core.read_span([2, 3]))?
+            let merged = self.merge_heads(total)?
+            return self.reshape(merged, out)
+        }
+        if n.op == op_grouped || n.op == op_group_vjp {
+            return self.expand_attention(n)
+        }
+        return .err(.unsupported)
+    }
+
+    mutating func heads_for_diff(_ x: Value, _ n: Node) -> Result<Value, Error> {
+        let batch = x.size.rows / n.sequence
+        let heads = self.nodes_[n.a].value.size.cols / n.arg
+        let input = self.reshape(x, shape([batch, n.sequence, x.size.cols])?)?
+        let split = self.split_heads(input, head: n.arg)?
+        if x.size.cols / n.arg == heads {
+            return .ok(split)
+        }
+        let expanded = self.unsqueeze(split, 2)?
+        let copies = self.expand(
+            expanded,
+            shape([batch, x.size.cols / n.arg, Int(n.factor), n.sequence, n.arg])?
+        )?
+        return self.flatten(copies, from: 1, through: 2)
+    }
+
+    mutating func expand_attention(_ n: Node) -> Result<Value, Error> {
+        let q = self.heads_for_diff(self.nodes_[n.a].value, n)?
+        let k = self.heads_for_diff(self.nodes_[n.b].value, n)?
+        let v = self.heads_for_diff(self.nodes_[n.c].value, n)?
+        let ids = self.reshape(
+            self.nodes_[n.d].value,
+            matrix_shape(q.size.extent(0), n.sequence)
+        )?
+        let mask = self.segment_mask(ids, batched: true)?
+        let additive = self.unsqueeze(mask, 1)?
+        let kt = self.transpose(k, -2, -1)?
+        let scores = self.matmul(q, kt)?
+        let scale = 1 / core.sqrt(f32(n.arg))
+        let scaled = self.affine(scores, scale)?
+        let visible = self.add(scaled, additive)?
+        let p = self.unary(op_softmax, visible)?
+        if n.op == op_grouped {
+            let y = self.matmul(p, v)?
+            let out = self.merge_heads(y)?
+            return self.reshape(out, n.value.size)
+        }
+        let seed = self.heads_for_diff(self.nodes_[n.seed].value, n)?
+        let vt = self.transpose(v, -2, -1)?
+        let dp = self.matmul(seed, vt)?
+        let ds = self.emit(op_softmax_grad, p, dp, p.size)?
+        let grad = self.affine(ds, scale)?
+        let gt = self.transpose(grad, -2, -1)?
+        let pt = self.transpose(p, -2, -1)?
+        let dq = self.matmul(grad, k)?
+        let dk = self.matmul(gt, q)?
+        let dv = self.matmul(pt, seed)?
+        let pair = self.join(dq, dk)?
+        let triple = self.join(pair, dv)?
+        let blocks = self.reshape(triple, shape([3, n.value.size.rows, n.sequence * n.arg])?)?
+        let ordered = self.transpose(blocks, 0, 1)?
+        return self.reshape(ordered, n.value.size)
+    }
+}
+
+extension Tape {
+    mutating func peak_direction(_ x: Value, _ v: Value, _ size: Shape) -> Result<Value, Error> {
+        let ones = self.literal(size, -1)?
+        let indicator = self.emit(op_peak_grad, x, ones, x.size)?
+        let chosen = self.mul(indicator, v)?
+        let sum = self.sum_cols(chosen)?
+        return self.reshape(sum, size)
+    }
+}

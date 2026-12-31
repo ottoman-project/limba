@@ -1,0 +1,404 @@
+import core
+import text
+import regexp
+import system
+import limba as l
+import limba_io as codec
+
+func alphabet(_ byte: Int) -> Int {
+    if (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174 {
+        return byte
+    }
+    if byte < 33 {
+        return 256 + byte
+    }
+    if byte < 161 {
+        return 256 + byte - 94
+    }
+    return 323
+}
+func raw_word(_ s: core.Array<u8>, _ reverse: ReadSpan<Int>) -> Result<core.Array<u8>, l.Error> {
+    var out = core.buffer<u8>(capacity: s.count())
+    var i = 0
+    while i < s.count() {
+        var c = Int(s[i])
+        i += 1
+        if c >= 128 {
+            if c >= 224 || i == s.count() {
+                return .err(.unsupported)
+            }
+            c = (c - 192) * 64 + Int(s[i]) - 128
+            i += 1
+        }
+        if c >= reverse.count || reverse[c] < 0 {
+            return .err(.invalid_data)
+        }
+        out.append(u8(reverse[c]))
+    }
+    return .ok(core.freeze(consume out))
+}
+func lookup(_ s: ReadSpan<u8>, _ keys: ReadSpan<core.Array<u8>>, _ slots: ReadSpan<Int>) -> Int {
+    var h: u64 = 14695981039346656037
+    for b in s {
+        h = (h ^ u64(b)) &* 1099511628211
+    }
+    var i = Int(h % u64(slots.count))
+    while slots[i] >= 0 {
+        if core.bytes_equal(keys[slots[i]].span(), s) {
+            return slots[i]
+        }
+        i = (i + 1) % slots.count
+    }
+    return -1 - i
+}
+public struct HfTokenizer: Tokenizer {
+    public let source: core.Array<u8>
+    public let bos: Int
+    public let eos: Int
+    let words: core.Array<core.Array<u8>>
+    let special: core.Array<Int>
+    let alphabet_: core.Array<Int>
+    let table: core.Array<Merge>
+    let rules: Rules
+    public func vocabulary() -> Int {
+        return self.words.count()
+    }
+    public static func load(_ dir: borrowing system.Directory) -> Result<HfTokenizer, l.Error> {
+        let config = codec.Json.parse(codec.load(dir, "config.json")?)?
+        let tokens = codec.Json.parse(codec.load(dir, "tokenizer_config.json")?)?
+        let tokenizer = HfTokenizer.parse(
+            codec.load(dir, "tokenizer.json")?,
+            bos: config.int_field("bos_token_id")?,
+            eos: config.int_field("eos_token_id")?
+        )?
+        if tokens.str_field("bos_token")? != tokenizer.words[tokenizer.bos] ||
+            tokens.str_field("eos_token")? != tokenizer.words[tokenizer.eos] ||
+            config.int_field("vocab_size")? != tokenizer.vocabulary() {
+            return .err(.invalid_data)
+        }
+        return .ok(tokenizer)
+    }
+    public static func parse(_ source: core.Array<u8>, bos: Int, eos: Int) -> Result<HfTokenizer,
+        l.Error> {
+        let root = codec.Json.parse(source)?
+        let normalization = normalization_code(root)?
+        var post = root.field("post_processor")?
+        post.literal("null")?
+        if !codec.same(root.field("decoder")?.str_field("type")?, "ByteLevel") {
+            return .err(.unsupported)
+        }
+        var pre = root.field("pre_tokenizer")?
+        var mode = 0
+        let split = codec.same(pre.str_field("type")?, "Sequence")
+        if split {
+            var seq = pre.field("pretokenizers")?
+            seq.expect(91)?
+            seq.ws()
+            if codec.same(seq.str_field("type")?, "Digits") {
+                var individual = seq.field("individual_digits")?
+                individual.literal("true")?
+            } else if codec.same(seq.str_field("type")?, "Split") {
+                var invert = seq.field("invert")?
+                invert.literal("false")?
+                let pattern = seq.field("pattern")?.str_field("Regex")?
+                for i in 1..<6 {
+                    if codec.same(pattern, expression(i)) {
+                        mode = i
+                    }
+                }
+                if mode == 0 || !codec.same(seq.str_field("behavior")?, "Isolated") {
+                    return .err(.unsupported)
+                }
+            } else {
+                return .err(.unsupported)
+            }
+            seq.skip(1)?
+            seq.expect(44)?
+            pre = seq
+            seq.skip(1)?
+            seq.expect(93)?
+        }
+        if !codec.same(pre.str_field("type")?, "ByteLevel") {
+            return .err(.unsupported)
+        }
+        var prefix = pre.field("add_prefix_space")?
+        prefix.literal("false")?
+        var regex = pre.field("use_regex")?
+        let standard = regex.peek() == 116
+        if standard && mode != 0 {
+            return .err(.unsupported)
+        }
+        regex.literal(if standard { "true" } else { "false" })?
+        if split && !standard && mode == 0 {
+            mode = 4
+        }
+        let model = root.field("model")?
+        if !codec.same(model.str_field("type")?, "BPE") {
+            return .err(.unsupported)
+        }
+        for key in ["dropout", "unk_token", "continuing_subword_prefix", "end_of_word_suffix"] {
+            if var field = model.optional_field(key)? {
+                field.literal("null")?
+            }
+        }
+        for key in ["ignore_merges", "byte_fallback", "fuse_unk"] {
+            if var field = model.optional_field(key)? {
+                field.literal("false")?
+            }
+        }
+        var vocab = model.field("vocab")?
+        vocab.expect(123)?
+        var keys = core.buffer<core.Array<u8>>(capacity: 50000)
+        var ids = core.buffer<Int>(capacity: 50000)
+        while vocab.more(125, first: keys.count() == 0)? {
+            if keys.count() >= 1048576 {
+                return .err(.exhausted)
+            }
+            keys.append(vocab.key()?)
+            ids.append(vocab.number()?)
+        }
+        let n = keys.count()
+        if bos < 0 || eos < 0 || bos >= n || eos >= n {
+            return .err(.invalid_data)
+        }
+        var words = core.buffer_repeating(codec.bytes(""), count: n)
+        var slots = core.buffer_repeating(-1, count: n * 2 + 1)
+        for i in 0..<n {
+            let id = ids[i]
+            if id >= n || words[id].count() > 0 || keys[i].count() == 0 {
+                return .err(.invalid_data)
+            }
+            let slot = lookup(keys[i].span(), words.span(), slots.span())
+            if slot >= 0 {
+                return .err(.duplicate)
+            }
+            slots[-1 - slot] = id
+            words[id] = keys[i]
+        }
+        var special = core.buffer<Int>(capacity: 16)
+        var items = root.field("added_tokens")?
+        items.expect(91)?
+        while items.more(93, first: special.count() == 0)? {
+            let id = items.int_field("id")?
+            if id >= n || words[id] != items.str_field("content")? {
+                return .err(.unsupported)
+            }
+            var is_special = items.field("special")?
+            is_special.literal("true")?
+            for key in ["lstrip", "rstrip", "single_word", "normalized"] {
+                if var field = items.optional_field(key)? {
+                    field.literal("false")?
+                }
+            }
+            for old in special.span() {
+                if old == id {
+                    return .err(.duplicate)
+                }
+            }
+            special.append(id)
+            items.skip(1)?
+        }
+        let table = read_merges(model, words.span(), slots.span())?
+        var reverse = core.buffer_repeating(-1, count: 324)
+        for i in 0..<256 {
+            reverse[alphabet(i)] = i
+        }
+        var single = core.buffer_repeating(-1, count: 256)
+        for i in 0..<n {
+            var skip = false
+            for id in special.span() {
+                if i == id {
+                    skip = true
+                    break
+                }
+            }
+            if skip {
+                continue
+            }
+            let raw = raw_word(words[i], reverse.span())?
+            if raw.count() == 1 {
+                single[Int(raw[0])] = i
+            }
+            words[i] = raw
+        }
+        // Some byte-level vocabularies omit unused control bytes.
+        // Without an unknown token the reference tokenizer skips those bytes.
+        var rules = Rules.create(mode, normalization)?
+        if standard {
+            let expr: StaticString = if split {
+                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+|\\s+(?=\\p{N})|\\s+(?!\\S)|\\s+"
+            } else {
+                "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+            }
+            guard case .ok(let pattern) = regexp.compile(
+                text.literal(expr),
+                allocator: core.system_allocator()
+            ) else {
+                return .err(.unsupported)
+            }
+            rules = Rules(
+                split: 2,
+                normalization: normalization,
+                pattern: .some(core.shared(consume pattern))
+            )
+        }
+        return .ok(
+            HfTokenizer(
+                source: source,
+                bos: bos,
+                eos: eos,
+                words: core.freeze(consume words),
+                special: core.freeze(consume special),
+                alphabet_: core.freeze(consume single),
+                table: table,
+                rules: rules
+            )
+        )
+    }
+    func ordinary(_ s: ReadSpan<u8>, _ out: inout core.Buffer<i32>) -> Result<(), l.Error> {
+        if s.count == 0 {
+            return .ok(())
+        }
+        if self.rules.normalization == 0 {
+            return self.segment(s, &out)
+        }
+        let normalized = self.rules.normalize(s)?
+        return self.segment(normalized.span(), &out)
+    }
+    func segment(_ normalized: ReadSpan<u8>, _ out: inout core.Buffer<i32>) -> Result<(), l.Error> {
+        var ids = core.buffer<Int>(capacity: 64)
+        var start = 0
+        for end in self.rules.boundaries(normalized)? {
+            ids.clear()
+            for i in start..<end {
+                let id = self.alphabet_[Int(normalized[i])]
+                if id >= 0 {
+                    ids.append(id)
+                }
+            }
+            start = end
+            combine(&ids, self.table.span())
+            for id in ids.span() {
+                out.append(i32(id))
+            }
+        }
+        return .ok(())
+    }
+    public func tokenize(
+        _ input: ReadSpan<u8>,
+        add_bos: Bool = false,
+        add_eos: Bool = false,
+        special: Bool = true
+    ) -> Result<core.Array<i32>, l.Error> {
+        var out = core.buffer<i32>(capacity: input.count)
+        if add_bos {
+            out.append(i32(self.bos))
+        }
+        var start = 0
+        var i = 0
+        while special && i < input.count {
+            var best = -1
+            var length = 0
+            for id in self.special {
+                let s = self.words[id]
+                if s[0] == input[i] && length < s.count() && s.count() <= input.count - i &&
+                    core.bytes_equal(input[i..<i + s.count()], s.span()) {
+                    best = id
+                    length = s.count()
+                }
+            }
+            if best < 0 {
+                i += 1
+                continue
+            }
+            self.ordinary(input[start..<i], &out)?
+            out.append(i32(best))
+            i += length
+            start = i
+        }
+        self.ordinary(input[start..<input.count], &out)?
+        if add_eos {
+            out.append(i32(self.eos))
+        }
+        return .ok(core.freeze(consume out))
+    }
+    public func encode(_ input: ReadSpan<u8>) -> Result<l.Indices, l.Error> {
+        let ids = self.tokenize(input)?
+        return l.Indices.from(l.matrix_shape(ids.count(), 1), core.copy_to_buffer(ids))
+    }
+    public func decode_ids(_ ids: ReadSpan<i32>, skip_special: Bool = false)
+        -> Result<core.Array<u8>, l.Error> {
+        var out = core.buffer<u8>(capacity: ids.count)
+        for id in ids {
+            if id < 0 || Int(id) >= self.vocabulary() {
+                return .err(.bounds)
+            }
+            var omit = false
+            if skip_special {
+                for item in self.special {
+                    if item == Int(id) {
+                        omit = true
+                        break
+                    }
+                }
+            }
+            if !omit {
+                codec.push(&out, self.words[Int(id)].span())
+            }
+        }
+        return .ok(core.freeze(consume out))
+    }
+    public func decode(_ tokens: l.Indices) -> Result<core.Array<u8>, l.Error> {
+        let ids = tokens.dense()
+        return self.decode_ids(ids.span())
+    }
+}
+
+func read_merges(_ model: codec.Json, _ words: ReadSpan<core.Array<u8>>, _ slots: ReadSpan<Int>)
+    -> Result<core.Array<Merge>, l.Error> {
+    let n = words.count
+    var table = core.buffer_repeating(Merge(), count: n * 3 + 1)
+    var pairs = model.field("merges")?
+    pairs.expect(91)?
+    var rank = 0
+    while pairs.more(93, first: rank == 0)? {
+        if rank >= n {
+            return .err(.invalid_data)
+        }
+        var left = codec.bytes("")
+        var right = codec.bytes("")
+        if pairs.take(91) {
+            left = pairs.string()?
+            pairs.expect(44)?
+            right = pairs.string()?
+            pairs.expect(93)?
+        } else {
+            let word = pairs.string()?
+            let s = word.span()
+            var j = 0
+            while j < s.count && s[j] != 32 {
+                j += 1
+            }
+            if j == s.count {
+                return .err(.invalid_data)
+            }
+            left = codec.copy_bytes(s[0..<j])
+            right = codec.copy_bytes(s[j + 1..<s.count])
+        }
+        let a = lookup(left.span(), words, slots)
+        let b = lookup(right.span(), words, slots)
+        var joined = core.copy_to_buffer(left)
+        codec.push(&joined, right.span())
+        let c = lookup(joined.span(), words, slots)
+        if a < 0 || b < 0 || c < 0 {
+            return .err(.invalid_data)
+        }
+        let i = locate(a, b, table.span())
+        if table[i].left >= 0 {
+            return .err(.duplicate)
+        }
+        table[i] = Merge(left: a, right: b, target: c, rank: rank)
+        rank += 1
+    }
+    return .ok(core.freeze(consume table))
+}

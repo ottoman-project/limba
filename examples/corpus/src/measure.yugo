@@ -1,0 +1,128 @@
+import core
+import system
+import limba as l
+import limba_data as data
+import limba_train as train
+import limba_cpu as cpu
+import limba_nn as nn
+
+struct Measurement {
+    var batch: Int = 1
+    var warmup: Int = 5
+    var repetitions: Int = 20
+    var verify: Bool = false
+
+    func read(
+        _ opt: Settings,
+        _ corpus: data.Corpus,
+        _ name: StaticString,
+        _ manager: borrowing train.CheckpointManager
+    ) -> Result<Optional<nn.StateDict>, l.Error> uses system.Files {
+        let net = Network.make(opt, corpus, name)?
+        if self.verify {
+            self.report(net.trainer.latest(manager)?, net.trainer.identity)
+            return .ok(.none)
+        }
+        var reader = cpu.Cpu().prepare(net.trainer.forward)?
+        let snap = net.trainer.restore_weights_at(
+            &reader,
+            manager,
+            step: manager.selected_step()?
+        )?
+        self.report(snap, net.trainer.identity)
+        return .ok(.some(net.parameters.snapshot(reader)?))
+    }
+
+    func report(_ snap: train.Snapshot, _ identity: u64) {
+        let s = snap.state
+        print(
+            "{\"event\":\"checkpoint\",\"step\":\(s.step),\"tokens\":\(s.tokens),\"inputs\":\(s.inputs),\"microbatches\":\(s.microbatches),\"epochs\":\(s.epochs),\"examples\":\(s.sample),\"best_step\":\(s.best_step),\"best_loss\":\(s.best_loss),\"identity\":\"\(identity)\",\"checksum\":\"\(snap.checksum)\"}"
+        )
+    }
+
+    func run<B: l.WeightBackend>(
+        _ backend: B,
+        _ saved: Settings,
+        _ training_backend: StaticString,
+        _ manager: borrowing train.CheckpointManager
+    ) -> Result<(), l.Error> uses system.Files, system.Clock {
+        let corpus = data.Corpus.open(saved.path)?
+        guard let state = self.read(saved, corpus, training_backend, manager)? else {
+            return .ok(())
+        }
+        var opt = saved
+        opt.batch = self.batch
+        opt.dropout = 0
+        opt.recompute = false
+        let net = Network.make(opt, corpus, backend.name())?
+        let weights = nn.FrozenWeights<B>.create(consume backend, net.base)?
+        var session = weights.prepare(net.trainer.forward)?
+        net.parameters.load_state(&session, state)?
+        var task = data.CorpusTask.prepare(corpus, net.model, validation: true)?
+        var key: u64 = 0
+        let info = task.next(key: &key)?
+        task.bind(&session)?
+        let loss = net.model.objective()
+        for i in 0..<self.warmup + self.repetitions {
+            let start = now()?
+            session.run(.replay)?
+            let _ = session.download(loss)?
+            let ms = elapsed(start, now()?)
+            if i >= self.warmup {
+                print(
+                    "{\"event\":\"forward\",\"backend\":\"\(weights.name())\",\"ms\":\(ms),\"inputs\":\(info.inputs),\"tokens\":\(info.tokens),\"flops\":\(net.trainer.forward.product_flops())}"
+                )
+            }
+        }
+        return .ok(())
+    }
+}
+
+func measure_command(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Clock {
+    var request = Measurement()
+    var root = literal("")
+    var i = 2
+    while i < args.count() {
+        let k = args[i]
+        i += 1
+        if same(k, "--verify-only") {
+            request.verify = true
+            continue
+        }
+        if i >= args.count() {
+            return .err(.invalid_data)
+        }
+        let v = args[i]
+        i += 1
+        if same(k, "--run-dir") {
+            root = v
+        } else if same(k, "--batch") {
+            request.batch = integer(v)?
+        } else if same(k, "--warmup") {
+            request.warmup = integer(v)?
+        } else if same(k, "--repetitions") {
+            request.repetitions = integer(v)?
+        } else {
+            return .err(.invalid_data)
+        }
+    }
+    if root.count() == 0 || request.batch < 1 || request.warmup < 1 || request.warmup > 100000 ||
+        request.repetitions < 1 || request.repetitions > 100000 {
+        return .err(.invalid_data)
+    }
+    let dir = data.directory(root.span())?
+    let opt = read_settings(dir)?
+    let manager = train.CheckpointManager.open(dir, create: false)?
+    if same(opt.device, "cpu") {
+        return request.run(cpu.Cpu(workers: opt.workers), opt, cpu.Cpu().name(), manager)
+    }
+    var measured = opt
+    measured.batch = request.batch
+    if let training = opt.accelerator() {
+        if let gpu = measured.accelerator() {
+            return request.run(gpu, opt, training.name(), manager)
+        }
+    }
+    return .err(.invalid_data)
+}

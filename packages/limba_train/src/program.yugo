@@ -1,0 +1,210 @@
+import core
+import math
+import limba as l
+import limba_nn as nn
+
+struct Coefficients {
+    let group: Group
+    let input: l.Value
+}
+struct Accumulation {
+    let weight: l.Value
+    let carry: l.Value
+    let inverse: l.Value
+    let sums: core.Array<Binding>
+}
+struct Program {
+    let archive: Update
+    let coefficients: core.Array<Coefficients>
+    let accumulation: Optional<Accumulation>
+    let norm_squared: l.Value
+    let zeros: core.Array<l.Value>
+    let commits: core.Array<Binding>
+
+    func bind<S: l.Session>(_ session: inout S, step: Int, rate: f32) -> Result<(), l.Error> {
+        let first = f32(1.0 - math.pow(f64(0.9), f64(step)))
+        let second = 1.0 / f32(1.0 - math.pow(f64(0.999), f64(step)))
+        for item in self.coefficients {
+            let lr = rate * item.group.multiplier
+            let shrink = 1.0 - lr * item.group.decay
+            if !core.is_finite(lr / first) || !core.is_finite(shrink) {
+                return .err(.invalid_data)
+            }
+            session.upload(
+                item.input,
+                l.Matrix.of(l.matrix_shape(1, 3), [-lr / first, second, shrink])?
+            )?
+        }
+        return .ok(())
+    }
+}
+
+func program(
+    _ t: inout l.Tape,
+    _ p: borrowing nn.Parameters,
+    _ loss: l.Value,
+    _ groups: core.Array<Group>,
+    _ config: TrainConfig,
+    _ order: core.Array<Int>
+) -> Result<Program, l.Error> {
+    let params = p.items()
+    let scalar = l.scalar()
+    if loss.size != scalar {
+        return .err(.shape)
+    }
+    var outputs = core.buffer<l.Value>(capacity: params.count * 4 + 2)
+    outputs.append(loss)
+    var sums = core.buffer<Binding>(capacity: params.count)
+    var accumulation: Optional<Accumulation> = .none
+    var gradients = core.buffer<l.Value>(capacity: params.count)
+    let weight = t.input(scalar)?
+    let carry = t.input(scalar)?
+    let inverse = t.input(scalar)?
+    let accumulate = config.accumulate > 1
+    let grads = if accumulate { t.vjp(loss, seed: weight)? } else { t.backward(loss)? }
+    for i in order {
+        if groups[i].frozen {
+            continue
+        }
+        let g = grads.get(params[i].value)?
+        if accumulate {
+            let buffer = t.input(g.size)?
+            let prior = t.mul(buffer, carry)?
+            let next = t.add(prior, g)?
+            sums.append(Binding(input: buffer, next: next))
+            outputs.append(next)
+            gradients.append(next)
+        } else {
+            gradients.append(g)
+        }
+    }
+    if accumulate {
+        accumulation = .some(
+            Accumulation(
+                weight: weight,
+                carry: carry,
+                inverse: inverse,
+                sums: core.freeze(consume sums)
+            )
+        )
+        for i in 0..<gradients.count() {
+            let g = gradients[i]
+            gradients[i] = t.mul(g, inverse)?
+        }
+    }
+    var norm: Optional<l.Value> = .none
+    for g in gradients.span() {
+        let sq = t.mul(g, g)?
+        let part = t.sum(sq)?
+        if let prev = norm {
+            norm = .some(t.add(prev, part)?)
+        } else {
+            norm = .some(part)
+        }
+    }
+    guard let total = norm else {
+        return .err(.invalid_data)
+    }
+    outputs.append(total)
+    let safe = t.affine(total, 1, 1e-30)?
+    let inv = t.unary(l.op_rsqrt, safe)?
+    let factor = t.affine(inv, config.optimizer.clip)?
+    let one = t.affine(loss, 0, 1)?
+    let scale = t.binary(l.op_minimum, factor, one)?
+    var bindings = core.buffer<Binding>(capacity: params.count * 3)
+    var commits = core.buffer<Binding>(capacity: params.count * 3)
+    var zeros = core.buffer<l.Value>(capacity: params.count * 2)
+    var coefficients = core.buffer<Coefficients>(capacity: 4)
+    var active = 0
+    for i in order {
+        let x = params[i].value
+        let group = groups[i]
+        if group.frozen {
+            bindings.append(Binding(input: x, next: x))
+            continue
+        }
+        var index = 0
+        while index < coefficients.count() {
+            let prior = coefficients[index].group
+            if prior.multiplier == group.multiplier && prior.decay == group.decay {
+                break
+            }
+            index += 1
+        }
+        if index == coefficients.count() {
+            let input = t.input(l.matrix_shape(1, 3))?
+            coefficients.append(Coefficients(group: group, input: input))
+        }
+        let correction = coefficients[index].input
+        let gradient = gradients[active]
+        active += 1
+        let m = t.input(x.size)?
+        let v = t.input(x.size)?
+        zeros.append(m)
+        zeros.append(v)
+        let (next, nm, nv) = if config.optimizer.fused {
+            t.adam_step(
+                x,
+                gradient: gradient,
+                first: m,
+                second: v,
+                scale: scale,
+                correction: correction,
+                shrink: 1
+            )?
+        } else { scheduled_primitive(&t, x, gradient, m, v, scale, correction)? }
+        for b in [
+            Binding(input: x, next: next),
+            Binding(input: m, next: nm),
+            Binding(input: v, next: nv)
+        ] {
+            bindings.append(b)
+            commits.append(b)
+            outputs.append(b.next)
+        }
+    }
+    let archive = Update(
+        plan: t.plan(outputs.span())?,
+        loss: loss,
+        bindings: core.freeze(consume bindings),
+        moments_: false,
+        correction_: .none,
+        rate_: 0
+    )
+    return .ok(
+        Program(
+            archive: archive,
+            coefficients: core.freeze(consume coefficients),
+            accumulation: accumulation,
+            norm_squared: total,
+            zeros: core.freeze(consume zeros),
+            commits: core.freeze(consume commits)
+        )
+    )
+}
+
+func scheduled_primitive(
+    _ t: inout l.Tape,
+    _ x: l.Value,
+    _ gradient: l.Value,
+    _ m: l.Value,
+    _ v: l.Value,
+    _ scale: l.Value,
+    _ correction: l.Value
+) -> Result<(l.Value, l.Value, l.Value), l.Error> {
+    let step = t.slice(correction, start: 0, width: 1)?
+    let second = t.slice(correction, start: 1, width: 1)?
+    let shrink = t.slice(correction, start: 2, width: 1)?
+    return primitive_step(
+        &t,
+        x,
+        gradient,
+        m,
+        v,
+        scale,
+        step,
+        second,
+        1,
+        runtime_shrink: .some(shrink)
+    )
+}

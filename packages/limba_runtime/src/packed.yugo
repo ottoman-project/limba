@@ -1,0 +1,169 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_hf as hf
+import limba_models as models
+import limba_data as data
+import limba_eval as evaluation
+import limba_interp as inspect
+import limba_train as train
+
+public struct Packed {
+    public var definition: nn.ModelGraph<data.BuiltinLanguageModel>
+    public var base: nn.Parameters
+    public var identity: u64
+
+    public static func local(_ config: models.Config, seed: u64, mode: nn.Mode = .training)
+        -> Result<Packed, l.Error> {
+        let registry = nn.Registry.create(seed: seed)
+        var graph = nn.Graph.create(registry, mode: mode)?
+        graph.parameters.named = false
+        var hooks = inspect.Pass()
+        let net = models.packed_decoder(
+            &graph.tape,
+            &graph.parameters,
+            config,
+            &hooks,
+            mode: mode
+        )?
+        let model = nn.ModelGraph<data.BuiltinLanguageModel>(
+            graph: consume graph,
+            model: .learned(net)
+        )
+        return .ok(
+            Packed(
+                definition: consume model,
+                base: nn.Parameters.create(l.Key(state: 0)),
+                identity: 0
+            )
+        )
+    }
+
+    public static func imported(
+        _ bundle: borrowing hf.Bundle,
+        rows: Int,
+        batch: Int,
+        seed: u64,
+        mode: nn.Mode = .training,
+        recompute: Bool = false,
+        adapter: Optional<models.LoRA> = .none
+    ) -> Result<Packed, l.Error> {
+        let registry = nn.Registry.create(seed: seed)
+        var graph = nn.Graph.create(registry, mode: mode)?
+        graph.parameters.named = false
+        var factors = nn.Parameters.create(l.Key(state: seed))
+        var plan: Optional<models.LoRAPlan> = .none
+        if let cfg = adapter {
+            plan = .some(cfg.plan(&graph.tape, &factors, bundle.config)?)
+        }
+        var hooks = inspect.Pass()
+        let decoder = models.llama(
+            &graph.tape,
+            &graph.parameters,
+            bundle,
+            bundle.config,
+            &hooks,
+            rows: rows,
+            batch: batch,
+            recompute: recompute,
+            frozen: mode == .inference,
+            adapter: plan
+        )?
+        let net = models.supervised(&graph.tape, decoder)?
+        var id: u64 = 0
+        let adapted = if let _ = adapter { true } else { false }
+        if mode == .inference || adapted {
+            id = hf.base_identity(bundle, graph.parameters)
+        }
+        if let _ = adapter {
+            core.swap(&graph.parameters, &factors)
+        }
+        let model = nn.ModelGraph<data.BuiltinLanguageModel>(
+            graph: consume graph,
+            model: .rotary(net)
+        )
+        return .ok(Packed(definition: consume model, base: consume factors, identity: id))
+    }
+    public func scorer() -> Result<evaluation.Scorer, l.Error> {
+        return evaluation.Scorer.create(self.definition.graph.tape, self.definition.model)
+    }
+}
+
+extension Tokenizer {
+    public func encoder() -> evaluation.Encoder {
+        switch self {
+            case .local(let tok):
+                return .local(tok)
+            case .external(let tok):
+                return .external(tok)
+        }
+    }
+    public func identity() -> u64 {
+        switch self {
+            case .local(let tok):
+                return data.bpe_identity(tok)
+            case .external(let tok):
+                return data.fingerprint(tok.source.span())
+        }
+    }
+}
+
+extension Bundle {
+    public func scoring(_ sequence: Int, batch: Int, adapter: Optional<models.LoRA> = .none)
+        -> Result<Packed, l.Error> {
+        if sequence < 1 || sequence > self.config.context || batch < 1 || batch > 4096 / sequence {
+            return .err(.shape)
+        }
+        switch borrow self.source {
+            case .local(let src):
+                if let _ = adapter {
+                    return .err(.unsupported)
+                }
+                if sequence != self.config.context {
+                    return .err(.shape)
+                }
+                let c = (*src).config().inference(batch: batch, iterations: self.iterations())?
+                var packed = Packed.local(c, seed: 0, mode: .inference)?
+                let (weights, hash) = (*src).load(packed.definition.graph.parameters)?
+                packed.definition.graph.parameters.initialize(weights.named())?
+                packed.identity = hash
+                return .ok(consume packed)
+            case .external(let bundle):
+                return Packed.imported(
+                    *bundle,
+                    rows: sequence,
+                    batch: batch,
+                    seed: 0,
+                    mode: .inference,
+                    adapter: adapter
+                )
+        }
+    }
+}
+
+public func prepare_training<B: l.WeightBackend>(
+    _ graph_model: Packed,
+    _ backend: B,
+    config: train.TrainConfig,
+    identity: u64,
+    microbatches_per_epoch: Int = 0,
+    state: Optional<nn.ModelState> = .none
+) -> Result<train.Training<data.BuiltinLanguageModel, B.Engine>, l.Error> {
+    var packed = consume graph_model
+    let weights = nn.FrozenWeights<B>.create(consume backend, packed.base)?
+    let model = packed.definition.model
+    let registry = nn.Registry.create(seed: 0)
+    let graph = core.replace(
+        &packed.definition.graph,
+        nn.Graph.create(registry, mode: .inference)?
+    )
+    let definition = nn.ModelGraph<data.BuiltinLanguageModel>(graph: consume graph, model: model)
+    return train.prepare(
+        consume definition,
+        weights,
+        config: config,
+        identity: identity,
+        microbatches_per_epoch: microbatches_per_epoch,
+        state: state
+    )
+}

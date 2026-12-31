@@ -1,0 +1,244 @@
+import core
+import system
+import math
+import limba as l
+import limba_nn as nn
+
+public struct Binding {
+    public let input: l.Value
+    public let next: l.Value
+}
+
+public struct Update {
+    public let plan: l.Plan
+    public let loss: l.Value
+    public let bindings: core.Array<Binding>
+    let moments_: Bool
+    let correction_: Optional<l.Value>
+    let rate_: f32
+    let random_input: Optional<l.Value> = .none
+    let seed: u64 = 0
+
+    public func initialize<S: l.Session>(
+        _ session: inout S,
+        _ parameters: borrowing nn.Parameters
+    ) -> Result<(), l.Error> {
+        parameters.bind(&session)?
+        if self.moments_ {
+            for i in 0..<self.bindings.count() {
+                if i % 3 == 0 {
+                    continue
+                }
+                let x = self.bindings[i].input
+                session.upload(x, l.full(x.size, 0)?)?
+            }
+        }
+        return .ok(())
+    }
+    public func step<S: l.Session>(_ session: inout S, _ number: Int, mode: l.Mode = .replay)
+        -> Result<f32, l.Error> {
+        self.prepare_step(&session, number)?
+        session.run(mode)?
+        return self.commit_step(&session)
+    }
+
+    public func profile_step<S: l.Session>(
+        _ session: inout S,
+        _ number: Int,
+        mode: l.Mode = .replay
+    ) -> Result<(f32, l.Profile), l.Error> uses system.Clock {
+        self.prepare_step(&session, number)?
+        let profile = session.profile(mode, through: .none)?
+        return .ok((self.commit_step(&session)?, profile))
+    }
+
+    func prepare_step<S: l.Session>(_ session: inout S, _ number: Int) -> Result<(), l.Error> {
+        if number < 1 {
+            return .err(.invalid_data)
+        }
+        nn.bind_random(&session, self.random_input, seed: self.seed, microbatch: number - 1)?
+        if let x = self.correction_ {
+            let first = 1.0 - math.pow(f64(0.9), f64(number))
+            let second = 1.0 - math.pow(f64(0.999), f64(number))
+            let factors = l.Matrix.of(
+                l.matrix_shape(1, 2),
+                [-self.rate_ / f32(first), 1.0 / f32(second)]
+            )?
+            session.upload(x, factors)?
+        }
+        return .ok(())
+    }
+
+    func commit_step<S: l.Session>(_ session: inout S) -> Result<f32, l.Error> {
+        let loss = session.download(self.loss)?
+        let result = loss.get(0, 0)?
+        if !core.is_finite(result) {
+            return .err(.invalid_data)
+        }
+        for binding in self.bindings {
+            session.advance(binding.input, binding.next)?
+        }
+        return .ok(result)
+    }
+}
+
+public func optimize<O: nn.Optimizer>(
+    _ t: inout l.Tape,
+    _ parameters: borrowing nn.Parameters,
+    _ loss: l.Value,
+    _ optimizer: O,
+    seed: u64 = 0
+) -> Result<Update, l.Error> {
+    let gradients = t.backward(loss)?
+    var states = core.buffer<Binding>(capacity: parameters.items().count)
+    var outputs = core.buffer<l.Value>(capacity: parameters.items().count + 1)
+    outputs.append(loss)
+    for p in parameters.items() {
+        if !p.trainable {
+            continue
+        }
+        let next = optimizer.update(&t, p.value, gradients.get(p.value)?)?
+        if next.size != p.value.size {
+            return .err(.shape)
+        }
+        states.append(Binding(input: p.value, next: next))
+        outputs.append(next)
+    }
+    return .ok(
+        Update(
+            plan: t.plan(outputs.span())?,
+            loss: loss,
+            bindings: core.freeze(consume states),
+            moments_: false,
+            correction_: .none,
+            rate_: 0,
+            random_input: parameters.random_input,
+            seed: seed
+        )
+    )
+}
+
+public func adamw(
+    _ t: inout l.Tape,
+    _ parameters: borrowing nn.Parameters,
+    _ loss: l.Value,
+    rate: f32,
+    decay: f32 = 0.01,
+    clip: f32 = 1,
+    fused: Bool = true,
+    seed: u64 = 0
+) -> Result<Update, l.Error> {
+    if !(rate > 0 && decay >= 0 && clip > 0) || parameters.items().count == 0 {
+        return .err(.invalid_data)
+    }
+    let gradients = t.backward(loss)?
+    var squared: Optional<l.Value> = .none
+    for p in parameters.items() {
+        if !p.trainable {
+            continue
+        }
+        let g = gradients.get(p.value)?
+        let terms = t.mul(g, g)?
+        let norm = t.sum(terms)?
+        if let previous = squared {
+            squared = .some(t.add(previous, norm)?)
+        } else {
+            squared = .some(norm)
+        }
+    }
+    guard let total = squared else {
+        return .err(.invalid_data)
+    }
+    let safe = t.affine(total, 1, 1e-30)?
+    let inv = t.unary(l.op_rsqrt, safe)?
+    let factor = t.affine(inv, clip)?
+    let one = t.affine(loss, 0, 1)?
+    let scale = t.binary(l.op_minimum, factor, one)?
+    let correction = t.input(l.matrix_shape(1, 2))?
+    let step = t.slice(correction, start: 0, width: 1)?
+    let correction2 = t.slice(correction, start: 1, width: 1)?
+    let shrink = 1.0 - rate * decay
+    var states = core.buffer<Binding>(capacity: parameters.items().count * 3)
+    var outputs = core.buffer<l.Value>(capacity: parameters.items().count * 3 + 1)
+    outputs.append(loss)
+    for p in parameters.items() {
+        if !p.trainable {
+            continue
+        }
+        let x = p.value
+        let gradient = gradients.get(x)?
+        let m = t.input(x.size)?
+        let v = t.input(x.size)?
+        let (next, next_m, next_v) = if fused {
+            t.adam_step(
+                x,
+                gradient: gradient,
+                first: m,
+                second: v,
+                scale: scale,
+                correction: correction,
+                shrink: shrink
+            )?
+        } else { primitive_step(&t, x, gradient, m, v, scale, step, correction2, shrink)? }
+        states.append(Binding(input: x, next: next))
+        states.append(Binding(input: m, next: next_m))
+        states.append(Binding(input: v, next: next_v))
+        outputs.append(next)
+        outputs.append(next_m)
+        outputs.append(next_v)
+    }
+    return .ok(
+        Update(
+            plan: t.plan(outputs.span())?,
+            loss: loss,
+            bindings: core.freeze(consume states),
+            moments_: true,
+            correction_: .some(correction),
+            rate_: rate,
+            random_input: parameters.random_input,
+            seed: seed
+        )
+    )
+}
+
+func primitive_step(
+    _ t: inout l.Tape,
+    _ x: l.Value,
+    _ gradient: l.Value,
+    _ m: l.Value,
+    _ v: l.Value,
+    _ scale: l.Value,
+    _ step: l.Value,
+    _ correction2: l.Value,
+    _ shrink: f32,
+    runtime_shrink: Optional<l.Value> = .none
+) -> Result<(l.Value, l.Value, l.Value), l.Error> {
+    let g = t.mul(gradient, scale)?
+    let old_m = t.affine(m, 0.9)?
+    let add_m = t.affine(g, 0.1)?
+    let next_m = t.add(old_m, add_m)?
+    let old_v = t.affine(v, 0.999)?
+    let square = t.mul(g, g)?
+    let add_v = t.affine(square, 0.001)?
+    let next_v = t.add(old_v, add_v)?
+    let vhat = t.mul(next_v, t.view(correction2, l.scalar())?)?
+    let root = t.unary(l.op_adam_inverse, vhat)?
+    let r = t.mul(next_m, root)?
+    let delta = t.mul(r, t.view(step, l.scalar())?)?
+    let decayed = if let coefficient = runtime_shrink {
+        t.mul(x, t.view(coefficient, l.scalar())?)?
+    } else { t.affine(x, shrink)? }
+    let next = t.add(decayed, delta)?
+    return .ok((next, next_m, next_v))
+}
+
+public func cosine(_ step: Int, warmup: Int, total: Int, peak: f32) -> Result<f32, l.Error> {
+    if step < 0 || warmup < 0 || total <= warmup || peak <= 0 {
+        return .err(.invalid_data)
+    }
+    if step < warmup {
+        return .ok(peak * f32(step + 1) / f32(warmup))
+    }
+    let phase = f32(core.min(step, total) - warmup) / f32(total - warmup)
+    return .ok(peak * 0.5 * (1.0 + math.cos(phase * 3.141592653589793)))
+}

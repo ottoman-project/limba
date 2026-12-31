@@ -1,0 +1,245 @@
+import core
+import limba as l
+
+public protocol Module {
+    func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error>
+}
+public struct Identity: Module {
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        return .ok(x)
+    }
+}
+public struct Sequential<A: Module, B: Module>: Module {
+    public let first: A
+    public let second: B
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        let y = self.first.forward(&g, x)?
+        return self.second.forward(&g, y)
+    }
+}
+public struct Residual<M: Module>: Module {
+    public let branch: M
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        let y = self.branch.forward(&g, x)?
+        if y.size != x.size {
+            return .err(.shape)
+        }
+        return g.tape.add(x, y)
+    }
+}
+public struct GatedResidual {
+    public let gate: ParameterRef
+    public static func create(_ p: inout Registry, _ path: Path, width: Int = 1)
+        -> Result<GatedResidual, l.Error> {
+        return .ok(
+            GatedResidual(
+                gate: p.parameter(
+                    path.child("gate"),
+                    l.shape([width])?,
+                    initializer: .zeros
+                )?
+            )
+        )
+    }
+    public func forward(_ g: inout Graph, _ x: l.Value, _ branch: l.Value) -> Result<l.Value,
+        l.Error> {
+        if x.size != branch.size {
+            return .err(.shape)
+        }
+        let weight = g.value(self.gate)?
+        let gate = Activation.sigmoid.forward(&g, weight)?
+        let gated = g.tape.mul(branch, gate)?
+        if gated.size != x.size {
+            return .err(.shape)
+        }
+        return g.tape.add(x, gated)
+    }
+}
+
+public struct Dropout: Module {
+    public let probability: f32
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        return g.dropout(x, probability: self.probability)
+    }
+}
+public enum Activation: Module {
+    case relu
+    case gelu
+    case silu
+    case sigmoid
+    case tanh
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        switch self {
+            case .relu:
+                return g.tape.unary(l.op_relu, x)
+            case .gelu:
+                return g.tape.unary(l.op_gelu, x)
+            case .sigmoid:
+                let logs = g.tape.unary(l.op_log_sigmoid, x)?
+                return g.tape.unary(l.op_exp, logs)
+            case .silu:
+                let gate = Activation.sigmoid.forward(&g, x)?
+                return g.tape.mul(x, gate)
+            case .tanh:
+                let twice = g.tape.affine(x, 2)?
+                let s = Activation.sigmoid.forward(&g, twice)?
+                return g.tape.affine(s, 2, -1)
+        }
+    }
+}
+
+public struct Embedding: Module {
+    public let weight: ParameterRef
+    public static func create(
+        _ p: inout Registry,
+        _ path: Path,
+        _ count: Int,
+        _ width: Int,
+        initializer: Init = .normal(0.02)
+    ) -> Result<Embedding, l.Error> {
+        let w = p.parameter(
+            path.child("weight"),
+            l.shape([count, width])?,
+            initializer: initializer,
+            role: .embedding
+        )
+        return .ok(Embedding(weight: w?))
+    }
+    public func forward(_ g: inout Graph, _ ids: l.Value) -> Result<l.Value, l.Error> {
+        if ids.dtype != .int32 {
+            return .err(.shape)
+        }
+        let w = g.value(self.weight)?
+        return g.tape.lookup(w, ids)
+    }
+}
+public typealias LearnedPositionEmbedding = Embedding
+
+public struct Linear: Module {
+    public let weight: ParameterRef
+    public let bias: Optional<ParameterRef> = .none
+    public let transposed: Bool = false
+    public static func create(
+        _ p: inout Registry,
+        _ path: Path,
+        _ input: Int,
+        _ output: Int,
+        bias: Bool = true,
+        initializer: Init = .xavier,
+        layer: Int = 0,
+        weight_name: StaticString = "weight",
+        bias_name: StaticString = "bias"
+    ) -> Result<Linear, l.Error> {
+        let w = p.parameter(
+            path.child(weight_name),
+            l.shape([input, output])?,
+            initializer: initializer,
+            layer: layer,
+            name: weight_name
+        )?
+        var b: Optional<ParameterRef> = .none
+        if bias {
+            b = .some(
+                p.parameter(
+                    path.child(bias_name),
+                    l.shape([output])?,
+                    initializer: .zeros,
+                    role: .bias,
+                    layer: layer,
+                    name: bias_name
+                )?
+            )
+        }
+        return .ok(Linear(weight: w, bias: b))
+    }
+    public static func tied(_ p: inout Registry, _ path: Path, _ embedding: Embedding)
+        -> Result<Linear, l.Error> {
+        let ref = p.alias(path.child("weight"), embedding.weight, transpose: true)?
+        return .ok(Linear(weight: ref, transposed: true))
+    }
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        return self.project(&g, x, vector: false)
+    }
+    public func project(_ g: inout Graph, _ x: l.Value, vector: Bool) -> Result<l.Value, l.Error> {
+        let w = g.value(self.weight)?
+        let y: l.Value
+        if vector && self.transposed {
+            y = g.tape.vector_product(x, w)?
+        } else {
+            let matrix = if self.transposed { g.tape.matrix_transpose(w)? } else { w }
+            y = g.tape.matmul(x, matrix)?
+        }
+        if let ref = self.bias {
+            let b = g.value(ref)?
+            return g.tape.add(y, b)
+        }
+        return .ok(y)
+    }
+}
+
+public struct LayerNorm: Module {
+    public let gain: ParameterRef
+    public let bias: ParameterRef
+    public static func create(
+        _ p: inout Registry,
+        _ path: Path,
+        _ width: Int,
+        layer: Int = 0,
+        weight_name: StaticString = "weight",
+        bias_name: StaticString = "bias"
+    ) -> Result<LayerNorm, l.Error> {
+        let size = l.shape([width])?
+        let gain = p.parameter(
+            path.child(weight_name),
+            size,
+            initializer: .ones,
+            role: .norm,
+            layer: layer,
+            name: weight_name
+        )?
+        let bias = p.parameter(
+            path.child(bias_name),
+            size,
+            initializer: .zeros,
+            role: .bias,
+            layer: layer,
+            name: bias_name
+        )?
+        return .ok(LayerNorm(gain: gain, bias: bias))
+    }
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        if x.size.cols != self.gain.size.cols {
+            return .err(.shape)
+        }
+        let a = g.value(self.gain)?
+        let b = g.value(self.bias)?
+        let norm = g.tape.layer_norm(x)?
+        let scaled = g.tape.mul(norm, a)?
+        return g.tape.add(scaled, b)
+    }
+}
+public struct RMSNorm: Module {
+    public let gain: ParameterRef
+    public let epsilon: f32 = 0.00001
+    public static func create(
+        _ p: inout Registry,
+        _ path: Path,
+        _ width: Int,
+        epsilon: f32 = 0.00001
+    ) -> Result<RMSNorm, l.Error> {
+        if !core.is_finite(epsilon) || epsilon <= 0 {
+            return .err(.invalid_data)
+        }
+        let a = p.parameter(
+            path.child("weight"),
+            l.shape([width])?,
+            initializer: .ones,
+            role: .norm
+        )?
+        return .ok(RMSNorm(gain: a, epsilon: epsilon))
+    }
+    public func forward(_ g: inout Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        let a = g.value(self.gain)?
+        return g.tape.rms_norm(x, a, epsilon: self.epsilon)
+    }
+}

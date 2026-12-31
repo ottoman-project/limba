@@ -1,0 +1,176 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_data as data
+import limba_interp as inspect
+import limba_io as codec
+import limba_nn as nn
+import limba_sae as sae
+
+func sae_replacement(_ site: inspect.Site, _ value: l.Matrix) -> inspect.ActivationCache {
+    let item = inspect.Activation(site: site, value: value)
+    return inspect.ActivationCache(
+        entries: core.array_from<inspect.Activation, 1>([item]),
+        bytes: value.size.count() * 4
+    )
+}
+
+extension SweepGraph {
+    func replace_row<S: l.Session>(
+        _ s: inout S,
+        _ cache: inspect.ActivationCache,
+        _ site: inspect.Site,
+        _ mask: l.Mask
+    ) -> Result<l.Matrix, l.Error> {
+        self.patch.bind(&s, source: .some(cache))?
+        self.patch.set(&s, site, mask: mask)?
+        s.run(.replay)?
+        return s.download(self.model.logits)
+    }
+
+    func verify_row<S: l.Session>(
+        _ s: inout S,
+        _ cache: inspect.ActivationCache,
+        _ site: inspect.Site,
+        _ mask: l.Mask,
+        _ baseline: l.Matrix
+    ) -> Result<(), l.Error> {
+        let control = self.replace_row(&s, cache, site, mask)?
+        let before = baseline.dense()
+        let same = control.dense()
+        for i in 0..<before.count() {
+            if core.bit_pattern32(before[i]) != core.bit_pattern32(same[i]) {
+                return .err(.checkpoint)
+            }
+        }
+        return .ok(())
+    }
+}
+
+extension SaeGraph {
+    func encode<S: l.Session>(_ s: inout S, _ x: l.Matrix) -> Result<l.Matrix, l.Error> {
+        s.upload(self.x, x.reshape(self.x.size)?)?
+        s.run(.replay)?
+        return s.download(self.net.features)
+    }
+}
+
+func sae_readout(_ out: inout core.Buffer<u8>, _ logits: l.Matrix, _ p: Int, _ q: Int)
+    -> Result<(), l.Error> {
+    let row = inspect.LensRow.score(logits, layer: 0, positive: p, negative: q)?
+    let margin = inspect.logit_difference(logits, positive: p, negative: q)?
+    return append_json(
+        &out,
+        "{\"margin\":\(margin),\"positive_logit\":\(row.positive_logit),\"negative_logit\":\(row.negative_logit),\"positive_rank\":\(row.positive_rank),\"negative_rank\":\(row.negative_rank),\"top\":\(row.top)}"
+    )
+}
+
+func sae_edit<B: l.WeightBackend>(_ backend: B, _ job: SaeOptions) -> Result<(), l.Error>
+    uses system.Files, system.Clock {
+    let dir = data.directory(job.dictionary.span())?
+    let meta = sae_meta(dir)?
+    let origin = Origin.read(meta)?
+    let features = meta.int_field("features")?
+    let bundle = runtime.load(job.model.path.span(), iterations: job.model.iterations)?
+    let ids = bundle.tokenizer.tokenize(job.prompt.span())?
+    let rows = ids.count()
+    let pos = if job.position < 0 { rows - 1 } else { job.position }
+    let selector = sae_selector(origin.site, bundle.config)?
+    let _ = check_capture_size(bundle.config, selector, rows, job.limit)?
+    if job.feature >= features || pos >= rows {
+        return .err(.bounds)
+    }
+    let p = continuation(bundle.tokenizer, job.prompt, ids, job.positive)?
+    let q = continuation(bundle.tokenizer, job.prompt, ids, job.negative)?
+    if p == q {
+        return .err(.invalid_data)
+    }
+    let graph = SweepGraph.build(bundle, .none, job.model, selector, rows, limit: job.limit)?
+    let base = graph.model.identity
+    let adapter = job.model.load_adapter(base, graph.factors)?
+    if !origin.matches(
+        Origin.model(base, adapter, origin.site, graph.patch.bytes() / 4 / rows)?
+    ) {
+        io.eprint_line("The SAE and model must have the same base, adapter, site and width.")
+        return .err(.checkpoint)
+    }
+    var t = l.Tape.create()
+    let encoder = SaeGraph.build(&t, origin.width, features, rows, job)?
+    let hash = meta.str_field("weights")?
+    let state = encoder.load(dir, hash)?
+    var analysis = backend.prepare(encoder.plan)?
+    encoder.params.load_state(&analysis, state)?
+    let weights = nn.FrozenWeights<B>.create(consume backend, graph.params)?
+    var s = weights.prepare(graph.plan)?
+    if let a = adapter {
+        graph.factors.load_state(&s, a.weights)?
+    }
+    graph.model.bind(&s, ids.span())?
+    let mask = inspect.position_mask(l.shape([1, rows, 1])?, row: pos)?
+    let dest = new_directory(job.model.output)?
+    for rep in 0..<job.model.repeat_count {
+        let start = now()?
+        graph.patch.bind(&s)?
+        s.run(.replay)?
+        let baseline = s.download(graph.model.logits)?
+        let cache = graph.patch.download(s)?
+        let x = cache.get(origin.site)?
+        let z = encoder.encode(&analysis, x)?
+        let directions = analysis.download(encoder.net.directions)?
+        let activation = z.get(pos, job.feature)?
+        let changed = sae.intervene(
+            x,
+            z,
+            directions,
+            feature: job.feature,
+            scale: job.scale,
+            add: job.add,
+            position: pos
+        )?
+        let encoded = now()?
+        graph.verify_row(&s, cache, origin.site, mask, baseline)?
+        let patched = sae_replacement(origin.site, changed)
+        let edited = graph.replace_row(&s, patched, origin.site, mask)?
+        let finish = now()?
+        let delta = inspect.logit_difference(edited, positive: p, negative: q)? -
+            inspect.logit_difference(baseline, positive: p, negative: q)?
+        print(
+            "edit \(rep) activation \(activation) delta \(delta) capture_encode_ms \(elapsed(start,encoded)) total_ms \(elapsed(start,finish))"
+        )
+        if rep + 1 != job.model.repeat_count {
+            continue
+        }
+        patched.save(dest)?
+        var header = codec.Header.start()
+        header.add(literal("codes"), z.size)?
+        var file = codec.create(dest, literal("codes.safetensors"))?
+        header.write_to(&file)?
+        let values = z.dense()
+        codec.write_f32(&file, values.span())?
+        var result = core.buffer<u8>(capacity: 512)
+        append_json(
+            &result,
+            "{\"identity_verified\":true,\"activation\":\(activation),\"coefficient_delta\":\((job.scale-1)*activation+job.add),\"delta\":\(delta),\"baseline\":"
+        )?
+        sae_readout(&result, baseline, p, q)?
+        codec.append(&result, ",\"edited\":")
+        sae_readout(&result, edited, p, q)?
+        codec.append(&result, "}\n")
+        codec.save(dest, "summary.json", core.freeze(consume result))?
+        var out = origin.header()?
+        codec.append(&out, ",\"weights\":")
+        codec.quote(&out, hash)?
+        codec.append(&out, ",\"backend\":")
+        codec.quote(&out, job.model.device)?
+        append_json(
+            &out,
+            ",\"feature\":\(job.feature),\"position\":\(pos),\"scale\":\(job.scale),\"add\":\(job.add),\"positive\":\(p),\"negative\":\(q),\"tokens\":"
+        )?
+        token_list(&out, ids)
+        codec.append(&out, "}\n")
+        codec.save(dest, "manifest.json", core.freeze(consume out))?
+    }
+    return .ok(())
+}

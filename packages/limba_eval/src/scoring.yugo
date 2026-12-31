@@ -1,0 +1,137 @@
+import core
+import limba as l
+import limba_data as data
+import limba_text as text
+
+public struct ScoringConfig {
+    public let separate: Bool = false
+    public let tokens: Bool = false
+    public let stride: Int = 0
+
+    public func step(_ width: Int) -> Result<Int, l.Error> {
+        if width < 1 || self.stride < 0 || self.stride > width {
+            return .err(.bounds)
+        }
+        return .ok(if self.stride == 0 { core.max(1, width / 2) } else { self.stride })
+    }
+}
+
+public struct SequenceScore {
+    public var logp: f64 = 0
+    public var tokens: Int = 0
+    public let bytes: Int
+    public func mean() -> f64 {
+        return self.logp / f64(self.tokens)
+    }
+}
+
+public struct Scores {
+    public let candidates: core.Array<SequenceScore>
+    public let logps: core.Array<f32>
+}
+
+public typealias Scorer = ModelScorer<data.BuiltinLanguageModel>
+public struct ModelScorer<M: data.LanguageModel> {
+    public let model: M
+    public let plan: l.Plan
+    public let losses: l.Value
+    public let sequence: Int
+    public let batch: Int
+
+    public static func create(_ t: borrowing l.Tape, _ model: M) -> Result<ModelScorer<M>,
+        l.Error> {
+        let losses = model.token_losses()
+        let loss = model.objective()
+        if losses.size.rank != 2 || loss.size != l.scalar() {
+            return .err(.shape)
+        }
+        return .ok(
+            ModelScorer<M>(
+                model: consume model,
+                plan: t.plan(core.read_span([losses, loss]))?,
+                losses: losses,
+                sequence: losses.size.dim(1)?,
+                batch: losses.size.dim(0)?
+            )
+        )
+    }
+
+    func forward<S: l.Session>(_ session: inout S, _ batch: borrowing text.PackedBatch)
+        -> Result<core.Array<f32>, l.Error> {
+        self.model.bind(&session, batch)?
+        session.run(.replay)?
+        return .ok(session.download(self.losses)?.dense())
+    }
+
+    public func score<S: l.Session>(
+        _ session: inout S,
+        _ sequences: ReadSpan<Sequence>,
+        config: ScoringConfig = ScoringConfig()
+    ) -> Result<Scores, l.Error> {
+        let stride = config.step(self.sequence)?
+        if sequences.count == 0 {
+            return .err(.invalid_data)
+        }
+        var scores = core.buffer<SequenceScore>(capacity: sequences.count)
+        for item in sequences {
+            if item.prompt < 0 || item.prompt >= item.ids.count() - 1 || item.bytes < 1 {
+                return .err(.invalid_data)
+            }
+            scores.append(SequenceScore(bytes: item.bytes))
+        }
+        var logps = core.buffer<f32>(capacity: 0)
+        var windows = text.PackedBatch.create(sequence: self.sequence, batch: self.batch)?
+        var owner = core.buffer<Int>(capacity: self.batch)
+        var index = 0
+        var start = 0
+        while index < sequences.count {
+            windows.clear()
+            owner.clear()
+            while owner.count() < self.batch && index < sequences.count {
+                let item = sequences[index]
+                let n = item.ids.count() - 1
+                let end = core.min(n, start + self.sequence)
+                let previous = if start == 0 { 0 } else { start + self.sequence - stride }
+                let first = core.max(item.prompt, previous)
+                if first < end {
+                    let ids = item.ids.span()
+                    windows.segment32(ids[start..<end + 1], prompt: first - start)?
+                    owner.append(index)
+                    windows.pad(to: owner.count())?
+                }
+                if end == n {
+                    index += 1
+                    start = 0
+                } else {
+                    start += stride
+                }
+            }
+            windows.pad(to: self.batch)?
+            let losses = self.forward(&session, windows)?
+            let rows = windows.rows()
+            for i in 0..<rows.count {
+                if !rows[i].supervise {
+                    continue
+                }
+                let x = -losses[i]
+                if !core.is_finite(x) {
+                    return .err(.invalid_data)
+                }
+                let j = owner[i / self.sequence]
+                scores[j].logp += f64(x)
+                scores[j].tokens += 1
+                if config.tokens {
+                    logps.append(x)
+                }
+            }
+        }
+        for i in 0..<sequences.count {
+            if scores[i].tokens != sequences[i].ids.count() - 1 - sequences[i].prompt {
+                return .err(.shape)
+            }
+        }
+        return .ok(
+            Scores(candidates: core.freeze(consume scores), logps: core.freeze(consume logps))
+        )
+    }
+}

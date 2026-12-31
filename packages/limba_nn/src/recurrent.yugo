@@ -1,0 +1,193 @@
+import core
+import limba as l
+
+// Reset takes effect before the cell runs. Invalid rows keep the post-reset
+// state.
+public struct StateControl {
+    public let reset: Optional<l.Value> = .none
+    public let valid: Optional<l.Value> = .none
+    public let detach: Bool = false
+    func prepare(_ g: inout Graph, _ state: l.Value) -> Result<l.Value, l.Error> {
+        let h = if self.detach { g.tape.unary(l.op_detach, state)? } else { state }
+        if let mask = self.reset {
+            if mask.size != l.matrix_shape(h.size.rows, 1) {
+                return .err(.shape)
+            }
+            let zero = g.tape.affine(h, 0)?
+            return g.tape.select(mask, zero, h)
+        }
+        return .ok(h)
+    }
+    func finish(_ g: inout Graph, _ prior: l.Value, _ next: l.Value) -> Result<l.Value, l.Error> {
+        if next.size != prior.size {
+            return .err(.shape)
+        }
+        if let mask = self.valid {
+            if mask.size != l.matrix_shape(prior.size.rows, 1) {
+                return .err(.shape)
+            }
+            return g.tape.select(mask, next, prior)
+        }
+        return .ok(next)
+    }
+}
+
+public struct CellWeights {
+    public let input: Linear
+    public let recurrent: Linear
+    public let hidden: Int
+    static func create(
+        _ p: inout Registry,
+        _ path: Path,
+        _ width: Int,
+        _ hidden: Int,
+        _ gates: Int
+    ) -> Result<CellWeights, l.Error> {
+        if hidden < 1 || hidden > Int.max_value / gates {
+            return .err(.shape)
+        }
+        let x = Linear.create(&p, path.child("input"), width, gates * hidden)?
+        let h = Linear.create(&p, path.child("recurrent"), hidden, gates * hidden)?
+        return .ok(CellWeights(input: x, recurrent: h, hidden: hidden))
+    }
+    public func initial(_ g: inout Graph, batch: Int) -> Result<l.Value, l.Error> {
+        return g.tape.input(l.matrix_shape(batch, self.hidden))
+    }
+    func project(_ g: inout Graph, _ x: l.Value, _ h: l.Value) -> Result<(l.Value, l.Value),
+        l.Error> {
+        if x.size.rank != 2 || h.size != l.matrix_shape(x.size.rows, self.hidden) {
+            return .err(.shape)
+        }
+        let a = self.input.forward(&g, x)?
+        let b = self.recurrent.forward(&g, h)?
+        return .ok((a, b))
+    }
+    func gate(_ g: inout Graph, _ x: l.Value, _ i: Int, _ act: Activation) -> Result<l.Value,
+        l.Error> {
+        let part = g.tape.slice(x, start: i * self.hidden, width: self.hidden)?
+        return act.forward(&g, part)
+    }
+}
+
+public struct RNNCell {
+    public let weights: CellWeights
+    public static func create(_ p: inout Registry, _ path: Path, input: Int, hidden: Int)
+        -> Result<RNNCell, l.Error> {
+        return .ok(RNNCell(weights: CellWeights.create(&p, path, input, hidden, 1)?))
+    }
+    public func forward(
+        _ g: inout Graph,
+        _ x: l.Value,
+        _ state: l.Value,
+        control: Optional<StateControl> = .none
+    ) -> Result<l.Value, l.Error> {
+        let step = control ?? StateControl()
+        let h = step.prepare(&g, state)?
+        let (a, b) = self.weights.project(&g, x, h)?
+        let raw = g.tape.add(a, b)?
+        let next = Activation.tanh.forward(&g, raw)?
+        return step.finish(&g, h, next)
+    }
+}
+
+// Gate order r,z,n. Apply reset to the hidden projection including its bias.
+public struct GRUCell {
+    public let weights: CellWeights
+    public static func create(_ p: inout Registry, _ path: Path, input: Int, hidden: Int)
+        -> Result<GRUCell, l.Error> {
+        return .ok(GRUCell(weights: CellWeights.create(&p, path, input, hidden, 3)?))
+    }
+    public func forward(
+        _ g: inout Graph,
+        _ x: l.Value,
+        _ state: l.Value,
+        control: Optional<StateControl> = .none
+    ) -> Result<l.Value, l.Error> {
+        let step = control ?? StateControl()
+        let h = step.prepare(&g, state)?
+        let (a, b) = self.weights.project(&g, x, h)?
+        let raw = g.tape.add(a, b)?
+        let r = self.weights.gate(&g, raw, 0, .sigmoid)?
+        let z = self.weights.gate(&g, raw, 1, .sigmoid)?
+        let width = self.weights.hidden
+        let input = g.tape.slice(a, start: 2 * width, width: width)?
+        let prior = g.tape.slice(b, start: 2 * width, width: width)?
+        let gated = g.tape.mul(r, prior)?
+        let combined = g.tape.add(input, gated)?
+        let n = Activation.tanh.forward(&g, combined)?
+        let carry = g.tape.mul(z, h)?
+        let write = g.tape.affine(z, -1, 1)?
+        let update = g.tape.mul(write, n)?
+        let next = g.tape.add(carry, update)?
+        return step.finish(&g, h, next)
+    }
+}
+
+public struct LSTMState {
+    public let hidden: l.Value
+    public let cell: l.Value
+}
+public struct LSTMCell {
+    public let weights: CellWeights
+    public static func create(_ p: inout Registry, _ path: Path, input: Int, hidden: Int)
+        -> Result<LSTMCell, l.Error> {
+        return .ok(LSTMCell(weights: CellWeights.create(&p, path, input, hidden, 4)?))
+    }
+    public func forward(
+        _ g: inout Graph,
+        _ x: l.Value,
+        _ state: LSTMState,
+        control: Optional<StateControl> = .none
+    ) -> Result<LSTMState, l.Error> {
+        if state.hidden.size != state.cell.size {
+            return .err(.shape)
+        }
+        let step = control ?? StateControl()
+        let h = step.prepare(&g, state.hidden)?
+        let c = step.prepare(&g, state.cell)?
+        let (a, b) = self.weights.project(&g, x, h)?
+        let raw = g.tape.add(a, b)?
+        let i = self.weights.gate(&g, raw, 0, .sigmoid)?
+        let f = self.weights.gate(&g, raw, 1, .sigmoid)?
+        let n = self.weights.gate(&g, raw, 2, .tanh)?
+        let o = self.weights.gate(&g, raw, 3, .sigmoid)?
+        let carry = g.tape.mul(f, c)?
+        let write = g.tape.mul(i, n)?
+        let next = g.tape.add(carry, write)?
+        let act = Activation.tanh.forward(&g, next)?
+        let output = g.tape.mul(o, act)?
+        let hidden = step.finish(&g, h, output)?
+        let cell = step.finish(&g, c, next)?
+        return .ok(LSTMState(hidden: hidden, cell: cell))
+    }
+}
+
+public struct Chunk {
+    public let values: l.Matrix
+    public let reset: l.Mask
+}
+
+public struct RecurrentModel: StatefulModel {
+    public typealias Input = Chunk
+    public typealias Output = l.Matrix
+    public let inputs: l.Value
+    public let reset_mask: l.Value
+    public let initial: l.Value
+    public let final: l.Value
+    public func outputs() -> core.Array<l.Value> {
+        return single(self.final)
+    }
+    public func feed<S: l.Session>(_ s: inout S, _ chunk: borrowing Chunk) -> Result<(), l.Error> {
+        s.upload(self.inputs, chunk.values)?
+        return s.upload_mask(self.reset_mask, chunk.reset)
+    }
+    public func read<S: l.Session>(_ s: borrowing S) -> Result<l.Matrix, l.Error> {
+        return s.download(self.final)
+    }
+    public func reset<S: l.Session>(_ s: inout S) -> Result<(), l.Error> {
+        return s.upload(self.initial, l.full(self.initial.size, 0)?)
+    }
+    public func advance<S: l.Session>(_ s: inout S) -> Result<(), l.Error> {
+        return s.advance(self.initial, self.final)
+    }
+}

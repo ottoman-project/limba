@@ -1,0 +1,15 @@
+[package]
+name = "limba"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+license = "MIT OR Apache-2.0"
+description = "Tensor computation, automatic differentiation, training and model interpretability in Yugo."
+
+[build]
+script = "build.yugo"
+
+# Live builds use the invoking yugoc. For an isolated build, scripts/snapshot.cmake
+# sets toolchain-mode, path and snapshot-sha256 in the ignored yugo.local.toml.
+[toolchain.limba]
+optional = true

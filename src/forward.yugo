@@ -1,0 +1,355 @@
+import core
+
+extension Tape {
+    mutating func reachable(_ outputs: ReadSpan<Value>, _ stop: ReadSpan<Value>)
+        -> Result<core.Buffer<Bool>, Error> {
+        self.unsupported_operation = -1
+        var live = core.buffer_repeating(false, count: self.nodes_.count())
+        var cut = core.buffer_repeating(false, count: self.nodes_.count())
+        for x in stop {
+            if !self.owns(x) {
+                return .err(.foreign_value)
+            }
+            if cut[x.id] {
+                return .err(.duplicate)
+            }
+            cut[x.id] = true
+        }
+        for y in outputs {
+            if !self.owns(y) {
+                return .err(.foreign_value)
+            }
+            live[y.id] = true
+        }
+        var i = self.nodes_.count()
+        while i > 0 {
+            i -= 1
+            if !live[i] || cut[i] {
+                continue
+            }
+            let n = self.nodes_[i]
+            if !transformable(n) {
+                self.unsupported_operation = n.op
+                return .err(.unsupported)
+            }
+            if n.op == op_literal {
+                continue
+            }
+            if n.op == op_custom {
+                live[n.b] = true
+                continue
+            }
+            for j in [n.a, n.b, n.c, n.d, n.seed] {
+                if j >= 0 {
+                    live[j] = true
+                }
+            }
+        }
+        return .ok(consume live)
+    }
+
+    public mutating func jvp(_ output: Value, wrt x: Value, tangent: Value) -> Result<Value,
+        Error> {
+        return self.jvp_many(
+            output,
+            wrt: core.read_span([x]),
+            tangents: core.read_span([tangent])
+        )
+    }
+
+    public mutating func jvp_many(
+        _ output: Value,
+        wrt inputs: ReadSpan<Value>,
+        tangents: ReadSpan<Value>
+    ) -> Result<Value, Error> {
+        let result = self.pushforward(
+            core.read_span([output]),
+            wrt: inputs,
+            tangents: tangents
+        )?
+        return .ok(result[0])
+    }
+
+    public mutating func pushforward(
+        _ outputs: ReadSpan<Value>,
+        wrt inputs: ReadSpan<Value>,
+        tangents: ReadSpan<Value>
+    ) -> Result<core.Array<Value>, Error> {
+        if outputs.count == 0 || inputs.count == 0 || inputs.count != tangents.count {
+            return .err(.shape)
+        }
+        for y in outputs {
+            if y.dtype != .float32 {
+                return .err(.shape)
+            }
+        }
+        let live = self.reachable(outputs, inputs)?
+        var dots = core.buffer_repeating(Optional<Value>.none, count: live.count())
+        for i in 0..<inputs.count {
+            let x = inputs[i]
+            let v = tangents[i]
+            if !self.owns(v) {
+                return .err(.foreign_value)
+            }
+            if x.size != v.size || x.dtype != .float32 || v.dtype != .float32 {
+                return .err(.shape)
+            }
+            dots[x.id] = .some(v)
+        }
+        for i in 0..<live.count() {
+            if live[i] {
+                if case .none = dots[i] {
+                    self.push_direction(i, &dots)?
+                }
+            }
+        }
+        var result = core.buffer<Value>(capacity: outputs.count)
+        for y in outputs {
+            if let dy = dots[y.id] {
+                result.append(dy)
+            } else {
+                result.append(self.literal(y.size, -2)?)
+            }
+        }
+        return .ok(core.freeze(consume result))
+    }
+
+    mutating func push_direction(_ i: Int, _ dots: inout core.Buffer<Optional<Value>>)
+        -> Result<(), Error> {
+        let n = self.nodes_[i]
+        let op = n.op
+        if op == op_input || op == op_literal || op == op_labels || op == op_detach || op ==
+            op_choose_left || op == op_choose_right || op == op_index_values || op == op_mask {
+            return .ok(())
+        }
+        var active = false
+        for k in [n.a, n.b, n.c, n.d, n.seed] {
+            if k >= 0 {
+                if let _ = dots[k] {
+                    active = true
+                }
+            }
+        }
+        if !active {
+            return .ok(())
+        }
+        if composite(op) || op == op_grouped {
+            let first = self.nodes_.count()
+            let expr = self.expansion(n)?
+            let end = self.nodes_.count()
+            while dots.count() < end {
+                dots.append(.none)
+            }
+            for j in first..<end {
+                self.push_direction(j, &dots)?
+            }
+            let value = dots[expr.id]
+            dots[i] = value
+            return .ok(())
+        }
+        let da = dots[n.a]
+        let db = dots[n.b]
+        let result = self.direction(n, da, db)
+        if case .err(.unsupported) = result {
+            self.unsupported_operation = op
+        }
+        let y = result?
+        if y.size != n.value.size || y.dtype != .float32 || !self.owns(y) {
+            return .err(.invalid_binding)
+        }
+        dots[i] = .some(y)
+        return .ok(())
+    }
+
+    mutating func product_direction(_ op: Int, _ a: Value, _ b: Value) -> Result<Value, Error> {
+        if op == op_mm || op == op_bmm {
+            return self.matmul(a, b)
+        }
+        if op == op_vector {
+            return self.vector_product(a, b)
+        }
+        return self.mul(a, b)
+    }
+
+    mutating func direction(_ n: Node, _ da: Optional<Value>, _ db: Optional<Value>)
+        -> Result<Value, Error> {
+        let a = self.nodes_[n.a].value
+        let b = self.nodes_[n.b].value
+        let op = if n.op == op_stride_pair { n.arg } else { n.op }
+        if op == op_add {
+            if let x = da {
+                if let y = db {
+                    return self.add(x, y)
+                }
+                return .ok(x)
+            }
+            if let y = db {
+                return .ok(y)
+            }
+        }
+        if op == op_multiply || op == op_mm || op == op_bmm || op == op_vector {
+            if let x = da {
+                let first = self.product_direction(op, x, b)?
+                if let y = db {
+                    let second = self.product_direction(op, a, y)?
+                    return self.add(first, second)
+                }
+                return .ok(first)
+            }
+            if let y = db {
+                return self.product_direction(op, a, y)
+            }
+        }
+        if op == op_swiglu {
+            let gate = self.sigmoid(a)?
+            let act = self.mul(a, gate)?
+            if let x = da {
+                let left = self.multi(op_gate_grad, a, b, x, x, a.size)?
+                if let y = db {
+                    let right = self.mul(act, y)?
+                    return self.add(left, right)
+                }
+                return .ok(left)
+            }
+            if let y = db {
+                return self.mul(act, y)
+            }
+        }
+        if op == op_rms {
+            var left: Optional<Value> = .none
+            if let x = da {
+                let diff = self.norm_diff(a, x, n.factor, centered: false)?
+                if n.arg == 0 {
+                    return .ok(diff)
+                }
+                left = .some(self.mul(diff, b)?)
+            }
+            if let y = db {
+                let norm = self.emit(op_rms, a, a, a.size, factor: n.factor)?
+                let right = self.mul(norm, y)?
+                if let l = left {
+                    return self.add(l, right)
+                }
+                return .ok(right)
+            }
+            if let l = left {
+                return .ok(l)
+            }
+        }
+        if op == op_join || op == op_pick || op == op_minimum {
+            let x = if let v = da { v } else { self.literal(a.size, -2)? }
+            let y = if let v = db { v } else { self.literal(b.size, -2)? }
+            if op == op_join {
+                return self.join(x, y)
+            }
+            if op == op_pick {
+                return self.select(self.nodes_[n.c].value, x, y)
+            }
+            let left = self.product_grad(op, a, b, x, left: true)?
+            let right = self.product_grad(op, a, b, y, left: false)?
+            return self.add(left, right)
+        }
+        if op == op_relu_grad || op == op_peak_grad {
+            if let y = db {
+                return self.emit(op, a, y, a.size)
+            }
+            return self.literal(a.size, -2)
+        }
+        if op == op_custom {
+            guard let dx = db else {
+                return .err(.unsupported)
+            }
+            let rule = self.rules_[n.arg]
+            return rule.pointee.jvp(&self, b, a, dx)
+        }
+        guard let v = da else {
+            return .err(.unsupported)
+        }
+        if op == op_affine {
+            return self.affine(v, n.factor)
+        }
+        if op == op_exp {
+            return self.mul(n.value, v)
+        }
+        if op == op_rsqrt || op == op_relu || op == op_gelu || op == op_norm || op == op_softmax ||
+            op == op_log_sigmoid {
+            return self.unary_grad(n, a, v)
+        }
+        if op == op_log_probs {
+            let p = self.unary(op_exp, n.value)?
+            let prod = self.mul(p, v)?
+            let sum = self.rowsum(prod)?
+            return self.subtract(v, sum)
+        }
+        if op == op_peak {
+            return self.peak_direction(a, v, n.value.size)
+        }
+        if op == op_ce {
+            let unit = self.literal(n.value.size, -1)?
+            let slope = self.multi(op_ce_grad, a, b, unit, unit, a.size)?
+            let prod = self.mul(v, slope)?
+            return self.sum_cols(prod)
+        }
+        if op == op_view || op == op_permute || op == op_expand || op == op_crop || op == op_pack {
+            return self.relayout(n, v, 0)
+        }
+        if op == op_dropout {
+            let dense = self.contiguous(v)?
+            return self.raw(op, dense, b, v.size, arg: n.arg, info: n.info)
+        }
+        if op == op_lookup || op == op_scatter || op == op_take || op == op_put || op == op_rotary {
+            return self.emit(op, v, b, n.value.size, arg: n.arg, factor: n.factor)
+        }
+        if op == op_transpose || op == op_sum_rows || op == op_sum_cols || op == op_expand_rows ||
+            op == op_expand_cols || op == op_slice || op == op_pad {
+            return self.emit(op, v, v, n.value.size, arg: n.arg)
+        }
+        return .err(.unsupported)
+    }
+
+    // Layout descriptors describe the original backing slot. Rebuild from logical
+    // axes for a direction or mapped value whose storage may be entirely different.
+    mutating func relayout(_ n: Node, _ v: Value, _ batch: Int) -> Result<Value, Error> {
+        let offset = if batch > 0 { 1 } else { 0 }
+        let size = if batch > 0 { leading(batch, n.value.size)? } else { n.value.size }
+        if n.op == op_view {
+            return self.reshape(v, size)
+        }
+        if n.op == op_expand {
+            var input = v
+            if batch > 0 {
+                while input.size.rank < size.rank {
+                    input = self.unsqueeze(input, 1)?
+                }
+            }
+            return self.expand(input, size)
+        }
+        if n.op == op_pack {
+            return self.clone(v)
+        }
+        guard let info = n.info else {
+            return .err(.shape)
+        }
+        if n.op == op_crop {
+            return self.narrow(
+                v,
+                offset + n.arg,
+                start: info[0],
+                count: n.value.size.extent(n.arg)
+            )
+        }
+        var order = core.buffer_zeroed<Int>(count: size.rank)
+        for j in 0..<info.count() {
+            order[info[j] + offset] = j + offset
+        }
+        return self.permute(v, order.span())
+    }
+}
+
+func leading(_ batch: Int, _ size: Shape) -> Result<Shape, Error> {
+    var dims = core.buffer_from([batch])
+    for n in size.dimensions() {
+        dims.append(n)
+    }
+    return dimensions(dims.span())
+}

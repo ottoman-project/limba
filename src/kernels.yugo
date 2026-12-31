@@ -1,0 +1,227 @@
+import core
+import math
+
+func gelu_tanh(_ x: f32) -> f32 {
+    let u = 0.7978845608 * x * (1.0 + 0.044715 * x * x)
+    return 2.0 / (1.0 + math.exp(-2.0 * u)) - 1.0
+}
+public func gelu_value(_ x: f32) -> f32 {
+    return x * 0.5 * (1.0 + gelu_tanh(x))
+}
+
+// Broadcast and padding outputs can exceed the input length, so handle them
+// before reading x[i].
+public func point(
+    _ op: Int,
+    _ i: Int,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ width: Int,
+    _ cols: Int,
+    _ arg: Int,
+    _ factor: f32,
+    _ bias: f32
+) -> f32 {
+    if op == op_transpose {
+        return a[(i % width) * cols + i / width]
+    }
+    if op == op_expand_rows {
+        return a[i % width]
+    }
+    if op == op_expand_cols {
+        return a[i / width]
+    }
+    if op == op_slice {
+        return a[(i / width) * cols + i % width + arg]
+    }
+    if op == op_pad {
+        let c = i % width - arg
+        if c < 0 || c >= cols {
+            return 0
+        }
+        return a[(i / width) * cols + c]
+    }
+    if op == op_sum_rows || op == op_sum_cols {
+        var j = if op == op_sum_rows { i } else { i * cols }
+        let end = if op == op_sum_rows { a.count } else { j + cols }
+        let step = if op == op_sum_rows { cols } else { 1 }
+        var sum: f32 = 0
+        while j < end {
+            sum += a[j]
+            j += step
+        }
+        return sum
+    }
+    let x = a[i]
+    if op == op_add {
+        return x + b[i]
+    }
+    if op == op_multiply {
+        return x * b[i]
+    }
+    if op == op_affine {
+        return x * factor + bias
+    }
+    if op == op_relu {
+        return core.maximum(0.0, x)
+    }
+    if op == op_relu_grad {
+        return if x > 0 { b[i] } else { 0.0 }
+    }
+    if op == op_gelu {
+        return gelu_value(x)
+    }
+    if op == op_gelu_grad {
+        let t = gelu_tanh(x)
+        let dt = (1.0 - t * t) * 0.7978845608 * (1.0 + 0.134145 * x * x)
+        return b[i] * 0.5 * (1.0 + t + x * dt)
+    }
+    if op == op_exp {
+        return math.exp(x)
+    }
+    if op == op_log_sigmoid {
+        return core.minimum(x, 0.0) - math.log(1.0 + math.exp(-core.abs(x)))
+    }
+    if op == op_sigmoid_grad {
+        return b[i] / (1.0 + math.exp(x))
+    }
+    if op == op_adam_inverse {
+        return 1.0 / (core.sqrt(x) + 1e-8)
+    }
+    if op == op_rsqrt {
+        return 1.0 / core.sqrt(x)
+    }
+    if op == op_minimum {
+        return core.minimum(x, b[i])
+    }
+    if op == op_choose_left {
+        return if x <= b[i] { 1.0 } else { 0.0 }
+    }
+    if op == op_choose_right {
+        return if x > b[i] { 1.0 } else { 0.0 }
+    }
+    return x
+}
+
+public struct Bindings {
+    public let program: Plan
+    var initialized_: core.Buffer<Bool>
+    var fresh_: core.Buffer<Bool>
+    var published_: Bool = false
+    public static func create(_ p: Plan) -> Bindings {
+        var initialized = core.buffer_repeating(false, count: p.slots.count())
+        if let indices = p.frozen_ {
+            for i in 0..<indices.count() {
+                initialized[i] = indices[i] >= 0
+            }
+        }
+        return Bindings(
+            program: p,
+            initialized_: consume initialized,
+            fresh_: core.buffer_repeating(false, count: p.values.count())
+        )
+    }
+    func is_input(_ x: Value) -> Bool {
+        return self.program.inputs_by_id_[x.id]
+    }
+    public mutating func bind(_ x: Value, _ size: Shape) -> Result<Int, Error> {
+        let slot = self.program.slot(x)?
+        if !self.is_input(x) || x.size != size || self.program.weight_index(slot) >= 0 {
+            return .err(.invalid_binding)
+        }
+        self.initialized_[slot] = true
+        self.invalidate()
+        return .ok(slot)
+    }
+    mutating func invalidate() {
+        if !self.published_ {
+            return
+        }
+        self.published_ = false
+        for i in 0..<self.fresh_.count() {
+            self.fresh_[i] = false
+        }
+    }
+    // A narrowed or permuted prefill result may own more storage than
+    // the decode cache. Each stream begins at its own capacity stride.
+    public mutating func seed(_ value: Value, _ source: ReadSpan<f32>, _ target: WriteSpan<f32>)
+        -> Result<(), Error> {
+        let size = value.size
+        let batch = if size.rank == 3 { size.extent(0) } else { 1 }
+        if value.dtype != .float32 || (size.rank != 2 && size.rank != 3) ||
+            size.count() > target.count || target.count % (batch * size.cols) != 0 {
+            return .err(.shape)
+        }
+        let layout = value.layout()
+        let count = size.count() / batch
+        let stride = target.count / batch
+        for row in 0..<batch {
+            let src = row * count
+            let dest = row * stride
+            if layout.plain() && source.count == size.count() {
+                if !core.copy_elements(
+                    inout target[dest..<dest + count], from: source[src..<src + count]
+                ) {
+                    return .err(.shape)
+                }
+            } else {
+                for i in 0..<count {
+                    target[dest + i] = source[layout.locate(src + i)]
+                }
+            }
+        }
+        self.invalidate()
+        return .ok(())
+    }
+    public mutating func begin() -> Result<(), Error> {
+        self.invalidate()
+        for x in self.program.inputs {
+            let i = self.program.slot(x)?
+            if !self.initialized_[i] {
+                return .err(.invalid_binding)
+            }
+        }
+        return .ok(())
+    }
+    public func prefix_end(_ output: Value) -> Result<Int, Error> {
+        let slot = self.program.slot(output)?
+        if self.is_input(output) {
+            return .err(.invalid_binding)
+        }
+        if slot < 0 {
+            return .err(.invalid_binding)
+        }
+        return .ok(self.program.ready_[output.id])
+    }
+    public mutating func finish_prefix(_ count: Int) {
+        self.published_ = true
+        for i in 0..<self.fresh_.count() {
+            self.fresh_[i] = self.program.bindings_[i] >= 0 && self.program.ready_[i] <= count
+        }
+    }
+    public mutating func finish() {
+        self.published_ = true
+        for i in 0..<self.fresh_.count() {
+            self.fresh_[i] = true
+        }
+    }
+    public func read(_ x: Value) -> Result<Int, Error> {
+        let i = self.program.slot(x)?
+        if !self.fresh_[x.id] && !(self.is_input(x) && self.initialized_[i]) {
+            return .err(.invalid_binding)
+        }
+        return .ok(i)
+    }
+    public mutating func move(_ x: Value, _ y: Value) -> Result<(Int, Int), Error> {
+        let a = self.program.slot(x)?
+        let b = self.program.slot(y)?
+        if !self.is_input(x) || self.is_input(y) || x.size != y.size || x.dtype != y.dtype ||
+            self.program.weight_index(a) >= 0 || self.program.weight_index(b) >= 0 ||
+            self.program.retained_view_[b] || self.program.retained_view_[a] || !self.fresh_[y.id] {
+            return .err(.invalid_binding)
+        }
+        self.fresh_[y.id] = false
+        self.initialized_[a] = true
+        return .ok((a, b))
+    }
+}

@@ -1,0 +1,151 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+func check_dot_product(_ a: l.Matrix, _ b: l.Matrix, _ result: l.Matrix, left: Bool, right: Bool) {
+    let x = a.dense()
+    let w = b.dense()
+    let y = result.dense()
+    let m = result.size.rows
+    let n = result.size.cols
+    let k = if left { a.size.rows } else { a.size.cols }
+    for i in 0..<m {
+        for j in 0..<n {
+            var exact: f32 = 0
+            var reference: f64 = 0
+            for p in 0..<k {
+                let u = x[if left { p * m + i } else { i * k + p }]
+                let v = w[if right { j * k + p } else { p * n + j }]
+                exact = core.fma(u, v, exact)
+                reference += f64(u) * f64(v)
+            }
+            assert(core.bit_pattern32(exact) == core.bit_pattern32(y[i * n + j]))
+            assert(core.abs(reference - f64(y[i * n + j])) < 1e-5)
+        }
+    }
+}
+
+@test func causal_operand_ranges() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(48, 48), trainable: true)?
+    let v = t.input(l.matrix_shape(48, 32))?
+    let u = t.input(l.matrix_shape(35, 48))?
+    let seed = t.input(x.size)?
+    let p = t.causal(t.affine(x, 0.25)?, sequence: 6)?
+    let pv = t.mm(p, v)?
+    let vu = t.mm(t.matrix_transpose(p)?, v)?
+    let pu = t.mm(u, t.matrix_transpose(p)?)?
+    let g = t.vjp(p, seed: seed)?
+    let dx = g.get(x)?
+    let gx = t.mm(dx, v)?
+    let ug = t.mm(u, dx)?
+    let biased = t.affine(p, 0.25, 0.125)?
+    let full = t.mm(biased, v)?
+    let outputs = [p, pv, vu, pu, dx, gx, ug, biased, full]
+    var s = cpu.Cpu(workers: 5).prepare(t.plan(core.read_span(outputs))?)?
+    var key = l.Key(state: 719)
+    let lhs = key.matrix(u.size, scale: 0.5)?
+    let rhs = key.matrix(v.size, scale: 0.5)?
+    s.upload(v, rhs)?
+    s.upload(u, lhs)?
+    s.upload(x, key.matrix(x.size, scale: 0.5)?)?
+    s.upload(seed, key.matrix(seed.size, scale: 0.5)?)?
+    s.run(.replay)?
+    let prob = s.download(p)?
+    let grad = s.download(dx)?
+    check_dot_product(prob, rhs, s.download(pv)?, left: false, right: false)
+    check_dot_product(prob, rhs, s.download(vu)?, left: true, right: false)
+    check_dot_product(lhs, prob, s.download(pu)?, left: false, right: true)
+    check_dot_product(grad, rhs, s.download(gx)?, left: false, right: false)
+    check_dot_product(lhs, grad, s.download(ug)?, left: false, right: false)
+    check_dot_product(s.download(biased)?, rhs, s.download(full)?, left: false, right: false)
+    return .ok(())
+}
+
+// The final active term underflows to negative zero. The dense suffix
+// can change that sign. A later upload poisons one masked column.
+@test func masked_exceptions() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(l.matrix_shape(32, 32))?
+    let b = t.input(l.matrix_shape(32, 16))?
+    let p = t.causal(a, sequence: 8)?
+    let out = t.mm(p, b)?
+    var s = cpu.Cpu().prepare(t.plan(core.read_span([p, out]))?)?
+    s.upload(a, l.full(a.size, 0)?)?
+    let negative_zero = core.f32_from_bits(0x80000000)
+    var data = core.buffer_zeroed<f32>(count: b.size.count())
+    for i in 4..<32 {
+        data[i * 16 + 1] = negative_zero
+    }
+    for j in 0..<2 {
+        data[3 * 16 + j] = core.f32_from_bits(0x80000001)
+    }
+    let rhs = l.Matrix.from(b.size, consume data)?
+    s.upload(b, rhs)?
+    s.run(.eager)?
+    check_dot_product(s.download(p)?, rhs, s.download(out)?, left: false, right: false)
+    var poison = core.buffer_zeroed<f32>(count: b.size.count())
+    poison[31 * 16 + 15] = core.f32_from_bits(0x7f800000)
+    poison[31 * 16] = core.f32_from_bits(0x7fc00000)
+    s.upload(b, l.Matrix.from(b.size, consume poison)?)?
+    s.run(.replay)?
+    let bad = s.download(out)?
+    for j in [0, 15] {
+        let item = bad.get(0, j)?
+        assert(item != item)
+    }
+    return .ok(())
+}
+
+@test func embedding_products() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let tokens = t.input(l.matrix_shape(65, 67))?
+    let weights = t.input(l.matrix_shape(67, 64), trainable: true)?
+    let y = t.mm(tokens, weights)?
+    let seed = t.input(y.size)?
+    let gradients = t.vjp(y, seed: seed)?
+    let dw = gradients.get(weights)?
+    var s = cpu.Cpu(workers: 3).prepare(t.plan(core.read_span([y, dw]))?)?
+    assert(s.dispatch_count() == 2)
+    var key = l.Key(state: 801)
+    let table = key.matrix(weights.size, scale: 0.125)?
+    let upstream = key.matrix(seed.size, scale: 0.125)?
+    s.upload(weights, table)?
+    s.upload(seed, upstream)?
+    for extra in [false, true] {
+        var data = core.buffer_zeroed<f32>(count: tokens.size.count())
+        for r in 0..<65 {
+            let index = if r % 3 == 0 { 66 } else { r % 7 }
+            data[r * 67 + index] = 1
+        }
+        if extra {
+            data[64 * 67 + 66] = 1
+        }
+        let input = l.Matrix.from(tokens.size, consume data)?
+        s.upload(tokens, input)?
+        s.run(.replay)?
+        check_dot_product(input, table, s.download(y)?, left: false, right: false)
+        check_dot_product(input, upstream, s.download(dw)?, left: true, right: false)
+    }
+    return .ok(())
+}
+
+@test func recycled_causal_slot() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(32, 32))?
+    let v = t.input(l.matrix_shape(32, 16))?
+    let p = t.causal(x, sequence: 4)?
+    let y = t.mm(p, v)?
+    let dense = t.affine(x, 2)?
+    let z = t.mm(dense, v)?
+    let plan = t.plan(core.read_span([y, z]))?
+    assert(plan.calls[0].out == plan.calls[2].out)
+    var s = cpu.Cpu().prepare(plan)?
+    s.upload(x, l.full(x.size, 1)?)?
+    s.upload(v, l.full(v.size, 0.5)?)?
+    s.run(.replay)?
+    for item in s.download(z)?.dense() {
+        assert(item == 32)
+    }
+    return .ok(())
+}

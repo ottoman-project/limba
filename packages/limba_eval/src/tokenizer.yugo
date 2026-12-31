@@ -1,0 +1,307 @@
+import core
+import system
+import text
+import io
+import limba as l
+import limba_io as codec
+import limba_data as data
+import limba_text as tokens
+
+func tokenizer_example(_ row: data.Record) -> Result<Example, l.Error> {
+    let json = codec.Json.parse(row.body)?
+    if let _ = json.optional_field("task")? {
+        return Example.parse(row)
+    }
+    var prompt = codec.bytes("")
+    var value = codec.bytes("")
+    if var prefix = json.optional_field("prompt")? {
+        prompt = prefix.string()?
+        if var continuation = json.optional_field("continuation")? {
+            value = continuation.string()?
+        } else {
+            value = json.str_field("completion")?
+        }
+    } else {
+        value = json.str_field("text")?
+    }
+    if value.count() == 0 {
+        return .err(.invalid_data)
+    }
+    return .ok(
+        Example(
+            id: codec.bytes(""),
+            line: row.line,
+            task: .text,
+            language: label(json, "language")?,
+            category: label(json, "category")?,
+            prompt: prompt,
+            candidates: core.array_from<core.Array<u8>, 1>([value]),
+            answer: -1
+        )
+    )
+}
+
+func whitespace(_ x: Int) -> Bool {
+    return (x >= 9 && x <= 13) || x == 32 || x == 133 || x == 160 || x == 5760 || (
+        x >= 8192 && x <= 8202
+    ) || x == 8232 || x == 8233 || x == 8239 || x == 8287 || x == 12288
+}
+
+struct SampleStats {
+    let ids: core.Array<i32>
+    let bytes: Int
+    let chars: Int
+    let words: Int
+    let exact: Bool
+    let normalized: Bool
+    let boundary: Bool
+    let unstable: Bool
+    let ms: f64
+}
+
+func measure(_ model: tokens.TokenizerModel, _ prompt: core.Array<u8>, _ value: core.Array<u8>)
+    -> Result<SampleStats, l.Error> uses system.Clock {
+    var words = 0
+    var gap = true
+    var chars = 0
+    var pos = 0
+    while pos < value.count() {
+        guard case .ok(let step) = text.decode_scalar(value.span(), at: pos) else {
+            return .err(.invalid_data)
+        }
+        let blank = whitespace(Int(step.value))
+        if gap && !blank {
+            words += 1
+        }
+        gap = blank
+        chars += 1
+        pos = step.next
+    }
+    guard case .ok(let start) = system.Clock.monotonic() else {
+        return .err(.device)
+    }
+    let ids = model.tokenize(value.span())?
+    guard case .ok(let end) = system.Clock.monotonic() else {
+        return .err(.device)
+    }
+    let ms = f64(end.seconds - start.seconds) * 1000.0 + f64(end.nanoseconds - start.nanoseconds) /
+        1000000.0
+    let decoded = model.decode_ids(ids.span())?
+    var unstable = false
+    if prompt.count() > 0 {
+        let prefix = model.tokenize(prompt.span())?
+        var joint = core.copy_to_buffer(prompt)
+        codec.push(&joint, value.span())
+        let all = model.tokenize(joint.span())?
+        unstable = all.count() <= prefix.count()
+        for i in 0..<core.min(prefix.count(), all.count()) {
+            if prefix[i] != all[i] {
+                unstable = true
+                break
+            }
+        }
+    }
+    return .ok(
+        SampleStats(
+            ids: ids,
+            bytes: value.count(),
+            chars: chars,
+            words: words,
+            exact: decoded == value,
+            normalized: decoded ==
+                model.rules().normalize(value.span())?,
+            boundary: prompt.count() > 0,
+            unstable: unstable,
+            ms: ms
+        )
+    )
+}
+
+func ratio(_ out: inout core.Buffer<u8>, _ numerator: Int, _ denominator: f64) -> Result<(),
+    l.Error> {
+    if denominator > 0 {
+        return emit(&out, f64(numerator) / denominator)
+    }
+    codec.append(&out, "null")
+    return .ok(())
+}
+
+struct TokenGroup {
+    let dimension: StaticString
+    let name: core.Array<u8>
+    var seen: core.HashSet<i32>
+    var targets: Int = 0
+    var count: Int = 0
+    var bytes: Int = 0
+    var chars: Int = 0
+    var words: Int = 0
+    var exact: Int = 0
+    var normalized: Int = 0
+    var boundaries: Int = 0
+    var unstable: Int = 0
+    var exclusive: Int = 0
+    var ms: f64 = 0
+
+    mutating func add(_ item: SampleStats) {
+        self.targets += 1
+        self.count += item.ids.count()
+        self.bytes += item.bytes
+        self.chars += item.chars
+        self.words += item.words
+        self.ms += item.ms
+        if item.exact {
+            self.exact += 1
+        }
+        if item.normalized {
+            self.normalized += 1
+        }
+        if item.boundary {
+            self.boundaries += 1
+        }
+        if item.unstable {
+            self.unstable += 1
+        }
+        for id in item.ids {
+            let _ = self.seen.insert(id)
+        }
+    }
+    func json(_ out: inout core.Buffer<u8>, _ vocab: Int) -> Result<(), l.Error> {
+        codec.append(&out, "{\"group\":\"")
+        codec.append(&out, self.dimension)
+        codec.append(&out, "\",\"name\":")
+        codec.json_text(&out, self.name)
+        emit(
+            &out,
+            ",\"targets\":\(self.targets),\"bytes\":\(self.bytes),\"characters\":\(self.chars),\"words\":\(self.words),\"tokens\":\(self.count)"
+        )?
+        emit(
+            &out,
+            ",\"used_tokens\":\(self.seen.count()),\"unused_tokens\":\(vocab-self.seen.count()),\"utilization\":\(f64(self.seen.count())/f64(vocab))"
+        )?
+        emit(
+            &out,
+            ",\"round_trips\":\(self.exact),\"normalized_round_trips\":\(self.normalized),\"boundaries\":\(self.boundaries),\"unstable_boundaries\":\(self.unstable)"
+        )?
+        if codec.same(codec.bytes(self.dimension), "language") {
+            emit(&out, ",\"exclusive_tokens\":\(self.exclusive)")?
+        }
+        codec.append(&out, ",\"bytes_per_token\":")
+        ratio(&out, self.bytes, f64(self.count))?
+        codec.append(&out, ",\"characters_per_token\":")
+        ratio(&out, self.chars, f64(self.count))?
+        codec.append(&out, ",\"tokens_per_word\":")
+        ratio(&out, self.count, f64(self.words))?
+        emit(&out, ",\"encode_ms\":\(self.ms),\"bytes_per_second\":")?
+        ratio(&out, self.bytes, self.ms / 1000.0)?
+        codec.append(&out, ",\"tokens_per_second\":")
+        ratio(&out, self.count, self.ms / 1000.0)?
+        out.append(125)
+        return .ok(())
+    }
+}
+
+struct TokenGroups {
+    var items: core.Buffer<TokenGroup>
+    var languages: core.HashMap<core.Array<u8>, Int>
+    var categories: core.HashMap<core.Array<u8>, Int>
+    var owners: core.Buffer<Int>
+
+    mutating func group(_ name: core.Array<u8>, language: Bool) -> Int {
+        let i = self.items.count()
+        if language {
+            if let k = self.languages.get(name) {
+                return k.pointee
+            }
+            let _ = self.languages.insert(name, i)
+        } else {
+            if let k = self.categories.get(name) {
+                return k.pointee
+            }
+            let _ = self.categories.insert(name, i)
+        }
+        self.items.append(
+            TokenGroup(
+                dimension: if language { "language" } else { "category" },
+                name: name,
+                seen: core.hash_set<i32>(capacity: 16)
+            )
+        )
+        return i
+    }
+    mutating func add(_ row: Example, _ sample: SampleStats) {
+        self.items[0].add(sample)
+        if row.language.count() > 0 {
+            let k = self.group(row.language, language: true)
+            self.items[k].add(sample)
+            for id in sample.ids {
+                let old = self.owners[Int(id)]
+                if old == 0 {
+                    self.owners[Int(id)] = k
+                } else if old != k {
+                    self.owners[Int(id)] = -1
+                }
+            }
+        }
+        if row.category.count() > 0 {
+            let k = self.group(row.category, language: false)
+            self.items[k].add(sample)
+        }
+    }
+}
+
+public func tokenizer_report(
+    _ out: inout core.Buffer<u8>,
+    _ model: tokens.TokenizerModel,
+    _ path: core.Array<u8>,
+    _ input: core.Array<u8>
+) -> Result<u64, l.Error> uses system.Files, system.Clock {
+    var reader = data.TextSource.open(input.span(), separator: codec.bytes(""))?
+    var groups = TokenGroups(
+        items: core.buffer<TokenGroup>(capacity: 16),
+        languages: core.hash_map<core.Array<u8>,
+            Int>(capacity: 16),
+        categories: core.hash_map<core.Array<u8>,
+            Int>(capacity: 16),
+        owners: core.buffer_zeroed<Int>(count: model.vocabulary())
+    )
+    groups.items.append(
+        TokenGroup(
+            dimension: "overall",
+            name: codec.bytes(""),
+            seen: core.hash_set<i32>(capacity: 256)
+        )
+    )
+    var hash: u64 = 14695981039346656037
+    while let raw = reader.next()? {
+        guard case .ok(let row) = tokenizer_example(raw) else {
+            io.eprint_line("Invalid tokenizer evaluation input at line \(raw.line).")
+            return .err(.invalid_data)
+        }
+        hash = data.fingerprint(raw.body.span(), (hash ^ u64(raw.line)) &* 1099511628211)
+        for candidate in row.candidates {
+            groups.add(row, measure(model, row.prompt, candidate)?)
+        }
+    }
+    if groups.items[0].targets == 0 {
+        return .err(.invalid_data)
+    }
+    for owner in groups.owners.span() {
+        if owner > 0 {
+            groups.items[owner].exclusive += 1
+        }
+    }
+    codec.append(&out, "{\"tokenizer\":")
+    codec.json_text(&out, path)
+    emit(
+        &out,
+        ",\"dataset_hash\":\"\(hash)\",\"vocabulary\":\(model.vocabulary()),\"payload_bytes\":\(model.payload_bytes()),\"groups\":["
+    )?
+    for i in 0..<groups.items.count() {
+        if i > 0 {
+            out.append(44)
+        }
+        groups.items[i].json(&out, model.vocabulary())?
+    }
+    codec.append(&out, "]}")
+    return .ok(hash)
+}

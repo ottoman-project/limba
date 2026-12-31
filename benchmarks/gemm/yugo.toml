@@ -1,0 +1,16 @@
+[package]
+name = "limba_gemm"
+kind = "executable"
+version = "0.1.0"
+yugo = "0.1"
+
+[dependencies]
+limba = { path = "../.." }
+limba_cpu = { path = "../../packages/limba_cpu" }
+
+[profile.release]
+optimization = 2
+overflow-checks = true
+
+[test]
+leaks = "fail"

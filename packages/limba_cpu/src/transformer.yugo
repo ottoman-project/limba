@@ -1,0 +1,372 @@
+import core
+import simd
+import math
+import limba as l
+
+func inner(_ a: ReadSpan<f32>, _ b: ReadSpan<f32>, _ i: Int, _ j: Int, _ n: Int) -> f32 {
+    var dot = splat<8>(0)
+    var k = 0
+    while k + 8 <= n {
+        dot = core.fma(simd.load<f32, 8>(a, at: i + k), simd.load<f32, 8>(b, at: j + k), dot)
+        k += 8
+    }
+    var s: f32 = 0
+    for t in 0..<8 {
+        s += dot.lanes[t]
+    }
+    while k < n {
+        s += a[i + k] * b[j + k]
+        k += 1
+    }
+    return s
+}
+func attend64(
+    _ q: ReadSpan<f32>,
+    _ keys: ReadSpan<f32>,
+    _ values: ReadSpan<f32>,
+    _ out: WriteSpan<f32>,
+    _ qbase: Int,
+    _ keybase: Int,
+    _ stride: Int,
+    _ first: Int,
+    _ stop: Int
+) {
+    var top = core.f32_from_bits(0xff800000)
+    var z: f32 = 0
+    var x0 = splat<8>(0)
+    var x1 = splat<8>(0)
+    var x2 = splat<8>(0)
+    var x3 = splat<8>(0)
+    var x4 = splat<8>(0)
+    var x5 = splat<8>(0)
+    var x6 = splat<8>(0)
+    var x7 = splat<8>(0)
+    for j in first..<stop {
+        let k = j * stride + keybase
+        let score = inner(q, keys, qbase, k, 64) * 0.125
+        let m = core.maximum(top, score)
+        let alpha = if m == top { f32(1) } else { math.exp(top - m) }
+        let beta = if m == score { f32(1) } else { math.exp(score - m) }
+        top = m
+        z = z * alpha + beta
+        x0 = x0 * alpha + simd.load<f32, 8>(values, at: k + 0) * beta
+        x1 = x1 * alpha + simd.load<f32, 8>(values, at: k + 8) * beta
+        x2 = x2 * alpha + simd.load<f32, 8>(values, at: k + 16) * beta
+        x3 = x3 * alpha + simd.load<f32, 8>(values, at: k + 24) * beta
+        x4 = x4 * alpha + simd.load<f32, 8>(values, at: k + 32) * beta
+        x5 = x5 * alpha + simd.load<f32, 8>(values, at: k + 40) * beta
+        x6 = x6 * alpha + simd.load<f32, 8>(values, at: k + 48) * beta
+        x7 = x7 * alpha + simd.load<f32, 8>(values, at: k + 56) * beta
+    }
+    let inv = 1.0 / z
+    simd.store(x0 * inv, into: inout out[0..<8], at: 0)
+    simd.store(x1 * inv, into: inout out[8..<16], at: 0)
+    simd.store(x2 * inv, into: inout out[16..<24], at: 0)
+    simd.store(x3 * inv, into: inout out[24..<32], at: 0)
+    simd.store(x4 * inv, into: inout out[32..<40], at: 0)
+    simd.store(x5 * inv, into: inout out[40..<48], at: 0)
+    simd.store(x6 * inv, into: inout out[48..<56], at: 0)
+    simd.store(x7 * inv, into: inout out[56..<64], at: 0)
+}
+func attend(
+    _ offset: Int,
+    _ d: l.Dispatch,
+    _ q: ReadSpan<f32>,
+    _ keys: ReadSpan<f32>,
+    _ values: ReadSpan<f32>,
+    _ start: ReadSpan<f32>,
+    _ out: WriteSpan<f32>
+) {
+    let h = d.arg
+    let w = d.size.cols
+    let repeat_count = Int(d.factor)
+    let kv = w / repeat_count
+    let scale = 1.0 / core.sqrt(f32(h))
+    for row in offset / w..<(offset + out.count) / w {
+        let position = l.token_index(start[row], d.sequence, d.index_words)
+        if position < 0 {
+            for col in 0..<w {
+                out[row * w - offset + col] = 0
+            }
+            continue
+        }
+        let first = if d.bias == 0 { row - row % d.sequence + position } else { row * d.sequence }
+        let stop = if d.bias == 0 { row + 1 } else { first + position + 1 }
+        for head in 0..<w / h {
+            let base = row * w + head * h - offset
+            if h == 64 {
+                attend64(
+                    q,
+                    keys,
+                    values,
+                    inout out[base..<base + 64],
+                    offset + base,
+                    (head / repeat_count) * h,
+                    kv,
+                    first,
+                    stop
+                )
+                continue
+            }
+            var top = core.f32_from_bits(0xff800000)
+            var z: f32 = 0
+            for k in 0..<h {
+                out[base + k] = 0
+            }
+            for j in first..<stop {
+                let index = j * kv + (head / repeat_count) * h
+                let score = inner(q, keys, offset + base, index, h) * scale
+                let m = core.maximum(top, score)
+                let alpha = if m == top { f32(1) } else { math.exp(top - m) }
+                let beta = if m == score { f32(1) } else { math.exp(score - m) }
+                top = m
+                z = z * alpha + beta
+                var k = 0
+                while k + 8 <= h {
+                    let old = simd.load<f32, 8>(
+                        core.read_only(inout out[base + k..<base + k + 8]),
+                        at: 0
+                    )
+                    let v = simd.load<f32, 8>(values, at: index + k)
+                    simd.store(
+                        old * alpha + v * beta,
+                        into: inout out[base + k..<base + k + 8],
+                        at: 0
+                    )
+                    k += 8
+                }
+                while k < h {
+                    out[base + k] = out[base + k] * alpha + values[index + k] * beta
+                    k += 1
+                }
+            }
+            let inv = 1.0 / z
+            for k in 0..<h {
+                out[base + k] *= inv
+            }
+        }
+    }
+}
+func transformer(
+    _ pool: borrowing RowPool,
+    _ d: l.Dispatch,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ e: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) -> Result<(), l.Error> {
+    let w = d.source.cols
+    if d.op == l.op_grouped {
+        let cols = d.size.cols
+        let rows = d.size.rows
+        for i in 0..<rows {
+            if d.bias != 0 && rows > 1 && d.index_words && l.read_index(e[i]) == -1 {
+                continue
+            }
+            let pos = l.token_index(e[i], d.sequence, d.index_words)
+            if pos < 0 || (d.bias == 0 && pos > i % d.sequence) {
+                return .err(.bounds)
+            }
+        }
+        if pool.threads() > 1 && rows >= 16 {
+            write_chunks(
+                pool,
+                consume y,
+                grain: cols * core.max(1, rows / (pool.threads() *
+                        8)),
+                reverse: true,
+                { [d, a, b, c, e] (part: WriteSpan<f32>, offset: Int, worker: Int) -> () in
+                    attend(offset, d, a, b, c, e, consume part)
+                    return ()
+                }
+            )
+        } else {
+            attend(0, d, a, b, c, e, consume y)
+        }
+        return .ok(())
+    }
+    if d.op == l.op_vector {
+        let cols = d.size.cols
+        if pool.threads() > 1 && b.count >= 65536 {
+            write_chunks(
+                pool,
+                consume y,
+                grain: core.max(16, d.size.cols / (pool.threads() *
+                        4)),
+                reverse: false,
+                { [a, b, w, cols] (part: WriteSpan<f32>, offset: Int, worker: Int) -> () in
+                    for i in 0..<part.count {
+                        let j = offset + i
+                        part[i] = inner(a, b, j / cols * w, j % cols * w, w)
+                    }
+                    return ()
+                }
+            )
+        } else {
+            for col in 0..<cols {
+                for row in 0..<d.size.rows {
+                    y[row * cols + col] = inner(a, b, row * w, col * w, w)
+                }
+            }
+        }
+    } else if d.op == l.op_cache {
+        let capacity = d.size.rows / d.source.rows
+        for stream in 0..<d.source.rows {
+            if d.source.rows > 1 && d.index_words && l.read_index(b[stream]) == -1 {
+                continue
+            }
+            let row = l.token_index(b[stream], capacity, d.index_words)
+            if row < 0 {
+                return .err(.bounds)
+            }
+            let start = (stream * capacity + row) * w
+            for j in 0..<w {
+                y[start + j] = a[stream * w + j]
+            }
+        }
+    } else if d.op == l.op_scatter {
+        for i in 0..<y.count {
+            y[i] = 0
+        }
+        for row in 0..<b.count {
+            let id = l.token_index(b[row], d.size.rows, d.index_words)
+            if id < 0 {
+                return .err(.bounds)
+            }
+            for j in 0..<w {
+                y[id * w + j] += a[row * w + j]
+            }
+        }
+    } else if d.op == l.op_rms || d.op == l.op_rms_grad {
+        for i in 0..<d.size.rows {
+            let off = i * w
+            let inv = 1.0 / core.sqrt(inner(a, a, off, off, w) / f32(w) + d.factor)
+            var cross: f32 = 0
+            if d.op == l.op_rms_grad {
+                for j in 0..<w {
+                    cross += a[off + j] * b[j] * c[off + j]
+                }
+                cross *= inv * inv / f32(w)
+            }
+            for j in 0..<w {
+                let k = off + j
+                if d.op == l.op_rms_grad {
+                    y[k] = (c[k] * b[j] - a[k] * cross) * inv
+                } else {
+                    y[k] = a[k] * inv * (if d.arg == 1 { b[j] } else { 1 })
+                }
+            }
+        }
+    } else if d.op == l.op_ce || d.op == l.op_ce_grad {
+        for id in b {
+            if l.token_index(id, w, d.index_words) < 0 &&
+                !l.index_matches(id, -1, d.index_words) {
+                return .err(.bounds)
+            }
+        }
+        let workers = pool.threads()
+        let cols = d.size.cols
+        if workers > 1 && a.count >= 16384 && b.count >= workers {
+            let chunk = (b.count - 1) / (2 * workers) + 1
+            write_chunks(
+                pool,
+                consume y,
+                grain: chunk *
+                    cols,
+                reverse: false,
+                { [a, b, c, d, cols] (part: WriteSpan<f32>, offset: Int, worker: Int) -> () in
+                    loss_rows(d, a, b, c, consume part, offset / cols)
+                    return ()
+                }
+            )
+        } else {
+            loss_rows(d, a, b, c, consume y, 0)
+        }
+    } else if d.op == l.op_lookup {
+        for row in 0..<d.size.rows {
+            let id = l.token_index(b[row], d.source.rows, d.index_words)
+            let dst = inout y[row * w..<row * w + w]
+            if id < 0 {
+                for j in 0..<w {
+                    dst[j] = core.f32_from_bits(0x7fc00000)
+                }
+            } else {
+                let copied = core.copy_elements(consume dst, from: a[id * w..<id * w + w])
+                assert(copied)
+            }
+        }
+    } else {
+        for i in 0..<y.count {
+            y[i] = l.transformer_point(
+                d.op,
+                i,
+                a,
+                b,
+                c,
+                d.size.cols,
+                d.arg,
+                d.factor,
+                d.index_words
+            )
+        }
+    }
+    return .ok(())
+}
+
+func loss_rows(
+    _ d: l.Dispatch,
+    _ logits: ReadSpan<f32>,
+    _ ids: ReadSpan<f32>,
+    _ seed: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    _ first: Int
+) {
+    let w = d.source.cols
+    let cols = d.size.cols
+    let grad = d.op == l.op_ce_grad
+    for row in 0..<y.count / cols {
+        let i = first + row
+        let target = l.token_index(ids[i], w, d.index_words)
+        let out = inout y[row * cols..<row * cols + cols]
+        if target < 0 {
+            for j in 0..<cols {
+                out[j] = 0
+            }
+            continue
+        }
+        let x = logits[i * w..<i * w + w]
+        var top = x[0]
+        for j in 1..<w {
+            top = core.maximum(top, x[j])
+        }
+        var z: f32 = 0
+        var j = 0
+        while j + 8 <= w {
+            let p = exp_lanes(simd.load<f32, 8>(x, at: j) - splat<8>(top))
+            for lane in 0..<8 {
+                z += p.lanes[lane]
+            }
+            if grad {
+                simd.store(p, into: inout out[j..<j + 8], at: 0)
+            }
+            j += 8
+        }
+        while j < w {
+            let p = math.exp(x[j] - top)
+            z += p
+            if grad {
+                out[j] = p
+            }
+            j += 1
+        }
+        if grad {
+            for k in 0..<w {
+                let label: f32 = if k == target { 1 } else { 0 }
+                out[k] = (out[k] / z - label) * seed[i]
+            }
+        } else {
+            out[0] = (top - x[target]) + math.log(z)
+        }
+    }
+}

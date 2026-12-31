@@ -1,0 +1,221 @@
+import core
+import limba_runtime as runtime
+import io
+import math
+import system
+import limba as l
+import limba_interp as inspect
+import limba_io as codec
+import limba_nn as nn
+
+func lens_study<B: l.WeightBackend>(
+    _ backend: B,
+    _ job: Study,
+    _ bundle: borrowing runtime.Bundle,
+    _ selector: inspect.SiteSelector,
+    _ ids: core.Array<i32>
+) -> Result<(), l.Error> uses system.Files, system.Clock {
+    let c = bundle.config
+    if ids.count() == 0 || ids.count() > c.context {
+        return .err(.bounds)
+    }
+    let layers = selector.end - selector.first
+    let bytes = layers * c.vocabulary * 4
+    if bytes > job.limit {
+        io.eprint_line(
+            "Lens readouts need \(bytes) bytes. Reduce --layers or raise --max-capture-mib."
+        )
+        return .err(.exhausted)
+    }
+    guard case .ok(let p) = continuation(bundle.tokenizer, job.prompt, ids, job.pair.positive) else {
+        io.eprint_line(
+            "Supply --positive with a single token that preserves the prompt. Check leading spaces."
+        )
+        return .err(.invalid_data)
+    }
+    var q = -1
+    if job.pair.negative.count() > 0 {
+        guard case .ok(let target) = continuation(
+            bundle.tokenizer,
+            job.prompt,
+            ids,
+            job.pair.negative
+        ), target != p else {
+            io.eprint_line("Use a distinct single-token continuation for --negative.")
+            return .err(.invalid_data)
+        }
+        q = target
+    }
+    var t = l.Tape.create()
+    var params = nn.Parameters.create(l.Key(state: 0))
+    var factors = nn.Parameters.create(l.Key(state: 0))
+    var pass = inspect.Pass()
+    let net = bundle.forward(
+        &t,
+        &params,
+        &factors,
+        &pass,
+        rows: ids.count(),
+        adapter: job.model.config
+    )?
+    let base = net.identity
+    let adapter = job.model.load_adapter(base, factors)?
+    let position = ids.count() - 1
+    var outputs = core.buffer<l.Value>(capacity: layers + 1)
+    outputs.append(net.logits)
+    for layer in selector.first..<selector.end {
+        outputs.append(net.lens(&t, layer: layer, position: position)?)
+    }
+    let plan = t.plan(outputs.span())?
+    let weights = nn.FrozenWeights<B>.create(consume backend, params)?
+    let storage = weights.storage(plan)?
+    var session = weights.prepare(plan)?
+    if let a = adapter {
+        factors.load_state(&session, a.weights)?
+    }
+    net.bind(&session, ids.span())?
+    let dest = new_directory(job.model.output)?
+    for rep in 0..<job.model.repeat_count {
+        let start = now()?
+        session.run(.replay)?
+        var rows = core.buffer<inspect.LensRow>(capacity: layers)
+        for j in 0..<layers {
+            let logits = session.download(outputs[j + 1])?
+            rows.append(
+                inspect.LensRow.score(logits, layer: selector.first +
+                        j, positive: p, negative: q)?
+            )
+        }
+        print("lens \(rep) ms \(elapsed(start,now()?)) layers \(layers) readout_bytes \(bytes)")
+        if rep + 1 != job.model.repeat_count {
+            continue
+        }
+        if selector.end == c.layers {
+            let actual = session.download(outputs[layers])?.dense()
+            let reference = session.download(net.logits)?.dense()
+            for i in 0..<reference.count() {
+                if core.bit_pattern32(actual[i]) != core.bit_pattern32(reference[i]) {
+                    io.eprint_line("Final lens readout disagrees with the model logits.")
+                    return .err(.checkpoint)
+                }
+            }
+        }
+        lens_report(dest, rows.span(), bundle.tokenizer, p, q, position, c.vocabulary)?
+        let empty = core.buffer<inspect.Site>(capacity: 0)
+        var out = study_header(job, base, adapter, empty.span())?
+        let readout: StaticString
+        switch bundle.tokenizer {
+            case .local(_):
+                readout = "post_block_layernorm"
+            case .external(_):
+                readout = "post_block_rmsnorm"
+        }
+        append_json(
+            &out,
+            ",\"readout\":\"\(readout)\",\"first_layer\":\(selector.first),\"end_layer\":\(selector.end),\"position\":\(position),\"positive\":\(p),\"negative\":"
+        )?
+        if q < 0 {
+            codec.append(&out, "null")
+        } else {
+            codec.decimal(&out, q)
+        }
+        append_json(
+            &out,
+            ",\"vocabulary\":\(c.vocabulary),\"epsilon\":\(c.epsilon),\"readout_bytes\":\(bytes),\"shared_weight_bytes\":\(storage.shared_bytes),\"plan_bytes\":\(storage.plan_bytes),\"workspace_bytes\":\(storage.workspace_bytes),\"tokens\":"
+        )?
+        token_list(&out, ids)
+        codec.append(&out, "}\n")
+        codec.save(dest, "manifest.json", core.freeze(consume out))?
+    }
+    return .ok(())
+}
+
+func rank_x(_ rank: Int, _ vocabulary: Int) -> Int {
+    return 90 + Int(435.0 * math.log(f64(rank)) / math.log(f64(vocabulary)) + 0.5)
+}
+
+func lens_report(
+    _ dest: borrowing system.Directory,
+    _ rows: ReadSpan<inspect.LensRow>,
+    _ tokenizer: runtime.Tokenizer,
+    _ p: Int,
+    _ q: Int,
+    _ position: Int,
+    _ vocabulary: Int
+) -> Result<(), l.Error> {
+    var lines = core.buffer<u8>(capacity: 8192)
+    var svg = core.buffer<u8>(capacity: 16384)
+    let height = 162 + rows.count * 26
+    append_json(
+        &svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"990\" height=\"\(height)\" viewBox=\"0 0 990 \(height)\" role=\"img\"><title>Normalized logit lens</title>"
+    )?
+    codec.append(
+        &svg,
+        "<style>text{font:13px sans-serif;fill:#243955}.h{font:bold 23px sans-serif}.n{font:12px monospace}.a{fill:#056d76}.b{fill:#b44616}.k{font:bold 11px sans-serif;letter-spacing:1px;fill:#53677b}</style><rect width=\"100%\" height=\"100%\" fill=\"white\"/>"
+    )
+    append_json(
+        &svg,
+        "<text class=\"h\" x=\"24\" y=\"38\">Normalized logit lens</text><text x=\"24\" y=\"64\">Target rank after each block at position \(position). Lower is better. Log scale.</text>"
+    )?
+    codec.append(&svg, "<text class=\"a n\" x=\"558\" y=\"40\">Positive  ")
+    token_label(&svg, tokenizer, i32(p))?
+    codec.append(
+        &svg,
+        "</text><text class=\"k\" x=\"24\" y=\"107\">LAYER</text><text class=\"k a\" x=\"613\" y=\"107\" text-anchor=\"end\">POS RANK</text><text class=\"k\" x=\"853\" y=\"107\">TOP TOKEN</text>"
+    )
+    if q >= 0 {
+        codec.append(&svg, "<text class=\"b n\" x=\"769\" y=\"40\">Negative  ")
+        token_label(&svg, tokenizer, i32(q))?
+        codec.append(
+            &svg,
+            "</text><text class=\"k b\" x=\"704\" y=\"107\" text-anchor=\"end\">NEG RANK</text><text class=\"k\" x=\"816\" y=\"107\" text-anchor=\"end\">MARGIN</text>"
+        )
+    }
+    var tick = 1
+    while tick <= vocabulary {
+        let x = rank_x(tick, vocabulary)
+        append_json(
+            &svg,
+            "<text class=\"k\" text-anchor=\"middle\" x=\"\(x)\" y=\"107\">\(tick)</text><path d=\"M\(x) 116V\(height-29)\" stroke=\"#e1e7ed\"/>"
+        )?
+        tick *= 10
+    }
+    for j in 0..<rows.count {
+        let r = rows[j]
+        let y = 132 + j * 26
+        let x = rank_x(r.positive_rank, vocabulary)
+        append_json(
+            &lines,
+            "{\"layer\":\(r.layer),\"position\":\(position),\"top_id\":\(r.top),\"top_logit\":\(f64(r.top_logit)),\"positive_rank\":\(r.positive_rank),\"positive_logit\":\(f64(r.positive_logit))"
+        )?
+        append_json(
+            &svg,
+            "<g><path d=\"M24 \(y+13)H960\" stroke=\"#eef1f5\"/><text class=\"n\" text-anchor=\"middle\" x=\"44\" y=\"\(y+4)\">\(r.layer)</text><text class=\"n a\" text-anchor=\"end\" x=\"613\" y=\"\(y+4)\">\(r.positive_rank)</text>"
+        )?
+        if q >= 0 {
+            let margin = f64(r.positive_logit) - f64(r.negative_logit)
+            let z = rank_x(r.negative_rank, vocabulary)
+            append_json(
+                &lines,
+                ",\"negative_rank\":\(r.negative_rank),\"negative_logit\":\(f64(r.negative_logit)),\"margin\":\(margin)"
+            )?
+            append_json(
+                &svg,
+                "<path d=\"M\(x) \(y-4)L\(z) \(y+4)\" stroke=\"#c4ced9\"/><circle class=\"b\" cx=\"\(z)\" cy=\"\(y+4)\" r=\"4\"/><text class=\"n b\" text-anchor=\"end\" x=\"704\" y=\"\(y+4)\">\(r.negative_rank)</text><text class=\"n\" text-anchor=\"end\" x=\"816\" y=\"\(y+4)\">"
+            )?
+            heat_number(&svg, margin)?
+            codec.append(&svg, "</text>")
+        }
+        append_json(
+            &svg,
+            "<circle class=\"a\" cx=\"\(x)\" cy=\"\(y-4)\" r=\"4\"/><text class=\"n\" x=\"853\" y=\"\(y+4)\">"
+        )?
+        token_label(&svg, tokenizer, i32(r.top))?
+        codec.append(&svg, "</text></g>")
+        codec.append(&lines, "}\n")
+    }
+    codec.append(&svg, "</svg>\n")
+    codec.save(dest, "lens.jsonl", core.freeze(consume lines))?
+    return codec.save(dest, "lens.svg", core.freeze(consume svg))
+}

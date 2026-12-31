@@ -1,0 +1,106 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+@test func adam_moments_and_prefixes() -> Result<(), l.Error> {
+    for reuse in [false, true] {
+        var t = l.Tape.create()
+        let size = l.matrix_shape(1, if reuse { 8211 } else { 37 })
+        let w = t.input(size)?
+        let x = t.input(size)?
+        let m = t.input(size)?
+        let v = t.input(size)?
+        let clip = t.input(l.scalar())?
+        let step = t.input(l.matrix_shape(1, if reuse { 3 } else { 2 }))?
+        let gradient = if reuse { t.affine(x, 0.5)? } else { x }
+        let (nw, nm, nv) = t.adam_step(
+            w,
+            gradient: gradient,
+            first: m,
+            second: v,
+            scale: clip,
+            correction: step,
+            shrink: 0.99
+        )?
+        let plan = t.plan(core.read_span([nw, nm, nv]))?
+        var s = cpu.Cpu(workers: if reuse { 2 } else { 1 }).prepare(plan)?
+        assert(s.dispatch_count() + 2 == plan.calls.count())
+        assert((plan.storage[nw.id] == plan.storage[gradient.id]) == reuse)
+        var key = l.Key(state: 241)
+        let weights = key.matrix(size, scale: 0.5)?
+        let grad = key.matrix(size, scale: 0.75)?
+        let prior = key.matrix(size, scale: 0.25)?
+        s.upload(w, weights)?
+        s.upload(x, grad)?
+        s.upload(m, prior)?
+        s.upload(v, l.full(size, 0.125)?)?
+        s.upload(clip, l.full(clip.size, 0.5)?)?
+        if reuse {
+            s.upload(step, l.Matrix.of(step.size, [-0.01, 2, 0.98])?)?
+        } else {
+            s.upload(step, l.Matrix.of(step.size, [-0.01, 2])?)?
+        }
+        s.run_prefix(through: nm, mode: .eager)?
+        let first = s.download(nm)?.dense()
+        if case .ok(_) = s.download(nv) {
+            return .err(.invalid_binding)
+        }
+        let p = s.profile(.replay, through: .some(nv))?
+        assert(p.samples.count() == plan.calls.count() - 1)
+        assert(p.samples[p.samples.count() - 1].op == l.op_adam_second)
+        let second = s.download(nv)?.dense()
+        if case .ok(_) = s.download(nw) {
+            return .err(.invalid_binding)
+        }
+        let capture = s.profile(.eager)?
+        assert(capture.dispatches == s.dispatch_count())
+        let last = capture.samples[capture.samples.count() - 1]
+        assert(last.kernel == "adamw" && last.folded == l.op_adam_first)
+        let a = s.download(nm)?.dense()
+        let b = s.download(nv)?.dense()
+        let y = s.download(nw)?.dense()
+        let shrink: f32 = if reuse { 0.98 } else { 0.99 }
+        for i in 0..<size.count() {
+            let g = f64(grad.get(0, i)?) * (if reuse { 0.25 } else { 0.5 })
+            let fm = f64(prior.get(0, i)?) * 0.9 + g * 0.1
+            let sm = 0.125 * 0.999 + g * g * 0.001
+            let old = weights.get(0, i)?
+            let expected = f64(old) * f64(shrink) - 0.01 * fm / (core.sqrt(sm * 2) + 1e-8)
+            assert(a[i] == first[i] && b[i] == second[i])
+            assert(y[i] == l.adam_weight(old, first[i], second[i], -0.01, 2, shrink))
+            assert(core.abs(f64(a[i]) - fm) < 1e-6 && core.abs(f64(b[i]) - sm) < 1e-6)
+            assert(core.abs(f64(y[i]) - expected) < 1e-6)
+        }
+    }
+    return .ok(())
+}
+
+@test func adam_interleaved_outputs() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(1, 33))?
+    let clip = t.input(l.scalar())?
+    let step = t.input(l.matrix_shape(1, 2))?
+    let g = t.affine(t.affine(x, 2)?, 0.25)?
+    let (nw, nm, nv) = t.adam_step(
+        x,
+        gradient: g,
+        first: x,
+        second: x,
+        scale: clip,
+        correction: step,
+        shrink: 1
+    )?
+    let plan = t.plan(core.read_span([nw, nm, nv]))?
+    assert(plan.storage[nm.id] < plan.storage[nw.id] && plan.storage[nw.id] < plan.storage[nv.id])
+    var s = cpu.Cpu().prepare(plan)?
+    assert(s.dispatch_count() == plan.calls.count())
+    s.upload(x, l.full(x.size, 1)?)?
+    s.upload(clip, l.full(clip.size, 1)?)?
+    s.upload(step, l.Matrix.of(step.size, [-0.01, 2])?)?
+    s.run(.replay)?
+    assert(
+        s.download(nw)?.get(0, 32)? ==
+            l.adam_weight(1, l.first_moment(1, 0.5), l.second_moment(1, 0.5), -0.01, 2, 1)
+    )
+    return .ok(())
+}

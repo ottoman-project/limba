@@ -1,0 +1,274 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_interp as inspect
+
+public struct GELUFeedForward: nn.Module {
+    public let up: nn.Linear
+    public let down: nn.Linear
+    public static func create(
+        _ p: inout nn.Registry,
+        _ path: nn.Path,
+        width: Int,
+        hidden: Int,
+        layer: Int = 0
+    ) -> Result<GELUFeedForward, l.Error> {
+        if width < 1 || hidden < 1 {
+            return .err(.shape)
+        }
+        let a = nn.Linear.create(
+            &p,
+            path,
+            width,
+            hidden,
+            initializer: .uniform(core.sqrt(3.0 /
+                    f32(width))),
+            layer: layer,
+            weight_name: "up.weight",
+            bias_name: "up.bias"
+        )?
+        let b = nn.Linear.create(
+            &p,
+            path,
+            hidden,
+            width,
+            initializer: .uniform(core.sqrt(3.0 /
+                    f32(hidden))),
+            layer: layer,
+            weight_name: "down.weight",
+            bias_name: "down.bias"
+        )?
+        return .ok(GELUFeedForward(up: a, down: b))
+    }
+    public func forward(_ g: inout nn.Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        let h = self.up.forward(&g, x)?
+        let act = nn.Activation.gelu.forward(&g, h)?
+        return self.down.forward(&g, act)
+    }
+}
+
+public struct SwiGLUFeedForward: nn.Module {
+    public let gate: nn.Linear
+    public let up: nn.Linear
+    public let down: nn.Linear
+    public static func create(_ p: inout nn.Registry, _ path: nn.Path, width: Int, hidden: Int)
+        -> Result<SwiGLUFeedForward, l.Error> {
+        let gate = nn.Linear.create(&p, path.child("gate"), width, hidden, bias: false)?
+        let up = nn.Linear.create(&p, path.child("up"), width, hidden, bias: false)?
+        let down = nn.Linear.create(&p, path.child("down"), hidden, width, bias: false)?
+        return .ok(SwiGLUFeedForward(gate: gate, up: up, down: down))
+    }
+    public func forward(_ g: inout nn.Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        var hooks = inspect.Pass()
+        return self.observed(&g, x, Invocation(), &hooks)
+    }
+    public func observed<H: inspect.Hooks>(
+        _ g: inout nn.Graph,
+        _ x: l.Value,
+        _ call: Invocation,
+        _ hooks: inout H
+    ) -> Result<l.Value, l.Error> {
+        let gate = call.project(&g, self.gate, x, lora_gate)?
+        let act = hooks.visit(&g.tape, inspect.Site(layer: call.layer, kind: .gate), gate)?
+        let up = call.project(&g, self.up, x, lora_up)?
+        let hidden = g.tape.swiglu(act, up)?
+        return call.project(&g, self.down, hidden, lora_down)
+    }
+}
+
+public enum Normalization: nn.Module {
+    case layer(nn.LayerNorm)
+    case rms(nn.RMSNorm)
+    public func forward(_ g: inout nn.Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        switch self {
+            case .layer(let norm):
+                return norm.forward(&g, x)
+            case .rms(let norm):
+                return norm.forward(&g, x)
+        }
+    }
+}
+public enum FeedForward {
+    case gelu(GELUFeedForward)
+    case swiglu(SwiGLUFeedForward)
+}
+public enum Layout: core.Equatable {
+    case pre
+    case post
+    case parallel
+}
+public struct BlockConfig {
+    public let width: Int
+    public let heads: Int
+    public let hidden: Int
+    public let kv_heads: Int = 0
+    public let rms: Bool = false
+    public let swiglu: Bool = false
+    public let layout: Layout = .pre
+    public let dropout: f32 = 0
+}
+public struct TransformerBlock {
+    public let first: Normalization
+    public let attention: MultiHeadAttention
+    public let second: Normalization
+    public let mlp: FeedForward
+    public let layout: Layout = .pre
+    public let dropout: f32 = 0
+    public static func create(
+        _ p: inout nn.Registry,
+        _ path: nn.Path,
+        _ c: BlockConfig,
+        layer: Int = 0
+    ) -> Result<TransformerBlock, l.Error> {
+        if !(c.dropout >= 0 && c.dropout < 1) || c.width < 1 || c.hidden < 1 {
+            return .err(.invalid_data)
+        }
+        let first: Normalization = if c.rms {
+            .rms(nn.RMSNorm.create(&p, path.child("ln1"), c.width)?)
+        } else {
+            .layer(
+                nn.LayerNorm.create(
+                    &p,
+                    path,
+                    c.width,
+                    layer: layer,
+                    weight_name: "ln1.weight",
+                    bias_name: "ln1.bias"
+                )?
+            )
+        }
+        let attn = MultiHeadAttention.create(
+            &p,
+            path,
+            width: c.width,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            layer: layer
+        )?
+        let second: Normalization = if c.rms {
+            .rms(nn.RMSNorm.create(&p, path.child("ln2"), c.width)?)
+        } else {
+            .layer(
+                nn.LayerNorm.create(
+                    &p,
+                    path,
+                    c.width,
+                    layer: layer,
+                    weight_name: "ln2.weight",
+                    bias_name: "ln2.bias"
+                )?
+            )
+        }
+        let mlp: FeedForward = if c.swiglu {
+            .swiglu(SwiGLUFeedForward.create(&p, path, width: c.width, hidden: c.hidden)?)
+        } else {
+            .gelu(
+                GELUFeedForward.create(&p, path, width: c.width, hidden: c.hidden, layer: layer)?
+            )
+        }
+        return .ok(
+            TransformerBlock(
+                first: first,
+                attention: attn,
+                second: second,
+                mlp: mlp,
+                layout: c.layout,
+                dropout: c.dropout
+            )
+        )
+    }
+    public func forward(
+        _ g: inout nn.Graph,
+        _ x: l.Value,
+        _ mask: AttentionMask,
+        call: Optional<Invocation> = .none
+    ) -> Result<l.Value, l.Error> {
+        var hooks = inspect.Pass()
+        return .ok(self.observed(&g, x, mask, call ?? Invocation(), &hooks)?.output)
+    }
+    public func observed<H: inspect.Hooks>(
+        _ g: inout nn.Graph,
+        _ input: l.Value,
+        _ mask: AttentionMask,
+        _ call: Invocation,
+        _ hooks: inout H
+    ) -> Result<AttentionResult, l.Error> {
+        let i = call.layer
+        let x = hooks.visit(&g.tape, inspect.Site(layer: i, kind: .residual), input)?
+        let pre = if self.layout == .post { x } else { self.first.forward(&g, x)? }
+        let norm = hooks.visit(&g.tape, inspect.Site(layer: i, kind: .pre_norm), pre)?
+        let result = self.attention.observed(&g, norm, norm, mask, call, &hooks)?
+        let delta = g.dropout(result.output, probability: self.dropout)?
+        let sum = g.tape.add(x, delta)?
+        let mid = if self.layout == .post { self.first.forward(&g, sum)? } else { sum }
+        let source = if self.layout == .parallel { x } else { mid }
+        let post = if self.layout == .post { source } else { self.second.forward(&g, source)? }
+        let h = hooks.visit(&g.tape, inspect.Site(layer: i, kind: .post_norm), post)?
+        let down: l.Value
+        switch self.mlp {
+            case .gelu(let ff):
+                down = ff.forward(&g, h)?
+            case .swiglu(let ff):
+                down = ff.observed(&g, h, call, &hooks)?
+        }
+        let mlp = hooks.visit(&g.tape, inspect.Site(layer: i, kind: .mlp), down)?
+        let branch = g.dropout(mlp, probability: self.dropout)?
+        let y = g.tape.add(mid, branch)?
+        let output = if self.layout == .post { self.second.forward(&g, y)? } else { y }
+        return .ok(AttentionResult(output: output, key: result.key, value: result.value))
+    }
+}
+
+public struct RecurrentBlock {
+    public let blocks: core.Array<TransformerBlock>
+    public let iterations: Int
+    public let recompute: Bool = false
+    public func forward(_ g: inout nn.Graph, _ x: l.Value, _ mask: AttentionMask) -> Result<l.Value,
+        l.Error> {
+        var hooks = inspect.Pass()
+        let outputs = self.observed(&g, x, mask, &hooks)?
+        return .ok(outputs[outputs.count() - 1])
+    }
+    public func observed<H: inspect.Hooks>(
+        _ g: inout nn.Graph,
+        _ input: l.Value,
+        _ mask: AttentionMask,
+        _ hooks: inout H
+    ) -> Result<core.Array<l.Value>, l.Error> {
+        var kv = core.buffer<l.Value>(capacity: 0)
+        return self.unroll(&g, input, mask, &hooks, &kv, prefill: false, capacity: 0)
+    }
+    func unroll<H: inspect.Hooks>(
+        _ g: inout nn.Graph,
+        _ input: l.Value,
+        _ mask: AttentionMask,
+        _ hooks: inout H,
+        _ kv: inout core.Buffer<l.Value>,
+        prefill: Bool,
+        capacity: Int
+    ) -> Result<core.Array<l.Value>, l.Error> {
+        if self.iterations < 1 || self.blocks.count() < 1 || self.iterations > Int.max_value /
+            self.blocks.count() {
+            return .err(.shape)
+        }
+        var outputs = core.buffer<l.Value>(capacity: self.blocks.count() * self.iterations)
+        var x = input
+        for _ in 0..<self.iterations {
+            for block in self.blocks {
+                let before = x
+                let call = Invocation(layer: outputs.count(), capacity: capacity)
+                let result = block.observed(&g, x, mask, call, &hooks)?
+                if prefill {
+                    kv.append(result.key)
+                    kv.append(result.value)
+                }
+                x = result.output
+                if self.recompute && g.mode == .training {
+                    g.tape.recompute(x, after: before)?
+                }
+                outputs.append(x)
+            }
+        }
+        return .ok(core.freeze(consume outputs))
+    }
+}

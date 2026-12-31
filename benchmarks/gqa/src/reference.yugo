@@ -1,0 +1,76 @@
+import core
+import limba as l
+import math
+
+func reference_backward(
+    _ x: l.Matrix,
+    _ keys: l.Matrix,
+    _ values: l.Matrix,
+    _ seed: l.Matrix,
+    _ origins: l.Matrix,
+    _ actual_q: l.Matrix,
+    _ actual_k: l.Matrix,
+    _ actual_v: l.Matrix
+) -> Result<(), l.Error> {
+    let q = x.dense()
+    let k = keys.dense()
+    let v = values.dense()
+    let g = seed.dense()
+    let width = x.size.cols
+    let kv = keys.size.cols
+    let replicas = width / kv
+    var dq = core.buffer_repeating(f64(0), count: q.count())
+    var dk = core.buffer_repeating(f64(0), count: k.count())
+    var dv = core.buffer_repeating(f64(0), count: v.count())
+    var prob = core.buffer_repeating(f64(0), count: x.size.rows)
+    var delta = core.buffer_repeating(f64(0), count: x.size.rows)
+    for row in 0..<x.size.rows {
+        let start = Int(origins.get(row, 0)?)
+        for h in 0..<width / 64 {
+            let a = row * width + h * 64
+            let col = h / replicas * 64
+            var total: f64 = 0
+            var avg: f64 = 0
+            for j in start..<row + 1 {
+                let b = j * kv + col
+                var score: f64 = 0
+                var weight: f64 = 0
+                for i in 0..<64 {
+                    score += f64(q[a + i]) * f64(k[b + i])
+                    weight += f64(g[a + i]) * f64(v[b + i])
+                }
+                // All fixture inputs are in [-1,1], so |scaled score| <= 8.
+                prob[j] = math.exp(score / 8)
+                delta[j] = weight
+                total += prob[j]
+                avg += weight * prob[j]
+            }
+            for j in start..<row + 1 {
+                let b = j * kv + col
+                let p = prob[j] / total
+                let coeff = p * (delta[j] - avg / total) / 8
+                for i in 0..<64 {
+                    dq[a + i] += coeff * f64(k[b + i])
+                    dk[b + i] += coeff * f64(q[a + i])
+                    dv[b + i] += p * f64(g[a + i])
+                }
+            }
+        }
+    }
+    let left = actual_q.dense()
+    let mid = actual_k.dense()
+    let right = actual_v.dense()
+    for i in 0..<dq.count() {
+        if !(core.abs(dq[i] - f64(left[i])) < 1e-5) {
+            return .err(.invalid_data)
+        }
+    }
+    for i in 0..<dk.count() {
+        if !(
+            core.abs(dk[i] - f64(mid[i])) < 1e-5 && core.abs(dv[i] - f64(right[i])) < 1e-5
+        ) {
+            return .err(.invalid_data)
+        }
+    }
+    return .ok(())
+}

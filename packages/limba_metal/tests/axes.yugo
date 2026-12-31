@@ -1,0 +1,208 @@
+import core
+import limba as l
+import limba_metal as backend
+
+@test func layout_indices() -> Result<(), l.Error> {
+    let size = l.matrix_shape(37, 71)
+    var t = l.Tape.create()
+    let x = t.input(size)?
+    let row = t.input(l.matrix_shape(1, 71))?
+    let col = t.input(l.matrix_shape(37, 1))?
+    let a = t.matrix_transpose(x)?
+    let b = t.broadcast(row, size)?
+    let c = t.broadcast(col, size)?
+    let slice = t.slice(x, start: 5, width: 41)?
+    let padded = t.pad(slice, start: 13, width: 71)?
+    var s = backend.Metal().prepare(t.plan(core.read_span([a, b, c, slice, padded]))?)?
+    var key = l.Key(state: 17)
+    let rows = key.matrix(row.size, scale: 0.5)?
+    let cols = key.matrix(col.size, scale: 0.5)?
+    s.upload(row, rows)?
+    s.upload(col, cols)?
+    for mode in [l.Mode.eager, l.Mode.replay] {
+        let input = key.matrix(size, scale: 1)?
+        s.upload(x, input)?
+        s.run(mode)?
+        let transpose = s.download(a)?
+        let across = s.download(b)?
+        let down = s.download(c)?
+        let part = s.download(slice)?
+        let result = s.download(padded)?
+        for r in 0..<37 {
+            for j in 0..<71 {
+                assert(transpose.get(j, r)? == input.get(r, j)?)
+                assert(across.get(r, j)? == rows.get(0, j)?)
+                assert(down.get(r, j)? == cols.get(r, 0)?)
+                if j < 41 {
+                    assert(part.get(r, j)? == input.get(r, j + 5)?)
+                }
+                let expected = if j >= 13 && j < 54 { input.get(r, j - 8)? } else { 0 }
+                assert(result.get(r, j)? == expected)
+            }
+        }
+    }
+    return .ok(())
+}
+
+func check_axis(_ a: l.Matrix, _ y: l.Matrix, _ rows: Bool, _ ordered: Bool) {
+    let x = a.dense()
+    let results = y.dense()
+    let length = if rows { a.size.rows } else { a.size.cols }
+    for i in 0..<results.count() {
+        var exact: f64 = 0
+        var serial: f32 = 0
+        for j in 0..<length {
+            let v = x[if rows { j * a.size.cols + i } else { i * a.size.cols + j }]
+            exact += f64(v)
+            serial += v
+        }
+        assert(core.abs(f64(results[i]) - exact) < 0.00001)
+        if ordered || length < 32 {
+            assert(core.bit_pattern32(results[i]) == core.bit_pattern32(serial))
+        }
+    }
+}
+
+@test func axis_order_and_tails() -> Result<(), l.Error> {
+    var key = l.Key(state: 23)
+    for size in [
+        l.matrix_shape(31, 32),
+        l.matrix_shape(33, 67),
+        l.matrix_shape(257, 1),
+        l.matrix_shape(1, 768)
+    ] {
+        var t = l.Tape.create()
+        let x = t.input(size)?
+        let rows = t.sum_rows(x)?
+        let cols = t.sum_cols(x)?
+        let plan = t.plan(core.read_span([rows, cols]))?
+        let a = key.matrix(size, scale: 0.125)?
+        for ordered in [false, true] {
+            var s = backend.Metal(ordered_sums: ordered).prepare(plan)?
+            s.upload(x, a)?
+            s.run(.eager)?
+            let r = s.download(rows)?
+            let c = s.download(cols)?
+            check_axis(a, r, true, ordered)
+            check_axis(a, c, false, ordered)
+            s.run(.replay)?
+            let again_r = s.download(rows)?.dense()
+            let again_c = s.download(cols)?.dense()
+            for i in 0..<size.cols {
+                assert(core.bit_pattern32(r.dense()[i]) == core.bit_pattern32(again_r[i]))
+            }
+            for i in 0..<size.rows {
+                assert(core.bit_pattern32(c.dense()[i]) == core.bit_pattern32(again_c[i]))
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func grouped_column_gradients() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(257, 256))?
+    let g = t.input(x.size)?
+    let bias = t.sum_rows(g)?
+    let gain = t.sum_rows(t.mul(x, g)?)?
+    let plan = t.plan(core.read_span([bias, gain]))?
+    var s = backend.Metal().prepare(plan)?
+    var serial = backend.Metal(ordered_sums: true).prepare(plan)?
+    assert(s.dispatch_count() == 2 && serial.dispatch_count() == 3)
+    var ref = l.Tape.create()
+    let xt = ref.input(l.matrix_shape(256, 257))?
+    let gt = ref.input(xt.size)?
+    let db = ref.sum_cols(gt)?
+    let dg = ref.sum_cols(ref.mul(xt, gt)?)?
+    let tail = ref.sum_rows(gt)?
+    var contiguous = backend.Metal().prepare(ref.plan(core.read_span([db, dg, tail]))?)?
+    var key = l.Key(state: 294)
+    let a = key.matrix(x.size, scale: 0.125)?
+    let b = key.matrix(g.size, scale: 0.125)?
+    s.upload(x, a)?
+    s.upload(g, b)?
+    serial.upload(x, a)?
+    serial.upload(g, b)?
+    contiguous.upload(xt, a.transposed())?
+    contiguous.upload(gt, b.transposed())?
+    let reference = contiguous.profile(.eager)?
+    assert(reference.samples[3].kernel == "sum_axis")
+    check_axis(b.transposed(), contiguous.download(tail)?, true, false)
+    serial.run(.replay)?
+    check_axis(b, serial.download(bias)?, true, true)
+    let trace = s.profile(.eager)?
+    assert(trace.samples[0].kernel == "reduce_columns")
+    assert(trace.samples[1].kernel == "reduce_columns")
+    let out = s.download(gain)?
+    check_axis(b, s.download(bias)?, true, false)
+    let left = a.dense()
+    let right = b.dense()
+    for col in 0..<x.size.cols {
+        var sum: f64 = 0
+        for row in 0..<x.size.rows {
+            let i = row * x.size.cols + col
+            sum += f64(left[i]) * f64(right[i])
+        }
+        assert(core.abs(f64(out.get(0, col)?) - sum) < 0.000001)
+    }
+    s.run(.replay)?
+    exact(s.download(gain)?, out)
+    exact(s.download(gain)?, contiguous.download(dg)?.transposed())
+    exact(s.download(bias)?, contiguous.download(db)?.transposed())
+    return .ok(())
+}
+
+@test func embedding_vjp_rebind() -> Result<(), l.Error> {
+    for rows in [5, 6, 8, 37] {
+        var t = l.Tape.create()
+        let w = t.input(l.matrix_shape(rows, 17), trainable: true)?
+        let ids = t.input(l.matrix_shape(6, 1))?
+        let y = t.lookup(w, ids)?
+        let seed = t.input(y.size)?
+        let g = t.vjp(y, seed: seed)?
+        let dw = g.get(w)?
+        var s = backend.Metal().prepare(t.plan(core.read_span([y, dw]))?)?
+        var key = l.Key(state: 67)
+        let table = key.matrix(w.size, scale: 0.25)?
+        s.upload(w, table)?
+        var data = core.buffer<f32>(capacity: 102)
+        for x in [16777216.0, 3.0, 1.0, -16777216.0, 7.0, 5.0] {
+            for j in 0..<17 {
+                data.append(if j == 0 { f32(x) } else { f32(j) })
+            }
+        }
+        s.upload(seed, l.Matrix.from(seed.size, consume data)?)?
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let a: f32 = if mode == l.Mode.eager { 0 } else { f32(rows - 1) }
+            let b: f32 = if mode == l.Mode.eager { f32(rows - 2) } else { 2 }
+            let indices = l.Matrix.of(ids.size, [a, b, a, a, -1, 0.5])?
+            s.upload(ids, indices)?
+            s.run(mode)?
+            let output = s.download(y)?
+            for i in 0..<6 {
+                for j in 0..<17 {
+                    let value = output.get(i, j)?
+                    if i < 4 {
+                        assert(value == table.get(Int(indices.get(i, 0)?), j)?)
+                    } else {
+                        assert(value != value)
+                    }
+                }
+            }
+            let result = s.download(dw)?
+            for row in 0..<rows {
+                for j in 0..<17 {
+                    var expected: f32 = 0
+                    if f32(row) == a {
+                        expected = if j == 0 { 0 } else { f32(j * 3) }
+                    }
+                    if f32(row) == b {
+                        expected = if j == 0 { 3 } else { f32(j) }
+                    }
+                    assert(result.get(row, j)? == expected)
+                }
+            }
+        }
+    }
+    return .ok(())
+}

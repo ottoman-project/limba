@@ -1,0 +1,127 @@
+import core
+import math
+import limba as l
+import limba_cpu as cpu
+
+@test func parallel_adamw() -> Result<(), l.Error> {
+    var key = l.Key(state: 311)
+    let size = l.matrix_shape(257, 257)
+    let weight = key.matrix(size, scale: 0.5)?
+    let gradient = key.matrix(size, scale: 0.25)?
+    let first = key.matrix(size, scale: 0.125)?
+    let second = l.full(size, 0.25)?
+    for schedule in [false, true] {
+        var t = l.Tape.create()
+        let w = t.input(size)?
+        let g = t.input(size)?
+        let m = t.input(size)?
+        let v = t.input(size)?
+        let clip = t.input(l.matrix_shape(1, 1))?
+        let c = t.input(l.matrix_shape(1, if schedule { 3 } else { 2 }))?
+        let (next, mt, vt) = t.adam_step(
+            w,
+            gradient: g,
+            first: m,
+            second: v,
+            scale: clip,
+            correction: c,
+            shrink: 0.9375
+        )?
+        let plan = t.plan(core.read_span([next, mt, vt]))?
+        var s = cpu.Cpu(workers: 2, active_wait: schedule).prepare(plan)?
+        s.upload(w, weight)?
+        s.upload(g, gradient)?
+        s.upload(m, first)?
+        s.upload(v, second)?
+        s.upload(clip, l.full(clip.size, 0.5)?)?
+        if schedule {
+            s.upload(c, l.Matrix.of(c.size, [-0.125, 2, 0.875])?)?
+        } else {
+            s.upload(c, l.Matrix.of(c.size, [-0.125, 2])?)?
+        }
+        s.run(.replay)?
+        let new_w = s.download(next)?.dense()
+        let new_m = s.download(mt)?.dense()
+        let new_v = s.download(vt)?.dense()
+        let weights = weight.dense()
+        let gradients = gradient.dense()
+        let prior = first.dense()
+        let shrink: f64 = if schedule { 0.875 } else { 0.9375 }
+        for i in 0..<size.count() {
+            let scaled = f64(gradients[i]) * 0.5
+            let moment = f64(prior[i]) * 0.9 + scaled * 0.1
+            let variance = 0.25 * 0.999 + scaled * scaled * 0.001
+            let expected = f64(weights[i]) * shrink - 0.125 * moment / (
+                core.sqrt(variance * 2) + 1e-8
+            )
+            assert(core.abs(f64(new_m[i]) - moment) < 1e-7)
+            assert(core.abs(f64(new_v[i]) - variance) < 1e-7)
+            assert(core.abs(f64(new_w[i]) - expected) < 1e-7)
+        }
+    }
+    return .ok(())
+}
+
+@test func parallel_losses_and_norms() -> Result<(), l.Error> {
+    let size = l.matrix_shape(131, 257)
+    var t = l.Tape.create()
+    let x = t.input(size, trainable: true)?
+    let ids = t.input(l.shape([size.rows])?, dtype: .int32)?
+    let loss = t.indexed_loss(x, ids)?
+    let seed = t.input(loss.size)?
+    let dx = t.vjp(loss, seed: seed)?.get(x)?
+    let norms = t.sum_cols(t.mul(x, x)?)?
+    let plan = t.plan(core.read_span([loss, dx, norms]))?
+    var key = l.Key(state: 894)
+    let logits = key.matrix(size, scale: 3)?
+    let a = logits.dense()
+    var labels = core.buffer<i32>(capacity: size.rows)
+    for i in 0..<size.rows {
+        labels.append(if i % 7 == 0 { -1 } else { i32(size.cols - i) })
+    }
+    let targets = l.Indices.from(ids.size, consume labels)?
+    let values = targets.dense()
+    var serial = cpu.Cpu().prepare(plan)?
+    var parallel = cpu.Cpu(workers: 4).prepare(plan)?
+    serial.upload(x, logits)?
+    parallel.upload(x, logits)?
+    serial.upload_indices(ids, targets)?
+    parallel.upload_indices(ids, targets)?
+    serial.upload(seed, l.full(seed.size, 1)?)?
+    parallel.upload(seed, l.full(seed.size, 1)?)?
+    serial.run(.eager)?
+    parallel.run(.replay)?
+    let losses = parallel.download(loss)?.dense()
+    let gradients = parallel.download(dx)?.dense()
+    let squares = parallel.download(norms)?.dense()
+    let serial_loss = serial.download(loss)?.dense()
+    let serial_dx = serial.download(dx)?.dense()
+    let serial_norm = serial.download(norms)?.dense()
+    for i in 0..<size.rows {
+        assert(core.bit_pattern32(losses[i]) == core.bit_pattern32(serial_loss[i]))
+        assert(core.bit_pattern32(squares[i]) == core.bit_pattern32(serial_norm[i]))
+    }
+    for i in 0..<size.count() {
+        assert(core.bit_pattern32(gradients[i]) == core.bit_pattern32(serial_dx[i]))
+    }
+    for i in 0..<size.rows {
+        let target = Int(values[i])
+        let start = i * size.cols
+        var z: f64 = 0
+        var square: f64 = 0
+        for j in 0..<size.cols {
+            let v = f64(a[start + j])
+            z += math.exp(v)
+            square += v * v
+        }
+        assert(core.abs(f64(squares[i]) - square) < 2e-6 * square)
+        let expected: f64 = if target < 0 { 0 } else { math.log(z) - f64(a[start + target]) }
+        assert(core.abs(f64(losses[i]) - expected) < 1e-5)
+        for j in 0..<size.cols {
+            let label: f64 = if j == target { 1 } else { 0 }
+            let grad: f64 = if target < 0 { 0 } else { math.exp(f64(a[start + j])) / z - label }
+            assert(core.abs(f64(gradients[start + j]) - grad) < 1e-6)
+        }
+    }
+    return .ok(())
+}

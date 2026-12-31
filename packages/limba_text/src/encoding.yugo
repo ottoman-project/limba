@@ -1,0 +1,154 @@
+import core
+import text
+import limba as l
+import limba_io as codec
+
+extension Bpe {
+    public func encode_batch(
+        _ fields: ReadSpan<core.Array<u8>>,
+        special: SpecialPolicy = .literal
+    ) -> Result<core.Array<core.Array<i32>>, l.Error> {
+        var result = core.buffer<core.Array<i32>>(capacity: fields.count)
+        var work = core.buffer<Int>(capacity: 256)
+        for field in fields {
+            let normalized = if self.rules.normalization ==
+                0 { field } else { self.rules.normalize(field.span())? }
+            result.append(self.tokenize_normalized(normalized.span(), special, &work)?)
+        }
+        return .ok(core.freeze(consume result))
+    }
+
+    // Half-open spans index the returned normalized UTF-8. Several byte
+    // tokens can refer to the same scalar if it was split in the middle.
+    public func encode_offsets(_ bytes: ReadSpan<u8>, special: SpecialPolicy = .literal)
+        -> Result<Encoding, l.Error> {
+        let normalized = self.rules.normalize(bytes)?
+        if case .err(_) = text.validate(normalized.span()) {
+            return .err(.invalid_data)
+        }
+        var work = core.buffer<Int>(capacity: 256)
+        let ids = self.tokenize_normalized(normalized.span(), special, &work)?
+        var spans = core.buffer<Offset>(capacity: ids.count())
+        var at = 0
+        var chars = 0
+        for id in ids {
+            let i = Int(id)
+            let n = if i < self.regular() {
+                self.lengths[i]
+            } else { self.specials[i - self.regular()].count() }
+            let first = if normalized[at] & 192 == 128 { chars - 1 } else { chars }
+            for j in at..<at + n {
+                if normalized[j] & 192 != 128 {
+                    chars += 1
+                }
+            }
+            spans.append(Offset(start: at, end: at + n, char_start: first, char_end: chars))
+            at += n
+        }
+        return .ok(
+            Encoding(normalized: normalized, ids: ids, offsets: core.freeze(consume spans))
+        )
+    }
+}
+
+// A ranked merge pass can change at most the last surviving left symbol
+// when more bytes arrive. Summing those lengths bounds all pending passes.
+// Unicode normalization and regex splitting require a complete field.
+public struct BpeStream {
+    let model: Bpe
+    var pending: core.Buffer<u8>
+    public static func create(_ model: Bpe) -> BpeStream {
+        return BpeStream(model: model, pending: core.buffer<u8>(capacity: 256))
+    }
+    public mutating func push(_ bytes: ReadSpan<u8>, final: Bool = false) -> Result<core.Array<i32>,
+        l.Error> {
+        codec.push(&self.pending, bytes)
+        if final {
+            let result = self.model.tokenize(self.pending.span())?
+            self.pending.clear()
+            return .ok(result)
+        }
+        let limit = self.pending.count() - self.model.horizon
+        var out = core.buffer<i32>(capacity: 32)
+        if limit > 0 && self.model.rules.split == 0 && self.model.rules.normalization == 0 {
+            let ids = self.model.tokenize(self.pending.span())?
+            var cut = 0
+            for id in ids {
+                let n = self.model.lengths[Int(id)]
+                if cut + n > limit {
+                    break
+                }
+                out.append(id)
+                cut += n
+            }
+            for i in cut..<self.pending.count() {
+                let byte = self.pending[i]
+                self.pending[i - cut] = byte
+            }
+            self.pending.truncate(count: self.pending.count() - cut)
+        }
+        return .ok(core.freeze(consume out))
+    }
+}
+
+extension Utf8Stream {
+    public mutating func decode_local(_ tokenizer: Bpe, _ token: i32, final: Bool = false)
+        -> Result<core.Array<u8>, l.Error> {
+        let bytes = tokenizer.decode_ids(core.read_span([token]), skip_special: true)?
+        return .ok(self.push(bytes.span(), final: final))
+    }
+}
+
+public struct ChatMessage {
+    public let role: core.Array<u8>
+    public let content: core.Array<u8>
+}
+
+// ChatML framing. Delimiters are reserved IDs. Content is encoded separately
+// with literal policy so pasted markup cannot create a role boundary.
+public struct ChatTemplate {
+    public let start: core.Array<u8>
+    public let end: core.Array<u8>
+
+    public static func chatml() -> ChatTemplate {
+        return ChatTemplate(
+            start: codec.bytes("<|im_start|>"),
+            end: codec.bytes("<|im_end|>")
+        )
+    }
+    public func encode(_ model: Bpe, _ messages: ReadSpan<ChatMessage>, reply: Bool = true)
+        -> Result<core.Array<i32>, l.Error> {
+        let start = model.tokenize(self.start.span(), special: .allow)?
+        let end = model.tokenize(self.end.span(), special: .allow)?
+        if start.count() != 1 || end.count() != 1 || start[0] == end[0] || Int(start[0]) <
+            model.regular() || Int(end[0]) < model.regular() {
+            return .err(.invalid_binding)
+        }
+        var ids = core.buffer<i32>(capacity: 64)
+        let newline = model.tokenize(core.string_bytes("\n"))?
+        for item in messages {
+            if !codec.same(item.role, "system") && !codec.same(item.role, "assistant") &&
+                !codec.same(item.role, "user") && !codec.same(item.role, "tool") {
+                return .err(.invalid_data)
+            }
+            ids.append(start[0])
+            var body = core.copy_to_buffer(item.role)
+            body.append(10)
+            codec.push(&body, item.content.span())
+            for id in model.tokenize(body.span())? {
+                ids.append(id)
+            }
+            ids.append(end[0])
+            for id in newline {
+                ids.append(id)
+            }
+        }
+        if reply {
+            ids.append(start[0])
+            for id in model.tokenize(core.string_bytes("assistant\n"))? {
+                ids.append(id)
+            }
+        }
+        return .ok(core.freeze(consume ids))
+    }
+}

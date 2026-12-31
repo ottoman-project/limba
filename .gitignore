@@ -1,0 +1,13 @@
+build/
+private/
+.yugo/
+/.yugo-install.json
+yugo.local.toml
+AGENTS.md
+.DS_Store
+__pycache__/
+
+/balkanreason/
+/[Bb]alkanstories/
+/docs/
+/experiments/

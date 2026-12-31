@@ -1,0 +1,53 @@
+import core
+import text
+import limba as l
+import limba_text as tokens
+import limba_io as codec
+
+@test func stream_utf8_every_split() -> Result<(), l.Error> {
+    let message = core.string_bytes("Zürich 猫🐈!\n")
+    for cut in 0..<(message.count + 1) {
+        var decoder = tokens.Utf8Stream.create()
+        let a = decoder.push(message[0..<cut])
+        let b = decoder.push(message[cut..<message.count], final: true)
+        if case .err(_) = text.validate(a.span()) {
+            return .err(.invalid_data)
+        }
+        if case .err(_) = text.validate(b.span()) {
+            return .err(.invalid_data)
+        }
+        var joined = core.copy_to_buffer(a)
+        codec.push(&joined, b.span())
+        assert(core.bytes_equal(joined.span(), message))
+    }
+    return .ok(())
+}
+
+@test func stream_utf8_interleaved_requests() -> Result<(), l.Error> {
+    var decoders = core.buffer_repeating(tokens.Utf8Stream.create(), count: 2)
+    let first = decoders[0].push(core.read_span([u8(65), 0xF0]))
+    assert(core.bytes_equal(first.span(), core.string_bytes("A")))
+    assert(decoders[1].push(core.read_span([u8(0xC3)])).count() == 0)
+    assert(decoders[0].push(core.read_span([u8(0x9F)])).count() == 0)
+    let second = decoders[1].push(core.read_span([u8(0xBC)]), final: true)
+    assert(core.bytes_equal(second.span(), core.string_bytes("ü")))
+    assert(decoders[0].push(core.read_span([u8(0x90)])).count() == 0)
+    let third = decoders[0].push(core.read_span([u8(0x88)]), final: true)
+    assert(core.bytes_equal(third.span(), core.string_bytes("🐈")))
+    return .ok(())
+}
+
+@test func stream_utf8_recovery_and_final_token() -> Result<(), l.Error> {
+    var decoder = tokens.Utf8Stream.create()
+    let invalid = decoder.push(
+        core.read_span([u8(0xC0), 0x80, 0xED, 0xA0, 0x80, 0xF4, 0x90])
+    )
+    assert(core.bytes_equal(invalid.span(), core.string_bytes("�������")))
+    let broken = decoder.push(core.read_span([u8(0xF0), 0x9F, 65, 0xE2, 0x82]))
+    assert(core.bytes_equal(broken.span(), core.string_bytes("�A")))
+    let end = decoder.push(core.string_bytes(""), final: true)
+    assert(core.bytes_equal(end.span(), core.string_bytes("�")))
+    let next = decoder.push(core.string_bytes("new"), final: true)
+    assert(core.bytes_equal(next.span(), core.string_bytes("new")))
+    return .ok(())
+}

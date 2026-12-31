@@ -1,0 +1,61 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_interp as inspect
+
+public protocol LensModel {
+    func lens(_ t: inout l.Tape, layer: Int, position: Int) -> Result<l.Value, l.Error>
+}
+
+public protocol InspectableModel: nn.ModelSpec {
+    func observed<H: inspect.Hooks>(_ graph: inout nn.Graph, _ hooks: inout H) -> Result<Self.Body,
+        l.Error>
+}
+
+public protocol GenerativeModel {
+    func active() -> Int
+    func available() -> Int
+    mutating func submit(_ request: GenerationRequest) -> Result<(), l.Error>
+    mutating func step() -> Result<core.Array<GeneratedToken>, l.Error>
+}
+
+public protocol AdaptableModel: nn.ModelSpec {
+    associatedtype Adapter
+    func adapted(_ graph: inout nn.Graph, _ adapter: borrowing Self.Adapter) -> Result<Self.Body,
+        l.Error>
+}
+
+public struct LlamaSpec: InspectableModel, AdaptableModel {
+    public typealias Body = Llama
+    public typealias Adapter = LoRAPlan
+    public let modules: LlamaModules
+    public let rows: Int
+    public let batch: Int = 1
+    public let last_only: Bool = false
+    public func build(_ graph: inout nn.Graph) -> Result<Llama, l.Error> {
+        var hooks = inspect.Pass()
+        return self.observed(&graph, &hooks)
+    }
+    public func observed<H: inspect.Hooks>(_ graph: inout nn.Graph, _ hooks: inout H)
+        -> Result<Llama, l.Error> {
+        return self.modules.forward(
+            &graph,
+            &hooks,
+            rows: self.rows,
+            batch: self.batch,
+            last_only: self.last_only
+        )
+    }
+    public func adapted(_ graph: inout nn.Graph, _ plan: borrowing LoRAPlan) -> Result<Llama,
+        l.Error> {
+        var hooks = inspect.Pass()
+        return self.modules.forward(
+            &graph,
+            &hooks,
+            rows: self.rows,
+            batch: self.batch,
+            last_only: self.last_only,
+            adapter: .some(plan)
+        )
+    }
+}

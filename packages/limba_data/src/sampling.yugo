@@ -1,0 +1,165 @@
+import system
+import core
+import math
+import limba as l
+import limba_text as tokens
+
+public struct LanguageBudget {
+    public let language: core.Array<u8>
+    public let value: Int
+}
+
+public struct SamplingPlan {
+    public let weights: core.Array<Int>
+    public let languages: core.Array<LanguageBudget>
+    public let quotas: core.Array<LanguageBudget>
+}
+
+struct Chunk {
+    let priority: f64
+    let bytes: core.Array<u8>
+}
+
+// The largest retained key sits at the root so rejected chunks need no
+// allocation.
+struct Reservoir {
+    let limit: Int
+    var total: Int = 0
+    var heap: core.Buffer<Chunk>
+
+    static func create(_ n: Int) -> Reservoir {
+        return Reservoir(limit: n, heap: core.buffer<Chunk>(capacity: 16))
+    }
+    mutating func push(_ bytes: ReadSpan<u8>, _ priority: f64) {
+        if self.total >= self.limit && priority >= self.heap[0].priority {
+            return
+        }
+        let chunk = Chunk(priority: priority, bytes: copy_bytes(bytes))
+        self.total += bytes.count + 1
+        var i = self.heap.count()
+        self.heap.append(chunk)
+        while i > 0 {
+            let parent = (i - 1) / 2
+            let former = self.heap[parent]
+            if former.priority >= priority {
+                break
+            }
+            self.heap[i] = former
+            i = parent
+        }
+        self.heap[i] = chunk
+        while self.total - self.heap[0].bytes.count() - 1 >= self.limit {
+            self.total -= self.heap[0].bytes.count() + 1
+            guard let last = self.heap.pop() else {
+                break
+            }
+            i = 0
+            while 2 * i + 1 < self.heap.count() {
+                var child = 2 * i + 1
+                if child + 1 < self.heap.count() && self.heap[child +
+                        1].priority > self.heap[child].priority {
+                    child += 1
+                }
+                let value = self.heap[child]
+                if value.priority <= last.priority {
+                    break
+                }
+                self.heap[i] = value
+                i = child
+            }
+            self.heap[i] = last
+        }
+    }
+    mutating func offer(_ bytes: ReadSpan<u8>, _ weight: f64, _ key: inout l.Key) {
+        if self.limit == 0 {
+            return
+        }
+        var at = 0
+        while at < bytes.count {
+            var end = core.min(bytes.count, at + core.min(4096, core.max(4, self.limit)))
+            while end < bytes.count && bytes[end] & 192 == 128 {
+                end -= 1
+            }
+            let draw = 1.0 - f64(key.uniform())
+            self.push(bytes[at..<end], -math.log(draw) / weight)
+            at = end
+        }
+    }
+    mutating func append_to(_ sample: inout tokens.BpeSample, _ rules: tokens.Rules) -> Result<(),
+        l.Error> {
+        if self.limit == 0 {
+            return .ok(())
+        }
+        var less = { [] (a: borrowing Chunk, b: borrowing Chunk) -> Bool in
+            return a.priority < b.priority
+        }
+        core.sort(self.heap.mutable_span(), &less)
+        var local = tokens.BpeSample.create(limit: self.limit)?
+        for chunk in self.heap.span() {
+            local.append_text(chunk.bytes.span(), rules: rules)?
+        }
+        sample.join(local)
+        return .ok(())
+    }
+}
+
+extension CorpusBuilder {
+    func reservoir(_ sample: inout tokens.BpeSample, _ plan: SamplingPlan, _ rules: tokens.Rules)
+        -> Result<(), l.Error> uses system.Files {
+        if plan.weights.count() != 0 && plan.weights.count() != self.inputs.count() {
+            return .err(.invalid_data)
+        }
+        var rest = self.sample_bytes
+        var groups = core.buffer<Reservoir>(capacity: plan.quotas.count() + 1)
+        for list in [plan.quotas, plan.languages] {
+            var names = core.hash_set<core.Array<u8>>(capacity: list.count())
+            for item in list {
+                if item.value < 1 || item.language.count() == 0 || !names.insert(item.language) {
+                    return .err(.invalid_data)
+                }
+            }
+        }
+        for q in plan.quotas {
+            if q.value > rest {
+                return .err(.invalid_data)
+            }
+            groups.append(Reservoir.create(q.value))
+            rest -= q.value
+        }
+        groups.append(Reservoir.create(rest))
+        var key = l.Key(state: self.split.seed)
+        for i in 0..<self.inputs.count() {
+            let path = self.inputs[i]
+            let weight = if plan.weights.count() > 0 { plan.weights[i] } else { 1 }
+            if weight < 1 {
+                return .err(.invalid_data)
+            }
+            var file = self.source(path)?
+            while let item = self.read(&file, path)? {
+                if self.split.held_out(item) {
+                    continue
+                }
+                var group = plan.quotas.count()
+                var scale = f64(weight)
+                if let language = item.language {
+                    for j in 0..<plan.quotas.count() {
+                        if plan.quotas[j].language == language {
+                            group = j
+                        }
+                    }
+                    for rule in plan.languages {
+                        if rule.language == language {
+                            scale *= f64(rule.value)
+                        }
+                    }
+                }
+                groups[group].offer(item.prompt.span(), scale, &key)
+                groups[group].offer(item.body.span(), scale, &key)
+            }
+        }
+        for i in 0..<groups.count() {
+            groups[i].append_to(&sample, rules)?
+        }
+        return .ok(())
+    }
+}

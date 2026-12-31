@@ -1,0 +1,130 @@
+import core
+import limba as l
+
+public struct PackedRow {
+    public let input: u32
+    public let target: u32
+    public let position: Int
+    public let supervise: Bool
+}
+
+public struct PackedBatch {
+    public let sequence: Int
+    public let batch: Int
+    var rows_: core.Buffer<PackedRow>
+    var valid_: Int = 0
+
+    public static func create(sequence: Int, batch: Int) -> Result<PackedBatch, l.Error> {
+        if sequence < 1 || batch < 1 || batch > Int.max_value / sequence {
+            return .err(.shape)
+        }
+        guard let rows = core.try_buffer<PackedRow>(
+            capacity: sequence * batch,
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.exhausted)
+        }
+        return .ok(PackedBatch(sequence: sequence, batch: batch, rows_: consume rows))
+    }
+    public func rows() -> ReadSpan<PackedRow> from self {
+        return self.rows_.span()
+    }
+    public func valid() -> Int {
+        return self.valid_
+    }
+    public mutating func limit_supervision(to count: Int) -> Result<(), l.Error> {
+        if count < 1 || count > self.valid_ {
+            return .err(.invalid_data)
+        }
+        var left = count
+        for i in 0..<self.rows_.count() {
+            let row = self.rows_[i]
+            if row.supervise {
+                if left > 0 {
+                    left -= 1
+                } else {
+                    self.rows_[i] = PackedRow(
+                        input: row.input,
+                        target: row.target,
+                        position: row.position,
+                        supervise: false
+                    )
+                }
+            }
+        }
+        self.valid_ = count
+        return .ok(())
+    }
+    public mutating func clear() {
+        self.rows_.clear()
+        self.valid_ = 0
+    }
+    public mutating func segment(_ ids: ReadSpan<u16>, prompt: Int = 0) -> Result<(), l.Error> {
+        var wide = core.buffer<u32>(capacity: ids.count)
+        for id in ids {
+            wide.append(u32(id))
+        }
+        return self.segment32(wide.span(), prompt: prompt)
+    }
+    public mutating func segment32(_ ids: ReadSpan<u32>, prompt: Int = 0) -> Result<(), l.Error> {
+        let n = ids.count - 1
+        let used = self.rows_.count()
+        if prompt < 0 || n <= prompt || used == self.batch * self.sequence || n > self.sequence -
+            used % self.sequence {
+            return .err(.shape)
+        }
+        for i in 0..<n {
+            self.rows_.append(
+                PackedRow(input: ids[i], target: ids[i + 1], position: i, supervise: i >= prompt)
+            )
+        }
+        self.valid_ += n - prompt
+        return .ok(())
+    }
+    public mutating func pad(to windows: Int) -> Result<(), l.Error> {
+        if windows < 0 || windows > self.batch || self.rows_.count() > self.sequence * windows {
+            return .err(.shape)
+        }
+        while self.rows_.count() < self.sequence * windows {
+            self.rows_.append(PackedRow(input: 0, target: 0, position: -1, supervise: false))
+        }
+        return .ok(())
+    }
+
+    public func bind<S: l.Session>(
+        _ session: inout S,
+        vocabulary: Int,
+        input: l.Value,
+        positions: l.Value,
+        mask: l.Value,
+        targets: l.Value,
+        inverse: l.Value
+    ) -> Result<(), l.Error> {
+        let n = self.rows_.count()
+        let size = l.matrix_shape(self.batch, self.sequence)
+        if self.valid_ < 1 || input.size != size || n != size.count() || targets.size != size ||
+            positions.size != size || mask.size != size || inverse.size != l.scalar() {
+            return .err(.shape)
+        }
+        var ids = core.buffer<i32>(capacity: n)
+        var labels = core.buffer<i32>(capacity: n)
+        var pos = core.buffer<i32>(capacity: n)
+        var starts = core.buffer<i32>(capacity: n)
+        for i in 0..<n {
+            let row = self.rows_[i]
+            if Int(row.input) >= vocabulary || Int(row.target) >= vocabulary {
+                return .err(.bounds)
+            }
+            let j = core.max(row.position, 0)
+            ids.append(i32(row.input))
+            labels.append(if row.supervise { i32(row.target) } else { -1 })
+            pos.append(i32(j))
+            starts.append(i32(i % self.sequence - j))
+        }
+        session.upload_indices(input, l.Indices.from(size, consume ids)?)?
+        session.upload_indices(targets, l.Indices.from(size, consume labels)?)?
+        session.upload_indices(positions, l.Indices.from(size, consume pos)?)?
+        session.upload_indices(mask, l.Indices.from(size, consume starts)?)?
+        return session.upload(inverse, l.full(inverse.size, 1.0 / f32(self.valid_))?)
+    }
+}

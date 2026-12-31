@@ -1,0 +1,15 @@
+[package]
+name = "limba_data"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+limba = { path = "../.." }
+limba_train = { path = "../limba_train" }
+limba_text = { path = "../limba_text" }
+limba_models = { path = "../limba_models" }
+limba_interp = { path = "../limba_interp" }
+limba_nn = { path = "../limba_nn" }
+limba_io = { path = "../limba_io" }

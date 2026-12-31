@@ -1,0 +1,81 @@
+import core
+import limba_nn as nn
+
+struct NamedIndex {
+    let key: core.Array<u8>
+    let index: Int
+}
+
+func canonical(_ entries: inout core.Buffer<NamedIndex>) {
+    var before = { [] (a: borrowing NamedIndex, b: borrowing NamedIndex) -> Bool in
+        for i in 0..<core.min(a.key.count(), b.key.count()) {
+            if a.key[i] != b.key[i] {
+                return a.key[i] < b.key[i]
+            }
+        }
+        return a.key.count() < b.key.count()
+    }
+    core.sort(entries.mutable_span(), &before)
+}
+
+func field(_ bytes: inout core.Buffer<u8>, _ text: core.Array<u8>) {
+    write_word(&bytes, u64(text.count()), 8)
+    for c in text {
+        bytes.append(c)
+    }
+}
+
+func schema(_ p: borrowing nn.Parameters, _ groups: core.Array<Group>)
+    -> (core.Array<Int>, core.Array<u8>) {
+    let items = p.items()
+    var order = core.buffer<Int>(capacity: items.count)
+    var bytes = core.buffer<u8>(capacity: 128)
+    if !p.named {
+        for i in 0..<items.count {
+            order.append(i)
+        }
+        return (core.freeze(consume order), core.freeze(consume bytes))
+    }
+    var names = core.buffer<NamedIndex>(capacity: items.count)
+    for i in 0..<items.count {
+        names.append(NamedIndex(key: items[i].key(), index: i))
+    }
+    canonical(&names)
+    write_word(&bytes, u64(items.count), 8)
+    for item in names.span() {
+        order.append(item.index)
+        field(&bytes, item.key)
+        let spec = items[item.index]
+        switch spec.role {
+            case .weight:
+                bytes.append(0)
+            case .bias:
+                bytes.append(1)
+            case .norm:
+                bytes.append(2)
+            case .embedding:
+                bytes.append(3)
+            case .buffer:
+                bytes.append(4)
+        }
+        bytes.append(if spec.trainable { 1 } else { 0 })
+        bytes.append(if groups[item.index].frozen { 1 } else { 3 })
+        tensor_header(&bytes, spec.value.size)
+    }
+    if let aliases = p.aliases {
+        write_word(&bytes, u64(aliases.count()), 8)
+        var ties = core.buffer<NamedIndex>(capacity: aliases.count())
+        for i in 0..<aliases.count() {
+            ties.append(NamedIndex(key: aliases[i].path.bytes, index: i))
+        }
+        canonical(&ties)
+        for tie in ties.span() {
+            field(&bytes, tie.key)
+            field(&bytes, aliases[tie.index].target.bytes)
+            bytes.append(if aliases[tie.index].transpose { 1 } else { 0 })
+        }
+    } else {
+        write_word(&bytes, 0, 8)
+    }
+    return (core.freeze(consume order), core.freeze(consume bytes))
+}

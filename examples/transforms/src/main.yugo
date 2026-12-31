@@ -1,0 +1,112 @@
+import core
+import system
+import limba as l
+import limba_cpu as cpu
+import limba_metal as metal
+
+func close(_ actual: l.Matrix, _ expected: ReadSpan<f32>, tolerance: f32 = 0.00005) -> Result<(),
+    l.Error> {
+    let values = actual.dense()
+    if values.count() != expected.count {
+        return .err(.shape)
+    }
+    for i in 0..<expected.count {
+        let error = core.abs(values[i] - expected[i])
+        if !(error <= tolerance * (1 + core.abs(expected[i]))) {
+            print("mismatch \(i) got \(values[i]) expected \(expected[i])")
+            return .err(.invalid_data)
+        }
+    }
+    return .ok(())
+}
+
+func polynomial<B: l.Backend>(_ backend: borrowing B) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let size = l.shape([2])?
+    let x = t.input(size, trainable: true)?
+    let a = t.input(size)?
+    let v = t.input(size)?
+    let ax = t.mul(a, x)?
+    let dot = t.sum(ax)?
+    let projection = t.mul(dot, dot)?
+    let squares = t.mul(x, x)?
+    let norm = t.sum(squares)?
+    let loss = t.add(projection, norm)?
+    let dx = t.grad(loss, wrt: x)?
+    let hv = t.hvp(loss, wrt: x, direction: v)?
+    let h = t.hessian(loss, wrt: x)?
+    let rev = t.jacrev(dx, wrt: x, options: l.DenseOptions(chunk: 1))?
+    let gelu = t.unary(l.op_gelu, x)?
+    let total = t.sum(gelu)?
+    let slope = t.grad(total, wrt: x)?
+    let all = t.sum(slope)?
+    let second = t.grad(all, wrt: x)?
+    let direct = t.hvp(total, wrt: x, direction: v)?
+    let p = t.plan(core.read_span([loss, dx, hv, h, rev, second, direct]))?
+    var s = backend.prepare(p)?
+    s.upload(x, l.Matrix.of(size, [3, -1])?)?
+    s.upload(a, l.Matrix.of(size, [1, 2])?)?
+    s.upload(v, l.Matrix.of(size, [2, -3])?)?
+    s.run(.replay)?
+    close(s.download(dx)?, core.read_span([f32(8), 2]))?
+    close(s.download(hv)?, core.read_span([f32(-4), -22]))?
+    for y in [h, rev] {
+        close(s.download(y)?, core.read_span([f32(4), 4, 4, 10]))?
+    }
+    s.upload(x, l.full(size, 0)?)?
+    s.run(.replay)?
+    close(s.download(second)?, core.read_span([f32(0.79788456), 0.79788456]))?
+    close(s.download(direct)?, core.read_span([f32(1.59576912), -2.39365368]))?
+    print("quadratic Hessian and GELU curvature passed")
+    return .ok(())
+}
+
+@test func scalar_checks() -> Result<(), l.Error> {
+    return polynomial(cpu.Cpu())
+}
+
+func verify<B: l.Backend>(_ backend: B) -> Result<(), l.Error> {
+    polynomial(backend)?
+    functional(backend)?
+    composed(backend)?
+    layouts(backend)?
+    dropout(backend)?
+    typed(backend)?
+    per_example(backend)?
+    research(backend)?
+    grouped(backend)?
+    local(backend, 1)?
+    local(backend, 2)?
+    imported(backend, false)?
+    imported(backend, true)?
+    return .ok(())
+}
+
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else {
+        return 1
+    }
+    let gpu = args.count() > 1 &&
+        core.bytes_equal(args[1].span(), core.string_bytes("--metal"))
+    let result: Result<(), l.Error>
+    if args.count() == 3 &&
+        core.bytes_equal(args[2].span(), core.string_bytes("--reference")) {
+        result = if gpu { reference(metal.Metal()) } else { reference(cpu.Cpu()) }
+    } else if args.count() == 3 &&
+        core.bytes_equal(args[2].span(), core.string_bytes("--benchmark")) {
+        result = if gpu { benchmark(metal.Metal()) } else { benchmark(cpu.Cpu()) }
+    } else if args.count() == 3 {
+        result = if gpu {
+            smol(metal.Metal(), args[2].span())
+        } else { smol(cpu.Cpu(workers: 4), args[2].span()) }
+    } else {
+        result = if gpu { verify(metal.Metal()) } else { verify(cpu.Cpu()) }
+    }
+    switch result {
+        case .ok(_):
+            return 0
+        case .err(let e):
+            print(e)
+            return 1
+    }
+}

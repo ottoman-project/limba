@@ -1,0 +1,224 @@
+import core
+import simd
+import math
+import limba as l
+
+func packable(_ d: l.Dispatch) -> Bool {
+    return d.op == l.op_grouped && d.arg == 64 && d.bias == 0 && d.sequence >= 32 && d.sequence <=
+        1024 && (d.sequence % 16 == 0 || d.sequence == d.size.rows)
+}
+func pack_keys(_ keys: ReadSpan<f32>, _ panels: WriteSpan<Panel>, _ start: Int, _ width: Int) {
+    for group in 0..<panels.count / 64 {
+        let head = (start / 64 + group) % (width / 64)
+        let row = (start / 64 + group) / (width / 64) * 16
+        let dest = inout panels[group * 64..<group * 64 + 64]
+        let lanes = core.min(16, keys.count / width - row)
+        for lane in 0..<lanes {
+            let first = (row + lane) * width + head * 64
+            let x = keys[first..<first + 64]
+            for p in 0..<64 {
+                dest[p].lanes[lane] = x[p]
+            }
+        }
+    }
+}
+
+func weights(_ x: WriteSpan<f32>, _ first: Int, _ end: Int) -> f32 {
+    var peak = x[first]
+    for j in first..<end {
+        peak = core.maximum(peak, x[j])
+    }
+    let neg = splat<4>(peak)
+    var sum: f32 = 0
+    var i = first
+    while i + 4 <= end {
+        let v = simd.load<f32, 4>(core.read_only(inout x[i..<i + 4]), at: 0)
+        let e = exp4(v - neg)
+        simd.store(e, into: inout x[i..<i + 4], at: 0)
+        for lane in 0..<4 {
+            sum += e.lanes[lane]
+        }
+        i += 4
+    }
+    while i < end {
+        let e = math.exp(x[i] - peak)
+        x[i] = e
+        sum += e
+        i += 1
+    }
+    for j in 0..<first {
+        x[j] = 0
+    }
+    for j in end..<x.count {
+        x[j] = 0
+    }
+    return 1.0 / sum
+}
+
+func grouped_rows(
+    _ d: l.Dispatch,
+    _ queries: ReadSpan<f32>,
+    _ packed: ReadSpan<Panel>,
+    _ values: ReadSpan<f32>,
+    _ start: ReadSpan<f32>,
+    _ out: WriteSpan<f32>,
+    _ block: Int
+) {
+    let width = d.size.cols
+    let replicas = Int(d.factor)
+    let kv = width / replicas
+    var space: [f32; 4096] = [0; 4096]
+    for g in 0..<out.count / (width * 4) {
+        let row = block / width + g * 4
+        let window = row - row % d.sequence
+        var first = row - window
+        for i in 0..<4 {
+            first = core.min(first, l.token_index(start[row + i], d.sequence, d.index_words))
+        }
+        let begin = window + first / 16 * 16
+        let end = row + 4
+        let length = (end - begin + 15) / 16 * 16
+        let base = g * 4 * width
+        for h in 0..<width / 64 {
+            let q = row * width + h * 64
+            let q0 = queries[q + 0 * width..<q + 0 * width + 64]
+            let q1 = queries[q + 1 * width..<q + 1 * width + 64]
+            let q2 = queries[q + 2 * width..<q + 2 * width + 64]
+            let q3 = queries[q + 3 * width..<q + 3 * width + 64]
+            let col = h / replicas * 64
+            let scratch = core.write_span(&space)
+            let score = inout scratch[0..<4 * length]
+            for tile in 0..<length / 16 {
+                let offset = (tile + begin / 16) * kv + col
+                let panel = packed[offset..<offset + 64]
+                var a0: Panel = [0; 16]
+                var a1: Panel = [0; 16]
+                var a2: Panel = [0; 16]
+                var a3: Panel = [0; 16]
+                for j in 0..<64 {
+                    let b = panel[j]
+                    let x0: Panel = [q0[j]; 16]
+                    a0 = core.fma(b, x0, a0)
+                    let x1: Panel = [q1[j]; 16]
+                    a1 = core.fma(b, x1, a1)
+                    let x2: Panel = [q2[j]; 16]
+                    a2 = core.fma(b, x2, a2)
+                    let x3: Panel = [q3[j]; 16]
+                    a3 = core.fma(b, x3, a3)
+                }
+                simd.store(
+                    a0 * 0.125,
+                    into: inout score[0..<score.count],
+                    at: 0 * length + tile * 16
+                )
+                simd.store(
+                    a1 * 0.125,
+                    into: inout score[0..<score.count],
+                    at: 1 * length + tile * 16
+                )
+                simd.store(
+                    a2 * 0.125,
+                    into: inout score[0..<score.count],
+                    at: 2 * length + tile * 16
+                )
+                simd.store(
+                    a3 * 0.125,
+                    into: inout score[0..<score.count],
+                    at: 3 * length + tile * 16
+                )
+            }
+            let inv0 = weights(
+                inout score[0 * length..<1 * length],
+                l.token_index(start[row + 0], d.sequence, d.index_words) + window - begin,
+                row + 1 - begin
+            )
+            let inv1 = weights(
+                inout score[1 * length..<2 * length],
+                l.token_index(start[row + 1], d.sequence, d.index_words) + window - begin,
+                row + 2 - begin
+            )
+            let inv2 = weights(
+                inout score[2 * length..<3 * length],
+                l.token_index(start[row + 2], d.sequence, d.index_words) + window - begin,
+                row + 3 - begin
+            )
+            let inv3 = weights(
+                inout score[3 * length..<4 * length],
+                l.token_index(start[row + 3], d.sequence, d.index_words) + window - begin,
+                row + 4 - begin
+            )
+            let s = core.read_only(consume score)
+            for group in 0..<4 {
+                let dest = base + h * 64 + group * 16
+                var acc0: Panel = [0; 16]
+                var acc1: Panel = [0; 16]
+                var acc2: Panel = [0; 16]
+                var acc3: Panel = [0; 16]
+                for j in 0..<end - begin {
+                    let v = simd.load<f32, 16>(values, at: (begin + j) * kv + col + group * 16)
+                    let p0: Panel = [s[0 * length + j]; 16]
+                    acc0 = core.fma(v, p0, acc0)
+                    let p1: Panel = [s[1 * length + j]; 16]
+                    acc1 = core.fma(v, p1, acc1)
+                    let p2: Panel = [s[2 * length + j]; 16]
+                    acc2 = core.fma(v, p2, acc2)
+                    let p3: Panel = [s[3 * length + j]; 16]
+                    acc3 = core.fma(v, p3, acc3)
+                }
+                simd.store(acc0 * inv0, into: inout out[0..<out.count], at: dest + 0 * width)
+                simd.store(acc1 * inv1, into: inout out[0..<out.count], at: dest + 1 * width)
+                simd.store(acc2 * inv2, into: inout out[0..<out.count], at: dest + 2 * width)
+                simd.store(acc3 * inv3, into: inout out[0..<out.count], at: dest + 3 * width)
+            }
+        }
+    }
+}
+extension WorkerPool {
+    mutating func grouped(
+        _ d: l.Dispatch,
+        _ q: ReadSpan<f32>,
+        _ k: ReadSpan<f32>,
+        _ v: ReadSpan<f32>,
+        _ starts: ReadSpan<f32>,
+        _ dest: WriteSpan<f32>
+    ) -> Result<(), l.Error> {
+        let width = d.size.cols
+        let kv = width / Int(d.factor)
+        for i in 0..<d.size.rows {
+            if l.token_index(starts[i], i % d.sequence + 1, d.index_words) < 0 {
+                return .err(.bounds)
+            }
+        }
+        let count = ((d.size.rows + 15) / 16) * kv
+        let all = self.panels.mutable_span()
+        write_chunks(
+            self.pool,
+            inout all[0..<count],
+            grain: kv *
+                2,
+            reverse: false,
+            { [k, kv] (dst: WriteSpan<Panel>, offset: Int, worker: Int) -> () in
+                pack_keys(k, consume dst, offset, kv)
+                return ()
+            }
+        )
+        let storage = self.panels.span()
+        let packed = storage[0..<count]
+        write_chunks(
+            self.pool,
+            consume dest,
+            grain: width *
+                4,
+            reverse: true,
+            { [q, k, packed, v, starts, d] (out: WriteSpan<f32>, offset: Int, worker: Int) -> () in
+                if out.count < d.size.cols * 4 {
+                    attend(offset, d, q, k, v, starts, consume out)
+                } else {
+                    grouped_rows(d, q, packed, v, starts, consume out, offset)
+                }
+                return ()
+            }
+        )
+        return .ok(())
+    }
+}

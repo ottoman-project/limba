@@ -1,0 +1,104 @@
+import core
+import limba as l
+import limba_train as train
+import limba_models as models
+import limba_eval as evaluation
+import limba_text as tokens
+import limba_runtime as runtime
+import limba_cpu as cpu
+
+func pass_losses(_ passes: Int, _ weight: f32) -> Result<(f32, f32), l.Error> {
+    let c = models.Config(
+        vocabulary: 8, sequence: 6, width: 4, heads: 2, layers: 2,
+        iterations: passes, looped: true
+    )
+    var source = runtime.Packed.local(c, seed: 13)?
+    guard case .learned(let net) = source.definition.model else {
+        return .err(.invalid_binding)
+    }
+    if case .ok(_) = net.intermediate_loss(&source.definition.graph.tape, weight: 1) {
+        return .err(.invalid_data)
+    }
+    let objective = net.intermediate_loss(&source.definition.graph.tape, weight: weight)?
+    let plan = source.definition.graph.tape.plan(core.read_span([net.loss, objective]))?
+    var s = cpu.Cpu().prepare(plan)?
+    source.definition.graph.parameters.bind(&s)?
+    var batch = tokens.PackedBatch.create(sequence: 6, batch: 1)?
+    batch.segment(core.read_span([u16(1), u16(2), u16(3), u16(4)]), prompt: 1)?
+    batch.segment(core.read_span([u16(5), u16(1), u16(6)]))?
+    batch.limit_supervision(to: 3)?
+    batch.pad(to: 1)?
+    net.bind(&s, batch)?
+    s.run(.replay)?
+    let final = s.download(net.loss)?.get(0, 0)?
+    let combined = s.download(objective)?.get(0, 0)?
+    return .ok((final, combined))
+}
+
+@test func supervision_at_pass_boundaries() -> Result<(), l.Error> {
+    let (first, plain) = pass_losses(1, 0)?
+    let (second, _) = pass_losses(2, 0)?
+    let (third, combined) = pass_losses(3, 0.4)?
+    let (baseline, unchanged) = pass_losses(3, 0)?
+    assert(first == plain && third == baseline && third == unchanged)
+    let difference = combined - (0.2 * first + 0.2 * second + 0.6 * third)
+    assert(difference > -0.00001 && difference < 0.00001)
+    if case .ok(_) = pass_losses(1, 0.1) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func unified_local_runtime() -> Result<(), l.Error> {
+    let empty = core.buffer<i32>(capacity: 0)
+    let tokenizer = tokens.Bpe.from_merges(empty.span())?
+    let c = models.Config(
+        vocabulary: 258,
+        sequence: 4,
+        width: 4,
+        heads: 2,
+        layers: 1,
+        iterations: 2,
+        looped: true
+    )
+    let source = runtime.Packed.local(c, seed: 13)?
+    let state = source.definition.graph.parameters.state_dict()
+    let snapshot = runtime.LocalCheckpoint(config: c, tokenizer: tokenizer, state: state)
+    let bundle = runtime.Bundle.from_checkpoint(snapshot)?
+    let ids = bundle.tokenizer.tokenize(core.string_bytes("ab"))?
+    assert(ids.count() == 3 && ids[0] == 256 && ids[1] == 97)
+    var ready = bundle.prepare(cpu.Cpu(), rows: ids.count())?
+    let logits = ready.predict(ids)?
+    let expected = bundle.predict(cpu.Cpu(), ids)?
+    assert(logits.size.count() == 258 && expected.get(0, 3)? == logits.get(0, 3)?)
+    if case .ok(_) = ready.predict(core.array_from<i32, 1>([1])) {
+        return .err(.shape)
+    }
+    let request = models.GenerationRequest(
+        id: 7,
+        prompt: ids,
+        max_new_tokens: 2,
+        ignore_eos: true
+    )
+    let generated = bundle.generate(cpu.Cpu(), request)?
+    assert(generated.count() == 2)
+    let sequence = evaluation.Sequence(
+        ids: core.array_from<u32, 4>([256, 97, 98, 99]),
+        prompt: 0,
+        bytes: 3
+    )
+    var scorer = bundle.prepare_score(cpu.Cpu(), sequence: c.sequence)?
+    let scores = scorer.score(core.read_span([sequence]))?
+    assert(scores.candidates[0].tokens == 3 && scores.candidates[0].logp < 0)
+    let other = runtime.Bundle.from_checkpoint(snapshot, iterations: 3)?
+    let different = other.prepare(cpu.Cpu(), rows: 3)?
+    assert(
+        other.config.layers == 3 && different.definition.model.identity !=
+            ready.definition.model.identity
+    )
+    assert(different.definition.info().parameters == ready.definition.info().parameters)
+    let config = train.TrainConfig(limit: 1, optimizer: train.AdamWConfig())
+    let run = runtime.prepare_training(consume source, cpu.Cpu(), config: config, identity: 5)?
+    assert(run.snapshot()?.entries.count() == state.entries.count())
+    return .ok(())
+}

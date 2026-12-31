@@ -1,0 +1,104 @@
+import core
+
+extension Tape {
+    mutating func update_node(
+        _ op: Int,
+        _ a: Value,
+        _ b: Value,
+        _ c: Value,
+        _ d: Value,
+        factor: f32 = 1
+    ) -> Value {
+        let x = Value(
+            id: self.nodes_.count(),
+            size: a.size,
+            graph_: self.graph_,
+            watched_: false
+        )
+        self.nodes_.append(
+            Node(
+                value: x,
+                op: op,
+                a: a.id,
+                b: b.id,
+                c: c.id,
+                d: d.id,
+                arg: 0,
+                factor: factor,
+                bias: 0
+            )
+        )
+        return x
+    }
+
+    // A third correction coefficient overrides the fixed weight decay factor.
+    public mutating func adam_step(
+        _ weight: Value,
+        gradient: Value,
+        first: Value,
+        second: Value,
+        scale: Value,
+        correction: Value,
+        shrink: f32
+    ) -> Result<(Value, Value, Value), Error> {
+        if !self.owns(weight) || !self.owns(gradient) || !self.owns(first) ||
+            !self.owns(second) || !self.owns(scale) || !self.owns(correction) {
+            return .err(.foreign_value)
+        }
+        if weight.dtype != .float32 || gradient.dtype != .float32 || first.dtype != .float32 ||
+            second.dtype != .float32 || scale.dtype != .float32 || correction.dtype != .float32 {
+            return .err(.shape)
+        }
+        if weight.size != gradient.size || weight.size != first.size || weight.size !=
+            second.size || scale.size.count() != 1 || (
+                correction.size != matrix_shape(1, 2) && correction.size != matrix_shape(1, 3)
+            ) {
+            return .err(.shape)
+        }
+        let g = self.contiguous(gradient)?
+        let w = self.contiguous(weight)?
+        let fm = self.contiguous(first)?
+        let sm = self.contiguous(second)?
+        let clip = self.contiguous(scale)?
+        let step = self.contiguous(correction)?
+        let m = self.update_node(op_adam_first, fm, g, clip, clip)
+        let v = self.update_node(op_adam_second, sm, g, clip, clip)
+        let next = self.update_node(op_adam_weight, w, m, v, step, factor: shrink)
+        return .ok((next, m, v))
+    }
+}
+
+public func first_moment(_ prior: f32, _ g: f32) -> f32 {
+    return prior * 0.9 + g * 0.1
+}
+public func second_moment(_ prior: f32, _ g: f32) -> f32 {
+    return prior * 0.999 + (g * g) * 0.001
+}
+public func adam_weight(
+    _ prior: f32,
+    _ m: f32,
+    _ v: f32,
+    _ step: f32,
+    _ correction: f32,
+    _ shrink: f32
+) -> f32 {
+    let inv = 1.0 / (core.sqrt(v * correction) + 1e-8)
+    return prior * shrink + (m * inv) * step
+}
+
+// The only safe overlap is a weight replacing its gradient after the last read.
+public func can_fuse_adam(_ m: Dispatch, _ v: Dispatch, _ w: Dispatch) -> Bool {
+    if m.op != op_adam_first || v.op != op_adam_second || w.op != op_adam_weight || m.b != v.b ||
+        m.c != v.c || w.b != m.out || w.c != v.out || m.size != w.size || v.size != w.size {
+        return false
+    }
+    if m.out >= v.out || (w.out >= m.out && w.out <= v.out) {
+        return false
+    }
+    for input in [m.a, v.a, w.a, m.c, w.d] {
+        if input == m.out || input == v.out || input == w.out {
+            return false
+        }
+    }
+    return m.b != m.out && m.b != v.out
+}

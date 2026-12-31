@@ -1,0 +1,158 @@
+import core
+import math
+import limba as l
+import limba_cpu as cpu
+
+@test func packed_causal_attention() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let q = tape.input(l.matrix_shape(80, 17))?
+    let k = tape.input(q.size)?
+    let kt = tape.matrix_transpose(k)?
+    let product = tape.mm(q, kt)?
+    let scores = tape.affine(product, -0.25, 0.125)?
+    let pattern = tape.causal(scores, sequence: 5)?
+    var fused = cpu.Cpu(workers: 3).prepare(tape.plan(core.read_span([pattern]))?)?
+    var observed = cpu.Cpu().prepare(tape.plan(core.read_span([product, scores, pattern]))?)?
+    assert(fused.dispatch_count() == 1)
+    assert(observed.dispatch_count() == 3)
+    var random = l.Key(state: 601)
+    let queries = random.matrix(q.size, scale: 0.5)?
+    fused.upload(q, queries)?
+    observed.upload(q, queries)?
+    for _ in 0..<2 {
+        let keys = random.matrix(k.size, scale: 0.5)?
+        fused.upload(k, keys)?
+        observed.upload(k, keys)?
+        fused.run(.replay)?
+        observed.run(.eager)?
+        let actual = fused.download(pattern)?
+        let expected = observed.download(pattern)?
+        let captured = observed.download(scores)?
+        for i in 0..<80 {
+            let start = i - i % 5
+            var e: [f64; 5] = [0; 5]
+            var sum: f64 = 0
+            for j in start..<i + 1 {
+                var dot: f64 = 0
+                for p in 0..<17 {
+                    dot += f64(queries.get(i, p)?) * f64(keys.get(j, p)?)
+                }
+                let score = dot * (-0.25) + 0.125
+                assert(core.abs(f64(captured.get(i, j)?) - score) < 1e-6)
+                e[j - start] = math.exp(score)
+                sum += e[j - start]
+            }
+            for j in 0..<80 {
+                let v = actual.get(i, j)?
+                assert(v == expected.get(i, j)?)
+                if j < start || j > i {
+                    assert(v == 0)
+                } else {
+                    assert(core.abs(f64(v) - e[j - start] / sum) < 1e-6)
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func causal_output_reuse() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(32, 32))?
+    let a = t.affine(x, 2)?
+    let b = t.affine(x, 3)?
+    let product = t.mm(a, b)?
+    let scores = t.affine(product, 0.125)?
+    let pattern = t.causal(scores, sequence: 8)?
+    let p = t.plan(core.read_span([pattern]))?
+    assert(p.calls[2].b == p.calls[4].out)
+    var session = cpu.Cpu().prepare(p)?
+    assert(session.dispatch_count() == 5)
+    session.upload(x, l.full(x.size, 0.25)?)?
+    session.run(.replay)?
+    let y = session.download(pattern)?
+    assert(y.get(7, 0)? == 0.125 && y.get(8, 8)? == 1 && y.get(8, 0)? == 0)
+    return .ok(())
+}
+
+@test func attention_backward() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let q = t.input(l.matrix_shape(48, 17), trainable: true)?
+    let k = t.input(q.size, trainable: true)?
+    let product = t.mm(q, t.matrix_transpose(k)?)?
+    let scores = t.affine(product, 0.2)?
+    let pattern = t.causal(scores, sequence: 16)?
+    let seed = t.input(pattern.size)?
+    let grad = t.vjp(pattern, seed: seed)?
+    let dq = grad.get(q)?
+    let dk = grad.get(k)?
+    var fused = cpu.Cpu().prepare(t.plan(core.read_span([pattern, dq, dk]))?)?
+    var observed = cpu.Cpu().prepare(t.plan(core.read_span([pattern, dq, dk, product]))?)?
+    assert(fused.dispatch_count() + 2 == observed.dispatch_count())
+    var random = l.Key(state: 17)
+    for x in [q, k, seed] {
+        let values = random.matrix(x.size, scale: 0.75)?
+        fused.upload(x, values)?
+        observed.upload(x, values)?
+    }
+    fused.run(.replay)?
+    observed.run(.eager)?
+    for x in [pattern, dq, dk] {
+        let actual = fused.download(x)?.dense()
+        let reference = observed.download(x)?.dense()
+        for i in 0..<x.size.count() {
+            assert(actual[i] == reference[i])
+        }
+    }
+    return .ok(())
+}
+
+@test func padded_head_add() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(3, 2))?
+    let y = t.input(l.matrix_shape(3, 3))?
+    let left = t.pad(x, start: 0, width: 6)?
+    let right = t.pad(y, start: 3, width: 6)?
+    let combined = t.add(left, right)?
+    let middle = t.pad(y, start: 1, width: 6)?
+    let result = t.add(middle, combined)?
+    var fused = cpu.Cpu().prepare(t.plan(core.read_span([result]))?)?
+    var observed = cpu.Cpu().prepare(t.plan(core.read_span([result, left, middle, right]))?)?
+    assert(fused.dispatch_count() == 3 && observed.dispatch_count() == 5)
+    let a = l.Matrix.of(x.size, [1, 2, 3, 4, 5, 6])?
+    let b = l.Matrix.of(y.size, [7, 8, 9, 10, 11, 12, 13, 14, 15])?
+    fused.upload(x, a)?
+    fused.upload(y, b)?
+    observed.upload(x, a)?
+    observed.upload(y, b)?
+    fused.run(.replay)?
+    observed.run(.eager)?
+    let value = fused.download(result)?
+    let expected = observed.download(result)?
+    for r in 0..<3 {
+        for j in 0..<6 {
+            assert(value.get(r, j)? == expected.get(r, j)?)
+        }
+    }
+    assert(value.get(0, 1)? == 9 && value.get(2, 3)? == 28)
+    return .ok(())
+}
+
+@test func shared_attention_scores() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let q = t.input(l.matrix_shape(32, 16))?
+    let k = t.input(l.matrix_shape(16, 32))?
+    let raw = t.mm(q, k)?
+    let scaled = t.affine(raw, 0.25)?
+    let pattern = t.causal(scaled, sequence: 32)?
+    let extra = t.affine(scaled, -2)?
+    var s = cpu.Cpu().prepare(t.plan(core.read_span([pattern, extra]))?)?
+    assert(s.dispatch_count() == 4)
+    s.upload(q, l.full(q.size, 0.5)?)?
+    s.upload(k, l.full(k.size, 0.25)?)?
+    s.run(.replay)?
+    let mask = s.download(pattern)?
+    let side = s.download(extra)?
+    assert(mask.get(0, 31)? == 0 && side.get(0, 31)? == -1)
+    return .ok(())
+}

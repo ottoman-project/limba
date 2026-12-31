@@ -1,0 +1,141 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_data as data
+import limba_io as codec
+import limba_interp as inspect
+import limba_text as tokens
+
+func check_capture_size(
+    _ cfg: runtime.Metadata,
+    _ sites: inspect.SiteSelector,
+    _ rows: Int,
+    _ limit: Int
+) -> Result<inspect.CaptureSize, l.Error> {
+    if rows < 1 || rows > cfg.context {
+        return .err(.bounds)
+    }
+    if let dest = sites.receiver {
+        if dest.position >= rows {
+            io.eprint_line("Receiver position is outside a prompt of length \(rows).")
+            return .err(.bounds)
+        }
+    }
+    guard case .ok(let size) = sites.estimate(
+        rows: rows,
+        width: cfg.width,
+        heads: cfg.heads,
+        kv_heads: cfg.kv_heads,
+        limit: limit
+    ) else {
+        io.eprint_line(
+            "Capture exceeds --max-capture-mib. Reduce the selected layers, heads or sites."
+        )
+        return .err(.exhausted)
+    }
+    return .ok(size)
+}
+
+struct PromptPair {
+    let index: Int
+    let line: Int
+    let clean: core.Array<i32>
+    let corrupt: core.Array<i32>
+    let positive: Int
+    let negative: Int
+}
+
+// Tokenizing a continuation alone misses merges across the prompt boundary.
+func continuation(
+    _ tok: runtime.Tokenizer,
+    _ prefix: core.Array<u8>,
+    _ ids: core.Array<i32>,
+    _ tail: core.Array<u8>
+) -> Result<Int, l.Error> {
+    var bytes = core.copy_to_buffer(prefix)
+    codec.push(&bytes, tail.span())
+    let all = tok.tokenize(bytes.span())?
+    if all.count() != ids.count() + 1 {
+        return .err(.invalid_data)
+    }
+    for i in 0..<ids.count() {
+        if all[i] != ids[i] {
+            return .err(.invalid_data)
+        }
+    }
+    return .ok(Int(all[ids.count()]))
+}
+
+struct PairInput {
+    var clean: core.Array<u8>
+    var corrupt: core.Array<u8>
+    var positive: core.Array<u8>
+    var negative: core.Array<u8>
+
+    static func parse(_ record: data.Record) -> Result<PairInput, l.Error> {
+        let json = codec.Json.parse(record.body)?
+        return .ok(
+            PairInput(
+                clean: json.str_field("clean")?,
+                corrupt: json.str_field("corrupt")?,
+                positive: json.str_field("positive")?,
+                negative: json.str_field("negative")?
+            )
+        )
+    }
+
+    func encode(_ tok: runtime.Tokenizer, _ index: Int, _ line: Int) -> Result<PromptPair,
+        l.Error> {
+        let a = tok.tokenize(self.clean.span())?
+        let b = tok.tokenize(self.corrupt.span())?
+        if a.count() == 0 || a.count() != b.count() {
+            io.eprint_line(
+                "Pair \(index) (line \(line)) needs equal nonempty prompt lengths. Got \(a.count()) and \(b.count()) tokens."
+            )
+            return .err(.shape)
+        }
+        guard case .ok(let p) = continuation(tok, self.clean, a, self.positive),
+            case .ok(let q) = continuation(tok, self.clean, a, self.negative),
+            case .ok(let r) = continuation(tok, self.corrupt, b, self.positive),
+            case .ok(let s) = continuation(tok, self.corrupt, b, self.negative), p == r && q == s &&
+            p != q else {
+            io.eprint_line(
+                "Pair \(index) (line \(line)) needs two distinct single-token continuations that preserve both prefixes. Check leading spaces."
+            )
+            return .err(.invalid_data)
+        }
+        return .ok(
+            PromptPair(index: index, line: line, clean: a, corrupt: b, positive: p, negative: q)
+        )
+    }
+}
+
+func study_pairs(_ job: Study, _ bundle: borrowing runtime.Bundle) -> Result<core.Array<PromptPair>,
+    l.Error> uses system.Files {
+    var out = core.buffer<PromptPair>(capacity: 16)
+    if job.pairs.count() == 0 {
+        out.append(job.pair.encode(bundle.tokenizer, 0, 1)?)
+    } else {
+        if job.pair.clean.count() + job.pair.corrupt.count() + job.pair.positive.count() +
+            job.pair.negative.count() != 0 {
+            io.eprint_line("Use --pairs by itself or supply one pair directly.")
+            return .err(.invalid_data)
+        }
+        var source = data.TextSource.open(job.pairs.span(), separator: literal(""))?
+        while let row = source.next()? {
+            guard case .ok(let input) = PairInput.parse(row) else {
+                io.eprint_line(
+                    "Invalid JSONL line \(row.line). Expected clean, corrupt, positive and negative strings."
+                )
+                return .err(.invalid_data)
+            }
+            out.append(input.encode(bundle.tokenizer, out.count(), row.line)?)
+        }
+    }
+    if out.count() == 0 {
+        return .err(.invalid_data)
+    }
+    return .ok(core.freeze(consume out))
+}

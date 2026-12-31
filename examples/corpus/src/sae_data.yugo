@@ -1,0 +1,346 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_data as data
+import limba_io as codec
+import limba_hf as hf
+import limba_interp as inspect
+import limba_nn as nn
+import limba_sae as sae
+import limba_train as train
+
+func sae_adapter_id(_ hash: core.Array<u8>, _ rank: Int, _ targets: Int, _ alpha: f32)
+    -> Result<core.Array<u8>, l.Error> {
+    var out = core.copy_to_buffer(hash)
+    append_json(&out, "-\(rank)-\(targets)-\(core.bit_pattern32(alpha))")?
+    return .ok(core.freeze(consume out))
+}
+
+struct Origin {
+    let base: core.Array<u8>
+    let adapter: core.Array<u8>
+    let site: inspect.Site
+    let width: Int
+
+    static func model(
+        _ base: u64,
+        _ adapter: Optional<hf.Adapter>,
+        _ site: inspect.Site,
+        _ width: Int
+    ) -> Result<Origin, l.Error> {
+        var id = literal("")
+        if let a = adapter {
+            id = sae_adapter_id(
+                train.formatted(adapter_hash(a))?,
+                a.config.rank,
+                a.config.targets,
+                a.config.alpha
+            )?
+        }
+        return .ok(
+            Origin(base: train.formatted(base)?, adapter: id, site: site, width: width)
+        )
+    }
+
+    func matches(_ other: Origin) -> Bool {
+        return self.base == other.base && self.adapter == other.adapter && self.site ==
+            other.site && self.width == other.width
+    }
+
+    func header() -> Result<core.Buffer<u8>, l.Error> {
+        var out = core.buffer<u8>(capacity: 512)
+        codec.append(&out, "{\"version\":1,\"base\":")
+        codec.quote(&out, self.base)?
+        codec.append(&out, ",\"adapter_id\":")
+        codec.quote(&out, self.adapter)?
+        codec.append(&out, ",\"site\":")
+        codec.quote(&out, inspect.activation_key(self.site)?)?
+        append_json(&out, ",\"width\":\(self.width)")?
+        return .ok(consume out)
+    }
+
+    static func read(_ meta: codec.Json) -> Result<Origin, l.Error> {
+        let site = inspect.parse_activation_key(meta.str_field("site")?)?
+        let width = meta.int_field("width")?
+        if site.kind == .pattern || width < 1 || meta.int_field("version")? != 1 {
+            return .err(.invalid_data)
+        }
+        return .ok(
+            Origin(
+                base: meta.str_field("base")?,
+                adapter: meta.str_field("adapter_id")?,
+                site: site,
+                width: width
+            )
+        )
+    }
+}
+
+func sae_meta(_ dir: borrowing system.Directory) -> Result<codec.Json, l.Error> {
+    return codec.Json.parse(codec.load(dir, "manifest.json")?)
+}
+
+func shard_name(_ index: Int) -> Result<core.Array<u8>, l.Error> {
+    return train.formatted("shard-\(index)")
+}
+
+func sae_collect<B: l.WeightBackend>(_ backend: B, _ job: SaeOptions) -> Result<(), l.Error>
+    uses system.Files, system.Clock {
+    let bundle = runtime.load(job.model.path.span(), iterations: job.model.iterations)?
+    let site = inspect.parse_activation_key(job.site)?
+    let selector = sae_selector(site, bundle.config)?
+    var source = data.TextSource.open(job.input.span(), separator: literal(""))?
+    guard let first = source.next()? else {
+        return .err(.invalid_data)
+    }
+    var record = first
+    var ids = bundle.tokenizer.tokenize(record.body.span())?
+    let _ = check_capture_size(bundle.config, selector, ids.count(), job.limit)?
+    var graph = SweepGraph.build(
+        bundle,
+        .none,
+        job.model,
+        selector,
+        ids.count(),
+        limit: job.limit
+    )?
+    let base = graph.model.identity
+    let adapter = job.model.load_adapter(base, graph.factors)?
+    let weights = nn.FrozenWeights<B>.create(consume backend, graph.params)?
+    let width = graph.patch.bytes() / 4 / ids.count()
+    let origin = Origin.model(base, adapter, site, width)?
+    let dest = new_directory(job.model.output)?
+    var count = 0
+    var rows = 0
+    while true {
+        let length = ids.count()
+        var s = weights.prepare_for(graph.plan, graph.params)?
+        if let a = adapter {
+            graph.factors.load_state(&s, a.weights)?
+        }
+        graph.patch.bind(&s)?
+        while ids.count() == length {
+            graph.model.bind(&s, ids.span())?
+            let start = now()?
+            s.run(.replay)?
+            let cache = graph.patch.download(s)?
+            let ms = elapsed(start, now()?)
+            let dir = data.child(dest, shard_name(count)?.span(), create: true)?
+            cache.save(dir)?
+            var line = origin.header()?
+            append_json(&line, ",\"shard\":\(count),\"line\":\(record.line),\"tokens\":")?
+            token_list(&line, ids)
+            codec.append(&line, "}\n")
+            codec.save(dir, "manifest.json", core.freeze(consume line))?
+            print("shard \(count) rows \(length) capture_ms \(ms)")
+            count += 1
+            rows += length
+            guard let next = source.next()? else {
+                var meta = origin.header()?
+                append_json(&meta, ",\"shards\":\(count),\"rows\":\(rows),\"backend\":")?
+                codec.quote(&meta, job.model.device)?
+                codec.append(&meta, "}\n")
+                return codec.save(dest, "manifest.json", core.freeze(consume meta))
+            }
+            record = next
+            ids = bundle.tokenizer.tokenize(record.body.span())?
+            let _ = check_capture_size(bundle.config, selector, ids.count(), job.limit)?
+        }
+        graph = SweepGraph.build(
+            bundle,
+            .some(runtime.Weights(state: weights.state, identity: base)),
+            job.model,
+            selector,
+            ids.count(),
+            limit: job.limit
+        )?
+    }
+}
+
+struct CorpusInfo {
+    let origin: Origin
+    let shards: Int
+    let rows: Int
+    let single: Bool
+
+    static func read(_ dir: borrowing system.Directory, _ requested: core.Array<u8>)
+        -> Result<CorpusInfo, l.Error> {
+        let meta = sae_meta(dir)?
+        if meta.int_field("version")? != 1 {
+            return .err(.invalid_data)
+        }
+        if let _ = meta.optional_field("shards")? {
+            let origin = Origin.read(meta)?
+            let n = meta.int_field("shards")?
+            let rows = meta.int_field("rows")?
+            if n < 1 || rows < n || (
+                requested.count() > 0 && requested != inspect.activation_key(origin.site)?
+            ) {
+                return .err(.invalid_data)
+            }
+            return .ok(CorpusInfo(origin: origin, shards: n, rows: rows, single: false))
+        }
+        let file = codec.SafeTensors.file(dir, literal("activations.safetensors"))?
+        var key = requested
+        if key.count() == 0 {
+            if file.items.count() != 1 {
+                io.eprint_line("Choose --site KEY for an archive with multiple activations.")
+                return .err(.invalid_data)
+            }
+            key = file.items[0].name
+        }
+        let site = inspect.parse_activation_key(key)?
+        let size = file.find(key)?.size()?
+        if size.rank != 3 || size.dim(0)? != 1 || site.kind == .pattern {
+            return .err(.shape)
+        }
+        if let _ = meta.optional_field("adapter_id")? {
+            let origin = Origin.read(meta)?
+            if origin.site != site || origin.width != size.cols {
+                return .err(.checkpoint)
+            }
+            return .ok(CorpusInfo(origin: origin, shards: 1, rows: size.rows, single: true))
+        }
+        var id = literal("")
+        let a = meta.field("adapter")?
+        if a.peek() != 110 {
+            var alpha = a.field("alpha")?
+            id = sae_adapter_id(
+                a.str_field("weights")?,
+                a.int_field("rank")?,
+                a.int_field("targets")?,
+                f32(alpha.real()?)
+            )?
+        }
+        let origin = Origin(
+            base: meta.str_field("base")?,
+            adapter: id,
+            site: site,
+            width: size.cols
+        )
+        return .ok(CorpusInfo(origin: origin, shards: 1, rows: size.rows, single: true))
+    }
+}
+
+struct SaeShard {
+    let values: core.Array<f32>
+    let tokens: core.Array<Int>
+
+    static func load(
+        _ dir: borrowing system.Directory,
+        _ info: CorpusInfo,
+        _ index: Int,
+        _ limit: Int
+    ) -> Result<SaeShard, l.Error> {
+        let meta = sae_meta(dir)?
+        if !info.single && (
+            !info.origin.matches(Origin.read(meta)?) || meta.int_field("shard")? != index
+        ) {
+            return .err(.checkpoint)
+        }
+        let file = codec.SafeTensors.file(dir, literal("activations.safetensors"))?
+        let item = file.find(inspect.activation_key(info.origin.site)?)?
+        let size = item.size()?
+        if item.dtype != .f32le || size.rank != 3 || size.dim(0)? != 1 || size.cols !=
+            info.origin.width || size.count() > limit / 4 {
+            return .err(.shape)
+        }
+        var tokens = meta.field("tokens")?
+        tokens.expect(91)?
+        var ids = core.buffer<Int>(capacity: size.rows)
+        while tokens.more(93, first: ids.count() == 0)? {
+            if ids.count() >= size.rows {
+                return .err(.shape)
+            }
+            ids.append(tokens.number()?)
+        }
+        if ids.count() != size.rows {
+            return .err(.shape)
+        }
+        let values = item.values(dir)?
+        for v in values.span() {
+            if !core.is_finite(v) {
+                return .err(.invalid_data)
+            }
+        }
+        return .ok(
+            SaeShard(values: core.freeze(consume values), tokens: core.freeze(consume ids))
+        )
+    }
+}
+
+struct SaeBatch {
+    let x: l.Matrix
+    let locations: core.Array<sae.Location>
+}
+
+struct SaeStream {
+    let info: CorpusInfo
+    let batch: Int
+    let limit: Int
+    var shard: Optional<SaeShard> = .none
+    var index: Int = 0
+    var offset: Int = 0
+    var seen: Int = 0
+
+    mutating func next(_ dir: borrowing system.Directory, wrap: Bool) -> Result<SaeBatch, l.Error> {
+        let width = self.info.origin.width
+        var x = core.buffer_zeroed<f32>(count: self.batch * width)
+        var loc = core.buffer<sae.Location>(capacity: self.batch)
+        while loc.count() < self.batch {
+            if self.index == self.info.shards {
+                if self.seen != self.info.rows {
+                    return .err(.checkpoint)
+                }
+                if !wrap {
+                    break
+                }
+                self.index = 0
+                self.seen = 0
+            }
+            if case .none = self.shard {
+                if self.info.single {
+                    self.shard = .some(SaeShard.load(dir, self.info, 0, self.limit)?)
+                } else {
+                    let child = data.child(dir, shard_name(self.index)?.span(), create: false)?
+                    self.shard = .some(SaeShard.load(child, self.info, self.index, self.limit)?)
+                }
+            }
+            guard let part = self.shard else {
+                return .err(.checkpoint)
+            }
+            let n = core.min(part.tokens.count() - self.offset, self.batch - loc.count())
+            if n > self.info.rows - self.seen {
+                return .err(.checkpoint)
+            }
+            for i in 0..<n {
+                let pos = self.offset + i
+                let start = loc.count() * width
+                for j in 0..<width {
+                    x[start + j] = part.values[pos * width + j]
+                }
+                loc.append(
+                    sae.Location(shard: self.index, position: pos, token: part.tokens[pos])
+                )
+            }
+            self.offset += n
+            self.seen += n
+            if self.offset == part.tokens.count() {
+                self.shard = .none
+                self.index += 1
+                self.offset = 0
+            }
+        }
+        if self.index == self.info.shards && self.seen != self.info.rows {
+            return .err(.checkpoint)
+        }
+        return .ok(
+            SaeBatch(
+                x: l.Matrix.from(l.matrix_shape(self.batch, width), consume x)?,
+                locations: core.freeze(consume loc)
+            )
+        )
+    }
+}

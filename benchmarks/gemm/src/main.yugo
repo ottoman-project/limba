@@ -1,0 +1,99 @@
+import core
+import io
+import system
+import text
+import limba as l
+import limba_cpu as cpu
+
+func micros() -> Result<f64, l.Error> uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let t):
+            return .ok(f64(t.seconds) * 1000000.0 + f64(t.nanoseconds) * 0.001)
+        case .err(_):
+            return .err(.device)
+    }
+}
+
+func product(_ workers: Int, _ m: Int, _ k: Int, _ n: Int, left: Bool, right: Bool) -> Result<(),
+    l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let a = t.input(if left { l.matrix_shape(k, m) } else { l.matrix_shape(m, k) })?
+    let b = t.input(if right { l.matrix_shape(n, k) } else { l.matrix_shape(k, n) })?
+    let x = if left { t.matrix_transpose(a)? } else { a }
+    let y = if right { t.matrix_transpose(b)? } else { b }
+    let z = t.mm(x, y)?
+    var s = cpu.Cpu(workers: workers).prepare(t.plan(core.read_span([z]))?)?
+    var key = l.Key(state: 67)
+    let lhs = key.matrix(a.size, scale: 0.125)?
+    let rhs = key.matrix(b.size, scale: 0.125)?
+    s.upload(a, lhs)?
+    s.upload(b, rhs)?
+    for _ in 0..<8 {
+        s.run(.replay)?
+    }
+    for _ in 0..<7 {
+        let start = micros()?
+        for _ in 0..<16 {
+            s.run(.replay)?
+        }
+        let us = (micros()? - start) / 16.0
+        print("gemm \(workers) \(m) \(k) \(n) \(left) \(right) us \(us)")
+    }
+    let result = s.download(z)?
+    for r in [0, m / 2, m - 1] {
+        for c in [0, n / 2, n - 1] {
+            var expected: f64 = 0
+            for p in 0..<k {
+                let u = if left { lhs.get(p, r)? } else { lhs.get(r, p)? }
+                let v = if right { rhs.get(c, p)? } else { rhs.get(p, c)? }
+                expected += f64(u) * f64(v)
+            }
+            assert(core.abs(expected - f64(result.get(r, c)?)) < 0.00001)
+        }
+    }
+    return .ok(())
+}
+
+func measure() -> Result<(), l.Error> uses system.Clock {
+    for workers in [1, 4] {
+        product(workers, 256, 192, 192, left: false, right: false)?
+        product(workers, 256, 192, 192, left: false, right: true)?
+        product(workers, 192, 256, 192, left: true, right: false)?
+        product(workers, 256, 192, 768, left: false, right: false)?
+        product(workers, 256, 192, 768, left: false, right: true)?
+        product(workers, 256, 768, 192, left: false, right: false)?
+        product(workers, 256, 768, 192, left: false, right: true)?
+        product(workers, 192, 256, 768, left: true, right: false)?
+        product(workers, 768, 256, 192, left: true, right: false)?
+        product(workers, 48, 256, 256, left: true, right: false)?
+        product(workers, 256, 256, 48, left: true, right: false)?
+    }
+    return .ok(())
+}
+
+func command() -> Result<(), l.Error> uses system.Clock, system.Environment {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else {
+        return .err(.invalid_data)
+    }
+    if args.count() == 1 {
+        return measure()
+    }
+    if args.count() == 2 {
+        if case .ok(let flag) = text.validate(args[1].span()) {
+            if text.equal(flag, text.literal("--structured")) {
+                return structured()
+            }
+        }
+    }
+    return .err(.invalid_data)
+}
+
+func main() -> Int {
+    switch command() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            print(error)
+            return 1
+    }
+}

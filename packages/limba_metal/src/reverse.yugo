@@ -1,0 +1,539 @@
+import core
+import gpu
+import tile
+import math
+import limba as l
+
+const band_rows = 64
+
+// A band can skip only whole tiles invisible to every query in every window.
+struct ReverseBands {
+    let slot: Int
+    let length: Int
+    var first: [Int; 16] = [0; 16]
+    var short: Bool = false
+
+    static func create(_ plan: l.Plan) -> ReverseBands {
+        for d in plan.calls {
+            if d.op == l.op_group_vjp && d.index_words && d.sequence > band_rows && d.sequence <=
+                16 * band_rows {
+                return ReverseBands(slot: d.d, length: d.sequence)
+            }
+        }
+        return ReverseBands(slot: -1, length: 0)
+    }
+    mutating func bind(_ i: Int, _ input: l.Value, _ data: ReadSpan<f32>) {
+        if self.slot != i {
+            return
+        }
+        self.first = [0; 16]
+        self.short = false
+        if input.dtype != .int32 || input.size.rank != 2 || input.size.cols != self.length {
+            return
+        }
+        // The streaming reverse pass stops at the first excluded query.
+        // Prove this is safe for every key before allowing that pass.
+        var previous = 0
+        self.short = true
+        for j in 0..<data.count {
+            let row = j % self.length
+            let band = row / band_rows
+            let start = l.token_index(data[j], row + 1, true)
+            if start < 0 || (row != 0 && start < previous) || row - start >= 128 {
+                self.short = false
+            }
+            previous = start
+            let left = core.max(start, 0) / band_rows * band_rows
+            if j == band * band_rows || left < self.first[band] {
+                self.first[band] = left
+            }
+        }
+    }
+    func streaming(_ d: l.Dispatch) -> Bool {
+        return self.short && d.d == self.slot && d.sequence == self.length && d.index_words &&
+            (d.sequence > 256 || d.size.rows < 32)
+    }
+    func skip(_ d: l.Dispatch, _ base: Int) -> Int {
+        if d.d == self.slot && d.sequence == self.length && d.index_words {
+            return self.first[base / band_rows]
+        }
+        return 0
+    }
+}
+
+func reverse_space(_ d: l.Dispatch) -> Int {
+    return 2 * core.min(d.sequence, band_rows) * d.sequence * d.size.rows
+}
+@kernel
+func pack_kv(
+    _ t: gpu.ThreadInfo,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ dst: gpu.GridWrite<f32>,
+    _ rows: u32,
+    _ cols: u32,
+    _ batch: u32
+) {
+    let window = t.group_position.z
+    let col = t.group_position.y
+    let row = t.group_position.x * 32 + t.local_index.value
+    let w = if window < batch { window } else { window - batch }
+    let src = Int((w * rows + row) * cols + col)
+    dst.write(t.global_index, if window < batch { k[src] } else { v[src] })
+}
+
+@kernel(.group)
+func reverse_dots64(
+    _ group: gpu.GroupInfo,
+    _ q: tile.Matrix<f32>,
+    _ k: tile.Matrix<f32>,
+    _ dy: tile.Matrix<f32>,
+    _ out: tile.MatrixWrite<f32>,
+    _ base: Int,
+    _ height: Int,
+    _ heads: Int,
+    _ replicas: Int
+) {
+    let (r, c) = group.block_origin(64, 64, columns: out.column_count())
+    let h = r / height % heads
+    let col = h / replicas * 64
+    let skip = base + height - out.column_count()
+    let row = h / (q.column_count() / 64) * k.column_count() + base + r % height
+    var dot = tile.Block<f32, 64, 64>.zeros()
+    var p = 0
+    while p < 64 {
+        if r < heads * height {
+            dot += q.block<64, 32>(row, h % (q.column_count() / 64) * 64 + p) @ k.block<32,
+                64>(col + p, c + skip)
+        } else {
+            dot += dy.block<64, 32>(row, h % (q.column_count() / 64) * 64 + p) @ k.block<32,
+                64>(heads * 64 / replicas + col + p, c + skip)
+        }
+        p += 32
+    }
+    out.store(dot)
+}
+
+@kernel(.group)
+func reverse_dots(
+    _ group: gpu.GroupInfo,
+    _ q: tile.Matrix<f32>,
+    _ k: tile.Matrix<f32>,
+    _ dy: tile.Matrix<f32>,
+    _ out: tile.MatrixWrite<f32>,
+    _ base: Int,
+    _ height: Int,
+    _ heads: Int,
+    _ replicas: Int
+) {
+    let (r, c) = group.block_origin(32, 32, columns: out.column_count())
+    let h = r / height % heads
+    let col = h / replicas * 64
+    let skip = base + height - out.column_count()
+    let row = h / (q.column_count() / 64) * k.column_count() + base + r % height
+    var dot = tile.Block<f32, 32, 32>.zeros()
+    var p = 0
+    while p < 64 {
+        if r < heads * height {
+            dot += q.block<32, 32>(row, h % (q.column_count() / 64) * 64 + p) @ k.block<32,
+                32>(col + p, c + skip)
+        } else {
+            dot += dy.block<32, 32>(row, h % (q.column_count() / 64) * 64 + p) @ k.block<32,
+                32>(heads * 64 / replicas + col + p, c + skip)
+        }
+        p += 32
+    }
+    out.store(dot)
+}
+
+// The three gradient planes fit in 31 bits. At most 64 rows per band keep both
+// score planes and dQ within that same bound.
+@kernel
+func reverse_weights(
+    _ t: gpu.ThreadInfo,
+    _ origins: ReadSpan<f32>,
+    _ scratch: gpu.UnsafeGridWrite<f32>,
+    _ base: Int,
+    _ height: Int,
+    _ cols: Int,
+    _ plane: Int,
+    _ window: Int,
+    _ length: Int,
+    _ words: Bool
+) {
+    let lane = Int(t.local_index.value)
+    let i = Int(t.group_index.value)
+    let head = Int(t.group_index.value / u32(height))
+    let local = i - head * height
+    let skip = base + height - cols
+    let row = base + local
+    let token = Int(t.group_index.value / u32(window)) * length + row
+    let start = l.token_index(origins[token], row + 1, words)
+    let first = if start < 0 { length } else { start }
+    let offset = i * cols
+    let lo = u32(offset + lane)
+    let hi = u32(offset + cols)
+    let left = u32(offset + core.max(0, first - skip))
+    let right = u32(offset + row - skip)
+    let delta = u32(plane)
+    var peak = core.f32_from_bits(0xff800000)
+    var j = lo
+    unsafe {
+        while j < hi {
+            if j >= left && j <= right {
+                peak = core.maximum(peak, scratch.read(Int(j)) * 0.125)
+            }
+            j = j &+ 32
+        }
+        let top = gpu.subgroup_max(peak)
+        var z: f32 = 0
+        j = lo
+        while j < hi {
+            let a = if j >= left && j <= right {
+                math.exp(scratch.read(Int(j)) * 0.125 - top)
+            } else { 0 }
+            z += a
+            scratch.write(Int(j), a)
+            j = j &+ 32
+        }
+        let total = gpu.subgroup_sum(z)
+        var dot: f32 = 0
+        j = lo
+        while j < hi {
+            let p = scratch.read(Int(j)) / total
+            scratch.write(Int(j), p)
+            dot += p * scratch.read(Int(delta &+ j))
+            j = j &+ 32
+        }
+        let sum = gpu.subgroup_sum(dot)
+        j = lo
+        while j < hi {
+            let ds = scratch.read(Int(j)) * (scratch.read(Int(delta &+ j)) - sum) * 0.125
+            scratch.write(Int(delta &+ j), ds)
+            j = j &+ 32
+        }
+    }
+}
+
+func partial_space(_ d: l.Dispatch) -> Int {
+    let width = d.source.cols * (d.source.rows / d.sequence)
+    return (2 * d.sequence + core.min(d.sequence, band_rows)) * width
+}
+
+@kernel(.group)
+func query_product64(
+    _ group: gpu.GroupInfo,
+    _ score: tile.Matrix<f32>,
+    _ k: tile.Matrix<f32>,
+    _ dst: tile.MatrixWrite<f32>,
+    _ height: Int,
+    _ heads: Int,
+    _ base: Int,
+    _ replicas: Int
+) {
+    let (r, c) = group.block_origin(64, 64, columns: 64)
+    let heads_per_window = k.column_count() * replicas / 64
+    let window = r / height / heads_per_window
+    let h = r / height % heads_per_window
+    let skip = base + height - score.column_count()
+    let begin = window * (k.rows() / (heads / heads_per_window)) + skip
+    let stop = base - skip + r % height + 64
+    var total = tile.Block<f32, 64, 64>.zeros()
+    var j = 0
+    while j < stop {
+        total += score.block<64, 32>(heads * height + r, j) @ k.block<32, 64>(
+            begin + j,
+            h / replicas * 64 + c
+        )
+        j += 32
+    }
+    dst.store(total)
+}
+
+@kernel(.group)
+func query_product(
+    _ group: gpu.GroupInfo,
+    _ score: tile.Matrix<f32>,
+    _ k: tile.Matrix<f32>,
+    _ dst: tile.MatrixWrite<f32>,
+    _ height: Int,
+    _ heads: Int,
+    _ base: Int,
+    _ replicas: Int
+) {
+    let (r, c) = group.block_origin(32, 64, columns: 64)
+    let heads_per_window = k.column_count() * replicas / 64
+    let window = r / height / heads_per_window
+    let h = r / height % heads_per_window
+    let skip = base + height - score.column_count()
+    let begin = window * (k.rows() / (heads / heads_per_window)) + skip
+    let stop = base - skip + r % height + 32
+    var total = tile.Block<f32, 32, 64>.zeros()
+    var j = 0
+    while j < stop {
+        total += score.block<32, 32>(heads * height + r, j) @ k.block<32, 64>(
+            begin + j,
+            h / replicas * 64 + c
+        )
+        j += 32
+    }
+    dst.store(total)
+}
+
+@kernel(.group)
+func key_value_product64(
+    _ group: gpu.GroupInfo,
+    _ score: tile.Matrix<f32>,
+    _ q: tile.Matrix<f32>,
+    _ dy: tile.Matrix<f32>,
+    _ old: tile.Matrix<f32>,
+    _ dst: tile.MatrixWrite<f32>,
+    _ height: Int,
+    _ heads: Int,
+    _ base: Int
+) {
+    let (r, c) = group.block_origin(64, 64, columns: 64)
+    let cols = score.column_count()
+    let skip = base + height - cols
+    let h = r / cols % heads
+    let pos = r % cols
+    let per_window = q.column_count() / 64
+    let rows = q.rows() / (heads / per_window)
+    let begin = h / per_window * rows
+    var total = tile.Block<f32, 64, 64>.zeros()
+    if pos + skip < base {
+        let part = if r < heads * cols { 1 } else { 2 }
+        total = old.block<64, 64>((3 * h + part) * rows + pos + skip, c)
+    }
+    var j = 0
+    while j < height {
+        if r < heads * cols {
+            total += score.block<32, 64>((heads + h) * height + j, pos).transposed() @ q.block<32,
+                64>(begin + base + j, h % per_window * 64 + c)
+        } else {
+            total += score.block<32, 64>(h * height + j, pos).transposed() @ dy.block<32,
+                64>(begin + base + j, h % per_window * 64 + c)
+        }
+        j += 32
+    }
+    dst.store(total)
+}
+
+@kernel(.group)
+func key_value_product(
+    _ group: gpu.GroupInfo,
+    _ score: tile.Matrix<f32>,
+    _ q: tile.Matrix<f32>,
+    _ dy: tile.Matrix<f32>,
+    _ old: tile.Matrix<f32>,
+    _ dst: tile.MatrixWrite<f32>,
+    _ height: Int,
+    _ heads: Int,
+    _ base: Int
+) {
+    let (r, c) = group.block_origin(32, 32, columns: 64)
+    let cols = score.column_count()
+    let skip = base + height - cols
+    let h = r / cols % heads
+    let pos = r % cols
+    let per_window = q.column_count() / 64
+    let rows = q.rows() / (heads / per_window)
+    let begin = h / per_window * rows
+    var total = tile.Block<f32, 32, 32>.zeros()
+    if pos + skip < base {
+        let part = if r < heads * cols { 1 } else { 2 }
+        total = old.block<32, 32>((3 * h + part) * rows + pos + skip, c)
+    }
+    var j = 0
+    while j < height {
+        if r < heads * cols {
+            total += score.block<32, 32>((heads + h) * height + j, pos).transposed() @ q.block<32,
+                32>(begin + base + j, h % per_window * 64 + c)
+        } else {
+            total += score.block<32, 32>(h * height + j, pos).transposed() @ dy.block<32,
+                32>(begin + base + j, h % per_window * 64 + c)
+        }
+        j += 32
+    }
+    dst.store(total)
+}
+
+// Each key gets its first contribution in its own band, then accumulates from
+// subsequent bands in queue order.
+@kernel
+func merge_band(
+    _ t: gpu.ThreadInfo,
+    _ partial: ReadSpan<f32>,
+    _ out: gpu.UnsafeGridWrite<f32>,
+    _ base: Int,
+    _ height: Int,
+    _ width: Int,
+    _ rows: Int,
+    _ skip: Int
+) {
+    let i = Int(t.global_index.value)
+    let count = base + height - skip
+    let h = Int(t.group_position.z)
+    let row = Int(t.group_position.y) + skip
+    let dst = (h * 3 * rows + row) * 64 + i % 64
+    let dk = dst + rows * 64
+    let dv = dk + rows * 64
+    unsafe {
+        let a = partial[i]
+        let b = partial[count * width + i]
+        if row >= base {
+            out.write(dst, partial[2 * width * count + (h * height + row - base) * 64 + i % 64])
+        }
+        out.write(dk, a)
+        out.write(dv, b)
+    }
+}
+@kernel
+func collapse_heads(
+    _ t: gpu.ThreadInfo,
+    _ src: ReadSpan<f32>,
+    _ dst: gpu.GridWrite<f32>,
+    _ width: Int,
+    _ replicas: Int,
+    _ part: Int,
+    _ length: Int
+) {
+    let stride = length * 64
+    let head = Int(t.group_position.z) * (width / 64) + Int(t.group_position.x)
+    let row = Int(t.group_position.y)
+    let offset = (head * replicas * 3 + part) * stride + row * 64 + Int(t.local_index.value)
+    var x = src[offset]
+    for j in 1..<replicas {
+        x += src[offset + j * 3 * stride]
+    }
+    dst.write(t.global_index, x)
+}
+
+func reverse_group(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ dy: ReadSpan<f32>,
+    _ bands: borrowing ReverseBands,
+    _ scratch: WriteSpan<MetalBuffer>,
+    _ dest: WriteSpan<MetalBuffer>
+) {
+    let rows = d.sequence
+    let width = d.source.cols
+    let windows = d.source.rows / rows
+    let total_width = width * windows
+    let replicas = Int(d.factor)
+    let kv = width / replicas
+    let heads = total_width / 64
+    let kv_data = scratch[2].write()
+    batch.run(
+        pack_kv,
+        grid: (rows, kv, 2 * windows),
+        group: (32, 1, 1),
+        (k, v, inout kv_data[0..<2 * k.count], u32(rows), u32(kv), u32(windows))
+    )
+    // Slot 0 holds P and dS until both products finish. Slot 1 holds
+    // the two KV gradients for the prefix followed by dQ for this band.
+    var base = 0
+    while base < rows {
+        let height = core.min(rows - base, band_rows)
+        let skip = bands.skip(d, base)
+        let count = base + height - skip
+        let plane = height * heads * count
+        let large = height == 64 && (rows >= 256 || heads >= 32)
+        let tmp = scratch[0].write()
+        let packed = scratch[2].read()
+        let dots = (
+            tile.Matrix<f32>.of(q, columns: width),
+            tile.Matrix<f32>.of(packed[0..<2 *
+                    k.count], columns: rows),
+            tile.Matrix<f32>.of(dy, columns: width),
+            tile.MatrixWrite<f32>.of(inout tmp[0..<2 *
+                    plane], columns: count),
+            base,
+            height,
+            heads,
+            replicas
+        )
+        if large {
+            batch.run_groups(reverse_dots64, groups: (2 * plane / 4096, 1, 1), consume dots)
+        } else {
+            batch.run_groups(reverse_dots, groups: (2 * plane / 1024, 1, 1), consume dots)
+        }
+        batch.run(
+            reverse_weights,
+            grid: (height * heads *
+                    32, 1, 1),
+            group: (32, 1, 1),
+            (
+                starts,
+                scratch[0].write(),
+                base,
+                height,
+                count,
+                plane,
+                height * (width / 64),
+                rows,
+                d.index_words
+            )
+        )
+        let kv_count = 2 * total_width * count
+        let tmp2 = scratch[1].write()
+        let query = (
+            tile.Matrix<f32>.of(scratch[0].read(), columns: count),
+            tile.Matrix<f32>.of(k, columns: kv),
+            tile.MatrixWrite<f32>.of(
+                inout tmp2[kv_count..<kv_count + height *
+                        total_width],
+                columns: 64
+            ),
+            height,
+            heads,
+            base,
+            replicas
+        )
+        if large {
+            batch.run_groups(
+                query_product64,
+                groups: (height * heads / 64, 1, 1),
+                consume query
+            )
+        } else {
+            batch.run_groups(query_product, groups: (height * heads / 32, 1, 1), consume query)
+        }
+        let pairs = scratch[1].write()
+        let kv_grad = (
+            tile.Matrix<f32>.of(scratch[0].read(), columns: count),
+            tile.Matrix<f32>.of(q, columns: width),
+            tile.Matrix<f32>.of(dy, columns: width),
+            tile.Matrix<f32>.of(dest[0].read(), columns: 64),
+            tile.MatrixWrite<f32>.of(inout pairs[0..<kv_count], columns: 64),
+            height,
+            heads,
+            base
+        )
+        if large {
+            batch.run_groups(
+                key_value_product64,
+                groups: (count * heads / 32, 1, 1),
+                consume kv_grad
+            )
+        } else {
+            batch.run_groups(
+                key_value_product,
+                groups: (count * heads / 8, 1, 1),
+                consume kv_grad
+            )
+        }
+        batch.run(
+            merge_band,
+            grid: (64, count, heads),
+            group: (64, 1, 1),
+            (scratch[1].read(), dest[0].write(), base, height, total_width, rows, skip)
+        )
+        base += height
+    }
+}

@@ -1,0 +1,129 @@
+import core
+import limba as l
+
+func mix(_ hash: u64, _ value: u64) -> u64 {
+    return (hash ^ value) &* 1099511628211
+}
+func signature(_ c: TrainConfig, _ identity: u64, _ total: Int) -> u64 {
+    var h = mix(identity, c.seed)
+    if c.exact_tokens {
+        h = mix(h, 1)
+    }
+    h = mix(h, u64(total))
+    h = mix(h, u64(c.limit))
+    h = mix(h, if c.budget == .steps { 0 } else if c.budget == .tokens { 1 } else { 2 })
+    h = mix(h, u64(c.accumulate))
+    h = mix(h, u64(c.schedule.warmup))
+    h = mix(
+        h,
+        if c.schedule.decay == .constant { 0 } else if c.schedule.decay ==
+            .linear { 1 } else { 2 }
+    )
+    h = mix(h, u64(core.bit_pattern32(c.schedule.peak)))
+    h = mix(h, u64(core.bit_pattern32(c.schedule.minimum)))
+    h = mix(h, u64(core.bit_pattern32(c.optimizer.clip)))
+    h = mix(h, if c.optimizer.fused { 1 } else { 0 })
+    h = mix(h, u64(c.eval_every))
+    h = mix(h, u64(c.patience))
+    return mix(h, core.bit_pattern(c.min_delta))
+}
+
+const trainer_v3: u64 = 0x03524e5254424d4c
+const trainer_v2: u64 = 0x02524e5254424d4c
+const previous_trainer: u64 = 0x01524e5254424d4c
+extension Trainer {
+    func version() -> u64 {
+        return if self.names.count() > 0 { trainer_v3 } else { trainer_v2 }
+    }
+    public func save<S: l.Session>(_ session: borrowing S) -> Result<core.Array<u8>, l.Error> {
+        let s = self.committed
+        let inner = checkpoint(
+            self.code.archive,
+            session,
+            identity: self.identity,
+            cursor: s.cursor()
+        )?
+        var result = core.buffer<u8>(capacity: inner.count() + 96)
+        envelope(&result, s, self.version())
+        for b in inner {
+            result.append(b)
+        }
+        for b in self.names {
+            result.append(b)
+        }
+        let digest = checksum(result.span())
+        write_word(&result, digest, 8)
+        return .ok(core.freeze(consume result))
+    }
+
+    public mutating func resume<S: l.Session>(_ session: inout S, _ bytes: ReadSpan<u8>)
+        -> Result<(), l.Error> {
+        if bytes.count >= 8 && word(bytes, 0, 8) == previous_trainer {
+            return .err(.legacy_checkpoint_export_with_v1)
+        }
+        let end = bytes.count - 8
+        if end < 88 + 56 + self.names.count() || word(bytes, 0, 8) != self.version() ||
+            checksum(bytes[0..<end]) != word(bytes, end, 8) {
+            return .err(.checkpoint)
+        }
+        let stop = end - self.names.count()
+        if !core.bytes_equal(bytes[stop..<end], self.names.span()) {
+            return .err(.checkpoint)
+        }
+        let inner = bytes[88..<stop]
+        let s = decode_state(bytes, inner)?
+        let _ = restore(self.code.archive, &session, identity: self.identity, data: inner)?
+        self.reset_scratch(&session)?
+        self.committed = s
+        return .ok(())
+    }
+}
+
+func envelope(_ result: inout core.Buffer<u8>, _ s: TrainState, _ version: u64) {
+    write_word(&result, version, 8)
+    for n in [
+        s.microbatches,
+        s.epochs,
+        s.position,
+        s.inputs,
+        s.tokens,
+        s.best_step,
+        s.stale,
+        s.clipped
+    ] {
+        write_word(&result, u64(n), 8)
+    }
+    write_word(&result, core.bit_pattern(s.best_loss), 8)
+    write_word(&result, core.bit_pattern(s.baseline), 8)
+}
+func decode_state(_ bytes: ReadSpan<u8>, _ inner: ReadSpan<u8>) -> Result<TrainState, l.Error> {
+    for i in 1..<9 {
+        if word(bytes, 8 * i, 8) > u64(Int.max_value) {
+            return .err(.checkpoint)
+        }
+    }
+    if word(inner, 16, 8) > u64(Int.max_value) || word(inner, 24, 8) > u64(Int.max_value) {
+        return .err(.checkpoint)
+    }
+    let s = TrainState(
+        step: Int(word(inner, 16, 8)),
+        sample: Int(word(inner, 24, 8)),
+        key: word(inner, 32, 8),
+        microbatches: Int(word(bytes, 8, 8)),
+        epochs: Int(word(bytes, 16, 8)),
+        position: Int(word(bytes, 24, 8)),
+        inputs: Int(word(bytes, 32, 8)),
+        tokens: Int(word(bytes, 40, 8)),
+        best_step: Int(word(bytes, 48, 8)),
+        best_loss: core.f64_from_bits(word(bytes, 72, 8)),
+        baseline: core.f64_from_bits(word(bytes, 80, 8)),
+        stale: Int(word(bytes, 56, 8)),
+        clipped: Int(word(bytes, 64, 8))
+    )
+    if s.step > s.microbatches || s.best_step > s.step || s.stale > s.step || s.clipped > s.step ||
+        s.tokens > s.inputs || s.position > s.sample || s.epochs > s.microbatches ||
+        !core.is_finite(s.best_loss) || !core.is_finite(s.baseline) {
+        return .err(.checkpoint)
+    }
+    return .ok(s)
+}

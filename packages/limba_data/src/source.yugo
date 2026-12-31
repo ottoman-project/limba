@@ -1,0 +1,134 @@
+import core
+import text
+import system
+import limba as l
+
+public struct TextSource {
+    var file: system.File
+    var chunk: core.Buffer<u8>
+    var offset: Int = 0
+    var end: Int = 0
+    var line: Int = 1
+    let separator: core.Array<u8>
+    let json: Optional<JsonlSource>
+    public func location() -> Int {
+        return self.line
+    }
+
+    public static func open(
+        _ path: ReadSpan<u8>,
+        separator: core.Array<u8>,
+        json: Optional<JsonlSource> = .none
+    ) -> Result<TextSource, l.Error> uses system.Files {
+        if let fields = json {
+            if separator.count() != 0 || fields.body.count() == 0 || fields.prompt == fields.body {
+                return .err(.invalid_data)
+            }
+        }
+        let f = switch system.Files.open(path, mode: .read, allocator: core.system_allocator()) {
+            case .ok(let handle):
+                consume handle
+            case .err(_):
+                return .err(.invalid_data)
+        }
+        return .ok(
+            TextSource(
+                file: consume f,
+                chunk: core.buffer_zeroed<u8>(count: 65536),
+                separator: separator,
+                json: json
+            )
+        )
+    }
+
+    public mutating func next() -> Result<Optional<Record>, l.Error> {
+        var start = self.line
+        var out = core.buffer<u8>(capacity: 256)
+        var begin = 0
+        while true {
+            if self.offset == self.end {
+                self.offset = 0
+                self.end = switch self.file.read(self.chunk.mutable_span()) {
+                    case .ok(let n):
+                        n
+                    case .err(_):
+                        return .err(.invalid_data)
+                }
+            }
+            if self.end > 0 {
+                let c = self.chunk[self.offset]
+                self.offset += 1
+                if c != 10 {
+                    if out.count() >= 8388608 {
+                        return .err(.exhausted)
+                    }
+                    out.append(c)
+                    continue
+                }
+            }
+            if out.count() > begin && out[out.count() - 1] == 13 {
+                let _ = out.pop()
+            }
+            let stop = self.end == 0
+            let n = out.count()
+            if self.separator.count() > 0 {
+                let span = out.span()
+                if core.bytes_equal(span[begin..<n], self.separator.span()) {
+                    out.truncate(count: begin)
+                } else if !stop {
+                    out.append(10)
+                    begin = out.count()
+                    self.line += 1
+                    continue
+                }
+                if out.count() > 0 && out[out.count() - 1] == 10 {
+                    let _ = out.pop()
+                }
+            }
+            if !blank(out.span()) {
+                if case .err(_) = text.validate(out.span()) {
+                    return .err(.invalid_data)
+                }
+                let bytes = core.freeze(consume out)
+                let record = if let fields = self.json {
+                    fields.parse(bytes, at: start)?
+                } else {
+                    Record(
+                        line: start,
+                        prompt: copy_bytes(core.string_bytes("")),
+                        body: bytes
+                    )
+                }
+                self.line += 1
+                return .ok(.some(record))
+            }
+            if stop {
+                return .ok(.none)
+            }
+            self.line += 1
+            start = self.line
+            out.clear()
+            begin = 0
+        }
+    }
+}
+
+public struct Split {
+    public let seed: u64 = 67
+    public let validation_per_mille: Int = 0
+    public func held_out(_ record: Record) -> Bool {
+        let prefix = fingerprint(record.prompt.span(), self.seed)
+        let h = fingerprint(
+            record.body.span(),
+            (prefix ^ u64(record.prompt.count())) &* 1099511628211
+        )
+        return Int(h % 1000) < self.validation_per_mille
+    }
+}
+public func fingerprint(_ bytes: ReadSpan<u8>, _ initial: u64 = 14695981039346656037) -> u64 {
+    var hash = initial
+    for byte in bytes {
+        hash = (hash ^ u64(byte)) &* 1099511628211
+    }
+    return hash
+}

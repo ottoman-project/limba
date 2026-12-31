@@ -1,0 +1,274 @@
+import core
+import system
+import io
+import limba as l
+import limba_io as codec
+
+const chunk_size = 1048576
+public protocol ArchiveSink {
+    mutating func emit(_ data: ReadSpan<u8>) -> Result<(), l.Error>
+}
+struct DiskSink: ArchiveSink {
+    var tmp: system.TemporaryFile
+    mutating func emit(_ data: ReadSpan<u8>) -> Result<(), l.Error> {
+        return codec.write(&self.tmp.file().pointee, data)
+    }
+}
+struct Digest {
+    var outer: u64 = 14695981039346656037
+    var inner: u64 = 14695981039346656037
+    mutating func update(_ data: ReadSpan<u8>, inner: Bool = true) {
+        var a = self.outer
+        var b = self.inner
+        for x in data {
+            a = (a ^ u64(x)) &* 1099511628211
+            if inner {
+                b = (b ^ u64(x)) &* 1099511628211
+            }
+        }
+        self.outer = a
+        self.inner = b
+    }
+    mutating func flush<W: ArchiveSink>(
+        _ file: inout W,
+        _ data: inout core.Buffer<u8>,
+        inner: Bool = true
+    ) -> Result<(), l.Error> {
+        self.update(data.span(), inner: inner)
+        file.emit(data.span())?
+        data.clear()
+        return .ok(())
+    }
+}
+public struct Snapshot {
+    public let state: TrainState
+    public let checksum: u64
+}
+
+extension Trainer {
+    public func archive_bytes() -> Result<Int, l.Error> {
+        var size = 152 + self.names.count()
+        for item in self.code.archive.bindings {
+            size = plus(size, header_bytes(item.input.size))?
+            size = plus(size, 4 * item.input.size.count())?
+        }
+        return .ok(size)
+    }
+    public func stream<S: l.Session, W: ArchiveSink>(_ session: borrowing S, _ file: inout W)
+        -> Result<(), l.Error> {
+        let s = self.state()
+        var digest = Digest()
+        var bytes = core.buffer<u8>(capacity: chunk_size)
+        envelope(&bytes, s, self.version())
+        digest.flush(&file, &bytes, inner: false)?
+        for value in [
+            magic,
+            self.identity,
+            u64(s.step),
+            u64(s.sample),
+            s.key,
+            u64(self.code.archive.bindings.count())
+        ] {
+            write_word(&bytes, value, 8)
+        }
+        for b in self.code.archive.bindings {
+            let matrix = session.download(b.input)?
+            tensor_header(&bytes, matrix.size)
+            for x in matrix.dense() {
+                let bits = core.bit_pattern32(x)
+                bytes.append(u8(truncating: bits))
+                bytes.append(u8(truncating: bits >> 8))
+                bytes.append(u8(truncating: bits >> 16))
+                bytes.append(u8(bits >> 24))
+                if bytes.count() >= chunk_size {
+                    digest.flush(&file, &bytes)?
+                }
+            }
+        }
+        digest.flush(&file, &bytes)?
+        write_word(&bytes, digest.inner, 8)
+        for b in self.names {
+            bytes.append(b)
+        }
+        digest.flush(&file, &bytes, inner: false)?
+        write_word(&bytes, digest.outer, 8)
+        return file.emit(bytes.span())
+    }
+    public func latest(_ manager: borrowing CheckpointManager) -> Result<Snapshot, l.Error> {
+        let step = manager.selected_step()?
+        var file = codec.open(manager.dir, step_file(step))?
+        return self.verify(&file, step: step)
+    }
+
+    func verify(_ file: inout system.File, step: Int) -> Result<Snapshot, l.Error> {
+        let n = self.archive_bytes()?
+        if codec.length(file)? >= 8 {
+            let tag = codec.read(&file, 0, 8)?
+            if word(tag.span(), 0, 8) == previous_trainer {
+                return .err(.legacy_checkpoint_export_with_v1)
+            }
+        }
+        if codec.length(file)? != n {
+            return .err(.checkpoint)
+        }
+        var digest = Digest()
+        let prefix = codec.read(&file, 0, 88)?
+        let header = codec.read(&file, 88, 48)?
+        let h = header.span()
+        if word(prefix.span(), 0, 8) != self.version() || word(h, 0, 8) != magic ||
+            word(h, 8, 8) != self.identity || word(h, 16, 8) != u64(step) || word(h, 40, 8) !=
+            u64(self.code.archive.bindings.count()) {
+            return .err(.checkpoint)
+        }
+        let candidate = decode_state(prefix.span(), h)?
+        digest.update(prefix.span(), inner: false)
+        var pos = 88
+        while pos < n - 16 - self.names.count() {
+            let block = codec.read(
+                &file,
+                pos,
+                core.min(n - 16 - self.names.count() - pos, chunk_size)
+            )?
+            digest.update(block.span())
+            pos += block.count()
+        }
+        let hash = codec.read(&file, pos, 8)?
+        if digest.inner != word(hash.span(), 0, 8) {
+            return .err(.checkpoint)
+        }
+        digest.update(hash.span(), inner: false)
+        if self.names.count() > 0 {
+            let names = codec.read(&file, pos + 8, self.names.count())?
+            if !core.bytes_equal(names.span(), self.names.span()) {
+                return .err(.checkpoint)
+            }
+            digest.update(names.span(), inner: false)
+        }
+        let last = codec.read(&file, n - 8, 8)?
+        if digest.outer != word(last.span(), 0, 8) {
+            return .err(.checkpoint)
+        }
+        pos = 136
+        for b in self.code.archive.bindings {
+            let width = header_bytes(b.input.size)
+            let dims = codec.read(&file, pos, width)?
+            if !matches_header(dims.span(), b.input.size) {
+                return .err(.checkpoint)
+            }
+            pos += width + 4 * b.input.size.count()
+        }
+        return .ok(Snapshot(state: candidate, checksum: digest.outer))
+    }
+    public mutating func resume_file<S: l.Session>(
+        _ session: inout S,
+        _ manager: borrowing CheckpointManager,
+        best: Bool = false
+    ) -> Result<(), l.Error> {
+        let s = self.restore_file(&session, manager, best, false)?
+        self.reset_scratch(&session)?
+        self.committed = s.state
+        return .ok(())
+    }
+    public func restore_weights<S: l.Session>(
+        _ session: inout S,
+        _ manager: borrowing CheckpointManager,
+        best: Bool = false
+    ) -> Result<TrainState, l.Error> {
+        let restored = self.restore_file(&session, manager, best, true)?
+        return .ok(restored.state)
+    }
+    public func restore_weights_at<S: l.Session>(
+        _ session: inout S,
+        _ manager: borrowing CheckpointManager,
+        step: Int
+    ) -> Result<Snapshot, l.Error> {
+        if step < 1 {
+            return .err(.checkpoint)
+        }
+        return self.restore_file(&session, manager, false, true, step)
+    }
+    func restore_file<S: l.Session>(
+        _ session: inout S,
+        _ manager: borrowing CheckpointManager,
+        _ best: Bool,
+        _ weights_only: Bool,
+        _ requested: Int = 0
+    ) -> Result<Snapshot, l.Error> {
+        let step = manager.selected_step(best: best, step: requested)?
+        let name = step_file(step)
+        var file = codec.open(manager.dir, name)?
+        let s = self.verify(&file, step: step)?
+        var pos = 136
+        var weight = 0
+        for b in self.code.archive.bindings {
+            let shape = b.input.size
+            pos += header_bytes(shape)
+            let end = pos + 4 * shape.count()
+            let info = codec.TensorInfo(
+                name: name,
+                dims: shape.dimensions(),
+                dtype: .f32le,
+                file: name,
+                start: pos,
+                end: end
+            )
+            let parameter = weight < self.weights.count() && self.weights[weight].id == b.input.id
+            if parameter {
+                weight += 1
+            }
+            if parameter || !weights_only {
+                session.upload(b.input, info.matrix(manager.dir)?)?
+            }
+            pos = end
+        }
+        if weight != self.weights.count() {
+            return .err(.checkpoint)
+        }
+        return .ok(s)
+    }
+}
+extension CheckpointManager {
+    public mutating func stream<S: l.Session>(
+        _ trainer: borrowing Trainer,
+        _ session: borrowing S
+    ) -> Result<(), l.Error> uses system.Entropy {
+        let s = trainer.state()
+        let n = self.recent.count()
+        if s.step < 1 || (n > 0 && self.recent[n - 1] >= s.step) || (
+            s.best_step != self.best && s.best_step != s.step
+        ) {
+            return .err(.checkpoint)
+        }
+        let required = trainer.archive_bytes()?
+        if case .ok(let fs) = self.dir.filesystem_info() {
+            if fs.block_size > 0 && fs.blocks_available <= UInt(required) / fs.block_size + 32 {
+                print("insufficient storage for \(required) checkpoint bytes")
+                return .err(.exhausted)
+            }
+        }
+        let allocator = core.system_allocator()
+        guard case .ok(let tmp) = system.temporary_file(parent: self.dir, allocator: allocator) else {
+            return .err(.checkpoint)
+        }
+        var sink = DiskSink(tmp: consume tmp)
+        trainer.stream(session, &sink)?
+        if case .err(_) = sink.tmp.file().pointee.sync() {
+            return .err(.checkpoint)
+        }
+        if case .err(_) = sink.tmp.file().pointee.close() {
+            return .err(.checkpoint)
+        }
+        let name = step_file(s.step)
+        var verify = codec.open(self.dir, codec.copy_bytes(sink.tmp.name()))?
+        let _ = trainer.verify(&verify, step: s.step)?
+        if case .err(_) = self.dir.rename(
+            sink.tmp.name(),
+            to: name.span(),
+            allocator: allocator
+        ) {
+            return .err(.checkpoint)
+        }
+        sink.tmp.keep()
+        return self.publish_index(s)
+    }
+}

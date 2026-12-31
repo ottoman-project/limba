@@ -1,0 +1,250 @@
+import core
+import limba as l
+
+public protocol MappableModel: Model {
+    func ports() -> core.Array<l.Value>
+}
+
+public enum Target {
+    case parameters
+    case subtree(Path)
+    case value(Path, l.Value)
+}
+
+public struct NamedValues {
+    public let names: core.Array<Path>
+    public let values: core.Array<l.Value>
+}
+
+extension Parameters {
+    public func targets(_ target: Target) -> Result<NamedValues, l.Error> {
+        var names = core.buffer<Path>(capacity: 4)
+        var values = core.buffer<l.Value>(capacity: 4)
+        switch target {
+            case .value(let path, let x):
+                names.append(path)
+                values.append(x)
+            default:
+                for p in self.items() {
+                    if !p.trainable {
+                        continue
+                    }
+                    let path = Path(bytes: p.key())
+                    if case .subtree(let prefix) = target {
+                        var selected = prefix.contains(path.bytes)
+                        if !selected {
+                            if let aliases = self.aliases {
+                                for alias in aliases {
+                                    if prefix.contains(alias.path.bytes) &&
+                                        core.bytes_equal(
+                                            alias.target.bytes.span(),
+                                            path.bytes.span()
+                                        ) {
+                                        selected = true
+                                    }
+                                }
+                            }
+                        }
+                        if !selected {
+                            continue
+                        }
+                    }
+                    names.append(path)
+                    values.append(p.value)
+                }
+        }
+        if values.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        return .ok(
+            NamedValues(
+                names: core.freeze(consume names),
+                values: core.freeze(consume values)
+            )
+        )
+    }
+}
+
+public struct GradientResult {
+    public let objective: l.Matrix
+    public let gradients: core.Array<NamedTensor>
+}
+
+public struct GradientGraph<M: Model> {
+    public var definition: ModelGraph<M>
+    public let names: core.Array<Path>
+    public var retained: core.Array<l.Value>
+    public var inputs: Optional<core.Array<l.Value>> = .none
+}
+
+public struct PreparedGradient<M: Model, S: l.Session> {
+    public let gradients: GradientGraph<M>
+    public let plan: l.Plan
+    public var session: S
+    public mutating func predict(_ input: borrowing M.Input) -> Result<GradientResult, l.Error> {
+        if let ports = self.gradients.inputs {
+            self.gradients.definition.model.feed_ports(&self.session, input, ports.span())?
+        } else {
+            self.gradients.definition.model.feed(&self.session, input)?
+        }
+        self.session.run(.replay)?
+        let names = self.gradients.names
+        let retained = self.gradients.retained
+        var values = core.buffer<NamedTensor>(capacity: names.count())
+        for i in 0..<names.count() {
+            values.append(
+                NamedTensor(path: names[i], tensor: self.session.download(retained[i + 1])?)
+            )
+        }
+        return .ok(
+            GradientResult(
+                objective: self.session.download(retained[0])?,
+                gradients: core.freeze(consume values)
+            )
+        )
+    }
+}
+
+public func grad<M: TrainableModel>(_ definition: ModelGraph<M>, wrt: Target)
+    -> Result<GradientGraph<M>, l.Error> {
+    var d = consume definition
+    let targets = d.graph.parameters.targets(wrt)?
+    let loss = d.model.objective()
+    let out = d.graph.tape.symbolic_value_and_grad(loss, wrt: targets.values.span())?
+    return .ok(GradientGraph<M>(definition: consume d, names: targets.names, retained: out))
+}
+
+public func prepare_gradients<M: Model,
+    B: l.Backend>(
+        _ gradients: GradientGraph<M>,
+        _ backend: borrowing B,
+        state: Optional<ModelState> = .none,
+        max_bytes: Int = Int.max_value
+    ) -> Result<PreparedGradient<M, B.Engine>, l.Error> {
+    if gradients.definition.graph.mode != .inspection {
+        return .err(.invalid_binding)
+    }
+    let plan = gradients.definition.graph.tape.plan(gradients.retained.span())?
+    let storage = backend.storage(plan)?
+    if storage.workspace_bytes > max_bytes || storage.plan_bytes > max_bytes -
+        storage.workspace_bytes {
+        return .err(.exhausted)
+    }
+    var session = backend.prepare(plan)?
+    gradients.definition.graph.bind(&session, plan, state: state)?
+    return .ok(
+        PreparedGradient<M,
+            B.Engine>(gradients: consume gradients, plan: plan, session: consume session)
+    )
+}
+
+public func vmap<M: MappableModel>(_ gradients: GradientGraph<M>, examples: Int)
+    -> Result<GradientGraph<M>, l.Error> {
+    var d = consume gradients
+    if let _ = d.inputs {
+        return .err(.invalid_binding)
+    }
+    let ports = d.definition.model.ports()
+    var inputs = core.buffer<l.Value>(capacity: ports.count())
+    var pairs = core.buffer<l.MappedInput>(capacity: ports.count())
+    for port in ports {
+        var dims = core.buffer_from([examples])
+        for dim in port.size.dimensions() {
+            dims.append(dim)
+        }
+        let batch = d.definition.graph.tape.input(
+            l.dimensions(dims.span())?,
+            dtype: port.dtype
+        )?
+        inputs.append(batch)
+        pairs.append(l.MappedInput(source: port, batch: batch))
+    }
+    let values = d.definition.graph.tape.vmap(d.retained.span(), inputs: pairs.span())?
+    d.retained = values
+    d.inputs = .some(core.freeze(consume inputs))
+    return .ok(consume d)
+}
+
+extension Regression {
+    public func ports() -> core.Array<l.Value> {
+        return core.array_from<l.Value, 2>([self.network.input, self.targets])
+    }
+    public func feed_ports<S: l.Session>(
+        _ s: inout S,
+        _ batch: borrowing RegressionBatch,
+        _ ports: ReadSpan<l.Value>
+    ) -> Result<(), l.Error> {
+        if ports.count != 2 {
+            return .err(.invalid_binding)
+        }
+        s.upload(ports[0], batch.inputs)?
+        return s.upload(ports[1], batch.targets)
+    }
+}
+
+public struct NamedBlocks {
+    public let rows: core.Array<Path>
+    public let columns: core.Array<Path>
+    public let blocks: core.Array<l.Value>
+}
+
+extension Graph {
+    public mutating func jvp(_ output: l.Value, wrt target: Target, tangents: ReadSpan<l.Value>)
+        -> Result<l.Value, l.Error> {
+        let selected = self.parameters.targets(target)?
+        return self.tape.jvp_many(output, wrt: selected.values.span(), tangents: tangents)
+    }
+    public mutating func vjp(_ output: l.Value, wrt target: Target, seed: l.Value)
+        -> Result<NamedValues, l.Error> {
+        let selected = self.parameters.targets(target)?
+        let result = self.tape.cotangents(output, wrt: selected.values.span(), seed: seed)?
+        return .ok(NamedValues(names: selected.names, values: result))
+    }
+    public mutating func hvp(_ loss: l.Value, wrt target: Target, directions: ReadSpan<l.Value>)
+        -> Result<NamedValues, l.Error> {
+        let selected = self.parameters.targets(target)?
+        let result = self.tape.hvp_many(
+            loss,
+            wrt: selected.values.span(),
+            directions: directions
+        )?
+        return .ok(NamedValues(names: selected.names, values: result))
+    }
+    public mutating func jacobian(
+        _ output: l.Value,
+        name: Path,
+        wrt target: Target,
+        forward: Bool,
+        options: l.DenseOptions = l.DenseOptions()
+    ) -> Result<NamedBlocks, l.Error> {
+        let selected = self.parameters.targets(target)?
+        let result = self.tape.blocks(
+            output,
+            wrt: selected.values.span(),
+            kind: if forward { l.Derivative.forward_matrix } else { l.Derivative.reverse_matrix },
+            options: options
+        )?
+        return .ok(
+            NamedBlocks(
+                rows: core.array_from<Path,
+                    1>([name]),
+                columns: selected.names,
+                blocks: result
+            )
+        )
+    }
+    public mutating func hessian(
+        _ loss: l.Value,
+        wrt target: Target,
+        options: l.DenseOptions = l.DenseOptions()
+    ) -> Result<NamedBlocks, l.Error> {
+        let selected = self.parameters.targets(target)?
+        let result = self.tape.blocks(
+            loss,
+            wrt: selected.values.span(),
+            kind: .hessian,
+            options: options
+        )?
+        return .ok(NamedBlocks(rows: selected.names, columns: selected.names, blocks: result))
+    }
+}

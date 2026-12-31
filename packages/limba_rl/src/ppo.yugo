@@ -1,0 +1,109 @@
+import core
+import limba as l
+import limba_nn as nn
+
+public struct Transition {
+    public let observation: Int
+    public let reward: f32
+    public let terminated: Bool
+    public let truncated: Bool
+}
+public protocol Environment {
+    mutating func reset(_ key: inout l.Key) -> Int
+    mutating func step(_ action: Int) -> Result<Transition, l.Error>
+}
+public struct Sample {
+    public let reward: f32
+    public let value: f32
+    public let next_value: f32
+    public let terminated: Bool
+    public let truncated: Bool
+}
+
+// Time limits bootstrap the final observation. Both kinds of boundary stop
+// the advantage trace so rewards from the next episode cannot leak backward.
+public func advantages(
+    _ samples: ReadSpan<Sample>,
+    gamma: f32,
+    lambda: f32,
+    environments: Int = 1
+) -> Result<l.Matrix, l.Error> {
+    if environments < 1 || samples.count % environments != 0 || samples.count == 0 || !(
+        gamma >= 0 && gamma <= 1 && lambda >= 0 && lambda <= 1
+    ) {
+        return .err(.invalid_data)
+    }
+    var output = core.buffer_zeroed<f32>(count: samples.count)
+    var next = core.buffer_zeroed<f32>(count: environments)
+    var i = samples.count
+    while i > 0 {
+        i -= 1
+        let e = i % environments
+        let s = samples[i]
+        let bootstrap = if s.terminated { f32(0) } else { gamma * s.next_value }
+        if s.terminated || s.truncated {
+            next[e] = 0
+        }
+        next[e] = s.reward + bootstrap - s.value + gamma * lambda * next[e]
+        output[i] = next[e]
+    }
+    return l.Matrix.from(
+        l.matrix_shape(samples.count / environments, environments),
+        consume output
+    )
+}
+
+public struct Rollout {
+    public let actions: l.Value
+    public let old_logp: l.Value
+    public let advantage: l.Value
+    public let returns: l.Value
+}
+public func rollout(_ t: inout l.Tape, _ shape: l.Shape) -> Result<Rollout, l.Error> {
+    if shape.rank != 3 {
+        return .err(.shape)
+    }
+    let scalar = l.shape([shape.dim(0)?, shape.dim(1)?])?
+    let actions = t.input(scalar, dtype: .int32)?
+    let old = t.input(scalar)?
+    let advantage = t.input(scalar)?
+    let returns = t.input(scalar)?
+    return .ok(Rollout(actions: actions, old_logp: old, advantage: advantage, returns: returns))
+}
+
+public func ppo(
+    _ t: inout l.Tape,
+    logits: l.Value,
+    values: l.Value,
+    batch: Rollout,
+    clip: f32 = 0.2,
+    entropy: f32 = 0.01
+) -> Result<l.Value, l.Error> {
+    if !(clip > 0 && clip < 1 && entropy >= 0) || values.size != batch.advantage.size {
+        return .err(.invalid_data)
+    }
+    let score = nn.token_scores(&t, logits, batch.actions)?
+    let old = t.affine(batch.old_logp, -1)?
+    let change = t.add(score, old)?
+    let ratio = t.unary(l.op_exp, change)?
+    let lower = t.affine(ratio, 0, 1 - clip)?
+    let upper = t.affine(ratio, 0, 1 + clip)?
+    let shifted = t.affine(ratio, 1, clip - 1)?
+    let positive = t.unary(l.op_relu, shifted)?
+    let bounded = t.add(positive, lower)?
+    let clipped = t.binary(l.op_minimum, bounded, upper)?
+    let raw = t.mul(ratio, batch.advantage)?
+    let capped = t.mul(clipped, batch.advantage)?
+    let objective = t.binary(l.op_minimum, raw, capped)?
+    let total = t.sum(objective)?
+    let policy = t.affine(total, -1.0 / f32(values.size.count()))?
+    let value_error = nn.mse(&t, values, batch.returns)?
+    let critic = t.affine(value_error, 0.5)?
+    let logp = t.unary(l.op_log_probs, logits)?
+    let probs = t.unary(l.op_exp, logp)?
+    let neg_entropy = t.mul(probs, logp)?
+    let sum = t.sum(neg_entropy)?
+    let penalty = t.affine(sum, entropy / f32(values.size.count()))?
+    let base = t.add(policy, critic)?
+    return t.add(base, penalty)
+}

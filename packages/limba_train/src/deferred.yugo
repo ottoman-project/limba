@@ -1,0 +1,49 @@
+import core
+import limba as l
+import limba_nn as nn
+
+public struct DeferredEvaluation<B: l.Backend>: l.Session {
+    let backend: B
+    let plan: l.Plan
+    let constants: Optional<nn.StateDict>
+    var sessions: core.Buffer<B.Engine>
+    public static func create(
+        _ backend: B,
+        _ plan: l.Plan,
+        constants: Optional<nn.StateDict> = .none
+    ) -> DeferredEvaluation<B> {
+        return DeferredEvaluation<B>(
+            backend: consume backend,
+            plan: plan,
+            constants: constants,
+            sessions: core.buffer<B.Engine>(capacity: 1)
+        )
+    }
+    public mutating func upload_words(_ x: l.Value, _ matrix: l.Matrix) -> Result<(), l.Error> {
+        if self.sessions.count() == 0 {
+            var session = self.backend.prepare(self.plan)?
+            if let state = self.constants {
+                for item in state.entries {
+                    session.upload(item.value, item.initial)?
+                }
+            }
+            self.sessions.append(consume session)
+        }
+        return self.sessions[0].upload_words(x, matrix)
+    }
+    public mutating func run(_ mode: l.Mode) -> Result<(), l.Error> {
+        if self.sessions.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        return self.sessions[0].run(mode)
+    }
+    public func download_words(_ x: l.Value) -> Result<l.Matrix, l.Error> {
+        if self.sessions.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        return self.sessions[0].download_words(x)
+    }
+    public mutating func advance(_ x: l.Value, _ y: l.Value) -> Result<(), l.Error> {
+        return .err(.unsupported)
+    }
+}

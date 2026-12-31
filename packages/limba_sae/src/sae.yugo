@@ -1,0 +1,184 @@
+import core
+import limba as l
+import limba_nn as nn
+
+public struct Encoding {
+    public let features: l.Matrix
+    public let directions: l.Matrix
+    public let error: l.Matrix
+}
+
+public struct Autoencoder: nn.TrainableModel, nn.MappableModel {
+    public typealias Input = l.Matrix
+    public typealias Output = Encoding
+    public let source: l.Value
+    public func ports() -> core.Array<l.Value> {
+        return nn.single(self.source)
+    }
+    public func feed_ports<S: l.Session>(
+        _ s: inout S,
+        _ input: borrowing l.Matrix,
+        _ ports: ReadSpan<l.Value>
+    ) -> Result<(), l.Error> {
+        if ports.count != 1 {
+            return .err(.invalid_binding)
+        }
+        return s.upload(ports[0], input)
+    }
+    public func outputs() -> core.Array<l.Value> {
+        return core.array_from<l.Value, 3>([self.features, self.directions, self.error])
+    }
+    public func objective() -> l.Value {
+        return self.loss
+    }
+    public func feed<S: l.Session>(_ session: inout S, _ data: borrowing l.Matrix) -> Result<(),
+        l.Error> {
+        return session.upload(self.source, data)
+    }
+    public func read<S: l.Session>(_ session: borrowing S) -> Result<Encoding, l.Error> {
+        return .ok(
+            Encoding(
+                features: session.download(self.features)?,
+                directions: session.download(self.directions)?,
+                error: session.download(self.error)?
+            )
+        )
+    }
+    public let features: l.Value
+    public let directions: l.Value
+    public let reconstruction: l.Value
+    public let error: l.Value
+    public let loss: l.Value
+}
+
+// Normalize the dictionary inside the graph so rescaling decoder rows cannot
+// circumvent the L1 penalty. Gradients flow through the normalization.
+public func build(
+    _ tape: inout l.Tape,
+    _ p: inout nn.Parameters,
+    _ source: l.Value,
+    features: Int,
+    penalty: f32
+) -> Result<Autoencoder, l.Error> {
+    return autoencoder(&tape, &p, source, features, penalty)
+}
+
+public struct Dictionary: nn.ModelSpec {
+    public typealias Body = Autoencoder
+    public let shape: l.Shape
+    public let features: Int
+    public let penalty: f32
+    public func build(_ graph: inout nn.Graph) -> Result<Autoencoder, l.Error> {
+        let source = graph.tape.input(self.shape)?
+        return autoencoder(&graph.tape, &graph.parameters, source, self.features, self.penalty)
+    }
+}
+
+func autoencoder(
+    _ tape: inout l.Tape,
+    _ p: inout nn.Parameters,
+    _ source: l.Value,
+    _ features: Int,
+    _ penalty: f32
+) -> Result<Autoencoder, l.Error> {
+    if features <= 0 || penalty < 0 || !core.is_finite(penalty) {
+        return .err(.invalid_data)
+    }
+    let data = tape.unary(l.op_detach, source)?
+    let hidden = nn.linear(&tape, &p, data, 0, "encoder", "bias", features)?
+    let code = tape.unary(l.op_relu, hidden)?
+    let raw = p.weight(
+        &tape,
+        0,
+        "dictionary",
+        l.matrix_shape(features, source.size.cols),
+        scale: 0.25
+    )?
+    let squares = tape.mul(raw, raw)?
+    let norms = tape.sum_cols(squares)?
+    let safe = tape.affine(norms, 1, 1e-12)?
+    let inverse = tape.unary(l.op_rsqrt, safe)?
+    let directions = tape.mul(raw, inverse)?
+    let reconstruction = tape.matmul(code, directions)?
+    let error = nn.mse(&tape, reconstruction, data)?
+    let l1 = tape.sum(code)?
+    let cost = tape.affine(l1, penalty / f32(data.size.rows))?
+    let loss = tape.add(error, cost)?
+    return .ok(
+        Autoencoder(
+            source: source,
+            features: code,
+            directions: directions,
+            reconstruction: reconstruction,
+            error: error,
+            loss: loss
+        )
+    )
+}
+
+public struct Statistics {
+    public let active_per_row: f64
+    public let dead: Int
+    public let fires: core.Array<Int>
+}
+public func statistics(_ codes: l.Matrix) -> Statistics {
+    let values = codes.dense()
+    var counts = core.buffer_zeroed<Int>(count: codes.size.cols)
+    var active = 0
+    for i in 0..<values.count() {
+        if values[i] > 0 {
+            counts[i % codes.size.cols] += 1
+            active += 1
+        }
+    }
+    var dead = 0
+    for n in counts {
+        if n == 0 {
+            dead += 1
+        }
+    }
+    return Statistics(
+        active_per_row: f64(active) /
+            f64(codes.size.rows),
+        dead: dead,
+        fires: core.freeze(consume counts)
+    )
+}
+
+public func intervene(
+    _ source: l.Matrix,
+    _ codes: l.Matrix,
+    _ dictionary: l.Matrix,
+    feature: Int,
+    scale: f32,
+    add: f32 = 0,
+    position: Int = -1
+) -> Result<l.Matrix, l.Error> {
+    if feature < 0 || feature >= codes.size.cols || codes.size.cols != dictionary.size.rows ||
+        codes.size.rows != source.size.rows || dictionary.size.cols != source.size.cols {
+        return .err(.shape)
+    }
+    if position < -1 || position >= source.size.rows || !core.is_finite(scale) ||
+        !core.is_finite(add) {
+        return .err(.invalid_data)
+    }
+    let x = source.dense()
+    let z = codes.dense()
+    let w = dictionary.dense()
+    var y = core.copy_to_buffer(x)
+    let start = if position < 0 { 0 } else { position }
+    let end = if position < 0 { source.size.rows } else { position + 1 }
+    for r in start..<end {
+        let delta = (scale - 1) * z[r * codes.size.cols + feature] + add
+        if delta == 0 {
+            continue
+        }
+        for j in 0..<source.size.cols {
+            y[r * source.size.cols + j] += delta * w[feature * source.size.cols + j]
+            if !core.is_finite(y[r * source.size.cols + j]) {
+                return .err(.invalid_data)
+            }
+        }
+    }
+    return l.Matrix.from(source.size, consume y)
+}

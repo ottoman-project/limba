@@ -1,0 +1,187 @@
+import core
+import system
+import limba as l
+import limba_io as codec
+import limba_train as train
+import limba_text as tokens
+import limba_models as models
+import limba_nn as nn
+
+func parameter_name(_ p: nn.Parameter, _ layers: Int) -> core.Array<u8> {
+    var name = core.buffer<u8>(capacity: 48)
+    if p.layer >= 0 && p.layer < layers {
+        codec.append(&name, "layers.")
+        codec.decimal(&name, p.layer)
+        name.append(46)
+    }
+    codec.append(&name, p.name)
+    return core.freeze(consume name)
+}
+
+public func bpe_identity(_ tokenizer: tokens.Bpe) -> u64 {
+    var hash: u64 = 14695981039346656037
+    for id in tokenizer.merges {
+        hash = (hash ^ u64(id)) &* 1099511628211
+    }
+    if tokenizer.rules.split != 0 || tokenizer.rules.normalization != 0 ||
+        tokenizer.specials.count() != 0 {
+        for n in [
+            tokenizer.rules.split,
+            tokenizer.rules.normalization,
+            tokenizer.specials.count()
+        ] {
+            hash = (hash ^ u64(n)) &* 1099511628211
+        }
+        for name in tokenizer.specials {
+            hash = fingerprint(name.span(), hash ^ u64(name.count()))
+        }
+    }
+    return hash
+}
+
+public func model_identity(_ c: models.Config, _ tok: tokens.Bpe, _ state: nn.StateDict) -> u64 {
+    var hash = bpe_identity(tok)
+    for n in [c.vocabulary, c.sequence, c.width, c.heads, c.layers] {
+        hash = (hash ^ u64(n)) &* 1099511628211
+    }
+    if c.shared() || c.dropout > 0 {
+        hash = (hash ^ u64(c.iterations)) &* 1099511628211
+        hash = (hash ^ u64(core.bit_pattern32(c.dropout))) &* 1099511628211
+        hash = (hash ^ (if c.shared() { u64(1) } else { u64(0) })) &* 1099511628211
+    }
+    for p in state.entries {
+        hash = fingerprint(parameter_name(p, c.layers).span(), hash)
+        for v in p.initial.dense() {
+            hash = (hash ^ u64(core.bit_pattern32(v))) &* 1099511628211
+        }
+    }
+    return hash
+}
+
+public struct LocalBundle {
+    public let config: models.Config
+    public let tokenizer: tokens.Bpe
+    let expected: core.Array<u8>
+
+    public static func detect(_ dir: borrowing system.Directory, batch: Int = 1)
+        -> Result<Optional<LocalBundle>, l.Error> {
+        let json = codec.Json.parse(codec.load(dir, "config.json")?)?
+        guard var kind = json.optional_field("model_type")? else {
+            return .ok(.none)
+        }
+        if !codec.same(kind.string()?, "limba_decoder") {
+            return .ok(.none)
+        }
+        let version = json.int_field("version")?
+        var iterations = 1
+        var looped = false
+        var dropout: f32 = 0
+        if version == 2 {
+            let name = json.str_field("architecture")?
+            looped = codec.same(name, "looped-transformer")
+            if !looped && !codec.same(name, "transformer") {
+                return .err(.invalid_data)
+            }
+            iterations = json.int_field("iterations")?
+            var prob = json.field("dropout")?
+            dropout = f32(prob.real()?)
+            if (!looped && iterations != 1) || (!looped && dropout == 0) {
+                return .err(.invalid_data)
+            }
+        } else if version != 1 {
+            return .err(.invalid_data)
+        }
+        let c = models.Config(
+            vocabulary: json.int_field("vocabulary")?,
+            sequence: json.int_field("sequence")?,
+            width: json.int_field("width")?,
+            heads: json.int_field("heads")?,
+            layers: json.int_field("layers")?,
+            batch: batch,
+            iterations: iterations,
+            looped: looped,
+            dropout: dropout
+        )
+        if !c.valid() || c.depth() > 4096 || c.width > 4096 || c.layers > 128 ||
+            c.sequence > 4096 || batch > 4096 / c.sequence {
+            return .err(.shape)
+        }
+        let tok = load_tokenizer(dir)?
+        if c.vocabulary != tok.vocabulary() + 2 || json.int_field("bos")? != c.vocabulary - 2 ||
+            json.int_field("eos")? != c.vocabulary - 1 || json.str_field("tokenizer_id")? !=
+            train.formatted(bpe_identity(tok))? {
+            return .err(.invalid_data)
+        }
+        return .ok(
+            .some(
+                LocalBundle(config: c, tokenizer: tok, expected: json.str_field("model_id")?)
+            )
+        )
+    }
+
+    public func load(_ dir: borrowing system.Directory, _ params: borrowing nn.Parameters)
+        -> Result<(nn.StateDict, u64), l.Error> {
+        let file = codec.SafeTensors.file(dir, codec.bytes("model.safetensors"))?
+        if file.items.count() != params.items().count {
+            return .err(.invalid_binding)
+        }
+        var entries = core.buffer<nn.Parameter>(capacity: file.items.count())
+        for p in params.items() {
+            let item = file.find(parameter_name(p, self.config.layers))?
+            if item.dtype != .f32le || item.size()? != p.value.size {
+                return .err(.shape)
+            }
+            entries.append(
+                nn.Parameter(
+                    layer: p.layer,
+                    name: p.name,
+                    value: p.value,
+                    initial: item.matrix(dir)?,
+                    path: p.path,
+                    role: p.role,
+                    trainable: p.trainable
+                )
+            )
+        }
+        let state = nn.StateDict(entries: core.freeze(consume entries), aliases: params.aliases)
+        let hash = model_identity(self.config, self.tokenizer, state)
+        if train.formatted(hash)? != self.expected {
+            return .err(.checkpoint)
+        }
+        return .ok((state, hash))
+    }
+
+    public static func export(
+        _ dir: borrowing system.Directory,
+        _ c: models.Config,
+        _ tok: tokens.Bpe,
+        _ state: nn.StateDict
+    ) -> Result<(), l.Error> uses system.Entropy {
+        if !c.valid() || c.vocabulary != tok.vocabulary() + 2 {
+            return .err(.shape)
+        }
+        var header = codec.Header.start()
+        for p in state.entries {
+            header.add(parameter_name(p, c.layers), p.initial.size)?
+        }
+        var file = codec.create(dir, codec.bytes("model.safetensors"))?
+        header.write_to(&file)?
+        for p in state.entries {
+            let values = p.initial.dense()
+            codec.write_f32(&file, values.span())?
+        }
+        if case .err(_) = file.close() {
+            return .err(.checkpoint)
+        }
+        let _ = save_tokenizer(dir, tok)?
+        let hash = model_identity(c, tok, state)
+        let version = if c.shared() || c.dropout > 0 { 2 } else { 1 }
+        let architecture: StaticString = if c.shared() {
+            "looped-transformer"
+        } else { "transformer" }
+        let json = train.formatted(
+            "{\"model_type\":\"limba_decoder\",\"version\":\(version),\"architecture\":\"\(architecture)\",\"iterations\":\(c.iterations),\"dropout\":\(c.dropout),\"vocabulary\":\(c.vocabulary),\"sequence\":\(c.sequence),\"width\":\(c.width),\"heads\":\(c.heads),\"layers\":\(c.layers),\"bos\":\(c.vocabulary-2),\"eos\":\(c.vocabulary-1),\"tokenizer_id\":\"\(bpe_identity(tok))\",\"model_id\":\"\(hash)\"}\n"
+        )?
+        return train.save(dir, name: core.string_bytes("config.json"), bytes: json.span())
+    }
+}

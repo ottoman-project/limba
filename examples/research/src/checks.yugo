@@ -1,0 +1,486 @@
+import limba_interp as inspect
+import core
+import system
+import limba as l
+import limba_nn as nn
+import limba_models as models
+import limba_cpu as cpu
+import limba_train as train
+
+func close(_ actual: l.Matrix, _ expected: ReadSpan<f32>) {
+    let dense = actual.dense()
+    assert(dense.count() == expected.count)
+    for i in 0..<expected.count {
+        let diff = dense[i] - expected[i]
+        assert(diff < 0.00001 && diff > -0.00001)
+    }
+}
+
+@test func cell_reference() -> Result<(), l.Error> {
+    for gates in [1, 3, 4] {
+        var p = nn.Registry.create(seed: 1)
+        let path = nn.Path.root("cell")
+        let weights: nn.CellWeights
+        if gates == 1 {
+            weights = nn.RNNCell.create(&p, path, input: 2, hidden: 2)?.weights
+        } else if gates == 3 {
+            weights = nn.GRUCell.create(&p, path, input: 2, hidden: 2)?.weights
+        } else {
+            weights = nn.LSTMCell.create(&p, path, input: 2, hidden: 2)?.weights
+        }
+        var g = nn.Graph.create(p)?
+        let x = g.tape.input(l.matrix_shape(1, 2), trainable: true)?
+        let h = weights.initial(&g, batch: 1)?
+        let out: l.Value
+        if gates == 1 {
+            out = nn.RNNCell(weights: weights).forward(&g, x, h)?
+        } else if gates == 3 {
+            out = nn.GRUCell(weights: weights).forward(&g, x, h)?
+        } else {
+            out = nn.LSTMCell(weights: weights).forward(&g, x, nn.LSTMState(hidden: h, cell: h))?.hidden
+        }
+        let sum = g.tape.sum(out)?
+        let dx = g.tape.backward(sum)?.get(x)?
+        var s = cpu.Cpu().prepare(g.tape.plan(core.read_span([out, dx]))?)?
+        s.upload(x, l.Matrix.of(x.size, [0.3, -0.7])?)?
+        s.upload(h, l.Matrix.of(h.size, [0.1, -0.2])?)?
+        let params = g.parameters.items()
+        for i in 0..<params.count {
+            let w = params[i].value
+            var data = core.buffer<f32>(capacity: w.size.count())
+            for j in 0..<w.size.count() {
+                data.append(f32(j % 7 - 3 + i) / 10)
+            }
+            s.upload(w, l.Matrix.from(w.size, consume data)?)?
+        }
+        s.run(.replay)?
+        let y = s.download(out)?
+        let d = s.download(dx)?
+        if gates == 1 {
+            close(y, core.read_span([f32(-0.24491866), -0.09966799]))
+            close(d, core.read_span([f32(-0.48001771), -0.09400148]))
+        } else if gates == 3 {
+            close(y, core.read_span([f32(0.20585485), 0.06953262]))
+            close(d, core.read_span([f32(0.08392529), 0.05720765]))
+        } else {
+            close(y, core.read_span([f32(0.19064354), 0.06815057]))
+            close(d, core.read_span([f32(0.02445556), 0.06308307]))
+        }
+    }
+    return .ok(())
+}
+
+@test func grouped_cross_reference() -> Result<(), l.Error> {
+    var p = nn.Registry.create(seed: 1)
+    let attn = models.MultiHeadAttention.create(
+        &p,
+        nn.Path.root("attn"),
+        width: 2,
+        heads: 2,
+        kv_heads: 1,
+        bias: false
+    )?
+    var g = nn.Graph.create(p)?
+    let x = g.tape.input(l.shape([1, 2, 2])?, trainable: true)?
+    let mem = g.tape.input(l.shape([1, 3, 2])?, trainable: true)?
+    let visible = g.tape.input(l.shape([1, 1, 3])?, dtype: .boolean)?
+    let out = attn.cross(&g, x, mem, .allowed(visible))?
+    let sum = g.tape.sum(out)?
+    let grad = g.tape.backward(sum)?
+    let dx = grad.get(x)?
+    let dm = grad.get(mem)?
+    var s = cpu.Cpu().prepare(g.tape.plan(core.read_span([out, dx, dm]))?)?
+    let identity = l.Matrix.of(l.matrix_shape(2, 2), [1, 0, 0, 1])?
+    s.upload(g.value(attn.query.weight)?, identity)?
+    s.upload(g.value(attn.output.weight)?, identity)?
+    s.upload(g.value(attn.key.weight)?, l.Matrix.of(l.matrix_shape(2, 1), [1, 0])?)?
+    s.upload(g.value(attn.value.weight)?, l.Matrix.of(l.matrix_shape(2, 1), [0, 1])?)?
+    s.upload(x, l.Matrix.of(x.size, [0.2, -0.6, 0.3, 0.5])?)?
+    s.upload(mem, l.Matrix.of(mem.size, [1, 2, 3, 4, 5, 6])?)?
+    s.upload_mask(visible, l.Mask.of(visible.size, [true, true, false])?)?
+    s.run(.replay)?
+    close(
+        s.download(out)?,
+        core.read_span([f32(3.19737532), 2.46295043, 3.29131261, 3.46211716])
+    )
+    close(
+        s.download(dx)?,
+        core.read_span([f32(0.96104298), 0.71157776, 0.91513696, 0.78644773])
+    )
+    close(
+        s.download(dm)?,
+        core.read_span([f32(-0.21651345), 1.79312224, 0.21651345, 2.20687776, 0, 0])
+    )
+    return .ok(())
+}
+
+@test func dropout_streams() -> Result<(), l.Error> {
+    let p = nn.Registry.create(seed: 0)
+    var g = nn.Graph.create(p)?
+    let x = g.tape.input(l.matrix_shape(2, 32), trainable: true)?
+    let a = g.dropout(x, probability: 0.5)?
+    let b = g.dropout(x, probability: 0.5)?
+    let loss = g.tape.sum(a)?
+    let dx = g.tape.backward(loss)?.get(x)?
+    var session = cpu.Cpu().prepare(g.tape.plan(core.read_span([a, b, dx]))?)?
+    session.upload(x, l.full(x.size, 1)?)?
+    var original = l.full(x.size, 1)?
+    for n in [0, 1, 0, 2] {
+        nn.bind_random(
+            &session,
+            g.parameters.random_input,
+            seed: 17,
+            microbatch: n,
+            training: n != 2
+        )?
+        session.run(.replay)?
+        let output = session.download(a)?
+        let values = output.dense()
+        close(session.download(dx)?, values.span())
+        var different = false
+        let other = session.download(b)?.dense()
+        let prev = original.dense()
+        var changed = false
+        for i in 0..<values.count() {
+            if n == 2 {
+                assert(values[i] == 1)
+            } else {
+                assert(values[i] == 0 || values[i] == 2)
+            }
+            different = different || values[i] != other[i]
+            changed = changed || values[i] != prev[i]
+        }
+        assert(different == (n != 2))
+        if n == 0 {
+            if prev[0] != 1 {
+                assert(!changed)
+            }
+            original = output
+        } else {
+            assert(changed)
+        }
+    }
+    var inference = nn.Graph.create(p, mode: .inference)?
+    let y = inference.tape.input(x.size)?
+    assert(inference.dropout(y, probability: 0.7)?.id == y.id)
+    if case .ok(_) = inference.dropout(y, probability: 1) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func shared_gradients() -> Result<(), l.Error> {
+    var p = nn.Registry.create(seed: 3)
+    let one = nn.Linear.create(
+        &p,
+        nn.Path.root("shared"),
+        2,
+        2,
+        bias: false,
+        initializer: .ones
+    )?
+    let two = nn.Linear.create(
+        &p,
+        nn.Path.root("independent"),
+        2,
+        2,
+        bias: false,
+        initializer: .ones
+    )?
+    if case .ok(_) = p.alias(nn.Path.root("shared.weight"), one.weight) {
+        return .err(.duplicate)
+    }
+    var g = nn.Graph.create(p)?
+    let other = nn.Registry.create(seed: 3)
+    let foreign = nn.Graph.create(other)?
+    if case .ok(_) = foreign.value(one.weight) {
+        return .err(.invalid_binding)
+    }
+    let x = g.tape.input(l.matrix_shape(1, 2))?
+    let y = one.forward(&g, x)?
+    let tied = one.forward(&g, y)?
+    let separate = two.forward(&g, y)?
+    let a = g.value(one.weight)?
+    let b = g.value(two.weight)?
+    let loss1 = g.tape.sum(tied)?
+    let loss2 = g.tape.sum(separate)?
+    let all = g.tape.backward(loss1)?.get(a)?
+    let pair = g.tape.backward(loss2)?
+    let left = pair.get(a)?
+    let right = pair.get(b)?
+    var s = cpu.Cpu().prepare(g.tape.plan(core.read_span([all, left, right]))?)?
+    g.parameters.bind(&s)?
+    s.upload(x, l.Matrix.of(x.size, [2, 3])?)?
+    s.run(.replay)?
+    let total = s.download(all)?.dense()
+    let first = s.download(left)?.dense()
+    let second = s.download(right)?.dense()
+    for i in 0..<4 {
+        assert(total[i] == first[i] + second[i])
+    }
+    return .ok(())
+}
+
+struct ConstantTask: train.TrainTask {
+    mutating func next(key: inout u64) -> Result<train.BatchInfo, l.Error> {
+        return .ok(train.BatchInfo(examples: 1, weight: 1, end_epoch: true))
+    }
+    func bind<S: l.Session>(_ session: inout S) -> Result<(), l.Error> {
+        return .ok(())
+    }
+}
+
+func named_step(reverse: Bool, rename: Bool, archive: Optional<core.Array<u8>>)
+    -> Result<core.Array<u8>, l.Error> uses system.Clock {
+    var p = nn.Registry.create(seed: 42)
+    let root = nn.Path.root("test")
+    let size = l.matrix_shape(1, 2)
+    let a: nn.ParameterRef
+    let b: nn.ParameterRef
+    if reverse {
+        b = p.parameter(root.child("b"), size, initializer: .ones)?
+        a = p.parameter(root.child("a"), size, initializer: .zeros)?
+    } else {
+        a = p.parameter(root.child("a"), size, initializer: .zeros)?
+        b = p.parameter(root.child("b"), size, initializer: .ones)?
+    }
+    let fixed = p.parameter(root.child("fixed"), size, initializer: .ones, role: .buffer)?
+    let _ = p.alias(root.child("tied"), if rename { a } else { b })?
+    assert(p.count() == 6 && p.count(trainable_only: true) == 4)
+    var g = nn.Graph.create(p)?
+    let x = g.value(a)?
+    let y = g.value(b)?
+    let z = g.value(fixed)?
+    let diff = g.tape.affine(y, -2)?
+    let sum = g.tape.add(x, diff)?
+    let output = g.tape.add(sum, z)?
+    let loss = g.tape.sum(output)?
+    let rule = train.Selector.parameter(b).assign(g, train.Group(multiplier: 0.5))?
+    assert(train.Selector.role(.buffer).assign(g, train.Group(frozen: true))?.count() == 1)
+    assert(train.Selector.path(root).assign(g, train.Group())?.count() == 3)
+    let opt = train.AdamWConfig(groups: .some(rule))
+    let config = train.TrainConfig(limit: 2, optimizer: opt)
+    var trainer = train.Trainer.create(&g.tape, g.parameters, loss, config: config, identity: 123)?
+    var session = cpu.Cpu().prepare(trainer.plan())?
+    trainer.initialize(&session, g.parameters)?
+    if let state = archive {
+        trainer.resume(&session, state.span())?
+    }
+    var task = ConstantTask()
+    let _ = trainer.train_step(&session, &task)?
+    assert(session.download(z)?.get(0, 0)? == 1)
+    return trainer.save(session)
+}
+
+@test func checkpoint_names() -> Result<(), l.Error> {
+    let saved = named_step(reverse: false, rename: false, archive: .none)?
+    let a = named_step(reverse: false, rename: false, archive: .some(saved))?
+    let b = named_step(reverse: true, rename: false, archive: .some(saved))?
+    assert(a == b)
+    if case .ok(_) = named_step(reverse: true, rename: true, archive: .some(saved)) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func temporal_mask_and_detach() -> Result<(), l.Error> {
+    var p = nn.Registry.create(seed: 20)
+    let cell = nn.GRUCell.create(&p, nn.Path.root("cell"), input: 2, hidden: 2)?
+    var g = nn.Graph.create(p)?
+    let prior = g.tape.input(l.matrix_shape(2, 2), trainable: true)?
+    let x = g.tape.input(prior.size, trainable: true)?
+    let mask = g.tape.input(l.matrix_shape(2, 1), dtype: .boolean)?
+    let step = nn.StateControl(valid: .some(mask), detach: true)
+    let h = cell.forward(&g, x, prior, control: .some(step))?
+    let loss = g.tape.sum(h)?
+    let gradients = g.tape.backward(loss)?
+    if case .ok(_) = gradients.get(prior) {
+        return .err(.invalid_binding)
+    }
+    let dx = gradients.get(x)?
+    var s = cpu.Cpu().prepare(g.tape.plan(core.read_span([h, dx]))?)?
+    g.parameters.bind(&s)?
+    s.upload(prior, l.full(prior.size, 1)?)?
+    s.upload(x, l.full(x.size, 0.1)?)?
+    s.upload_mask(mask, l.Mask.of(mask.size, [true, false])?)?
+    s.run(.replay)?
+    let result = s.download(h)?
+    assert(result.get(0, 0)? != 1 && result.get(1, 0)? == 1)
+    assert(s.download(dx)?.get(1, 0)? == 0)
+    return .ok(())
+}
+
+@test func patch_one_iteration() -> Result<(), l.Error> {
+    var p = nn.Registry.create(seed: 71)
+    let model = models.LocalTransformer.create(
+        &p,
+        models.Config(vocabulary: 8, sequence: 2, width: 4, heads: 2, layers: 1, iterations: 3)
+    )?
+    var g = nn.Graph.create(p, mode: .inspection)?
+    var patch = inspect.Selection(
+        target: inspect.Site(layer: 1, kind: .attention),
+        limit: 256,
+        action: .ablate
+    )
+    let d = model.forward(&g, &patch, packed: false)?
+    guard let mask = patch.mask else {
+        return .err(.invalid_binding)
+    }
+    let first = d.block_outputs[0]
+    let ids = l.Indices.of(d.input.size, [1, 2])?
+    let pos = l.Indices.of(d.positions.size, [0, 1])?
+    let early = g.tape.plan(core.read_span([first]))?
+    var probe = cpu.Cpu().prepare(early)?
+    g.bind(&probe, early)?
+    probe.upload_indices(d.input, ids)?
+    probe.upload_indices(d.positions, pos)?
+    probe.run(.replay)?
+    let before = probe.download(first)?.dense()
+    let full = g.tape.plan(core.read_span([first, d.logits]))?
+    var session = cpu.Cpu().prepare(full)?
+    g.bind(&session, full)?
+    session.upload_indices(d.input, ids)?
+    session.upload_indices(d.positions, pos)?
+    session.upload_mask(
+        mask,
+        l.Mask.from(mask.size, core.buffer_repeating(false, count: mask.size.count()))?
+    )?
+    session.run(.replay)?
+    let baseline = session.download(d.logits)?
+    session.upload_mask(mask, inspect.position_mask(mask.size, row: 1)?)?
+    session.run(.replay)?
+    close(session.download(first)?, before.span())
+    let edited = session.download(d.logits)?
+    assert(
+        edited.get(0, 0)? == baseline.get(0, 0)? && edited.get(1, 0)? != baseline.get(1, 0)?
+    )
+    return .ok(())
+}
+
+@test func cache_per_invocation() -> Result<(), l.Error> {
+    var p = nn.Registry.create(seed: 3)
+    let config = models.BlockConfig(width: 4, heads: 2, hidden: 6, kv_heads: 1)
+    let block = models.TransformerBlock.create(&p, nn.Path.root("shared"), config)?
+    let rope = models.RotaryEmbedding(width: 2, context: 2)
+    var full = nn.Graph.create(p, mode: .inference)?
+    let input = full.tape.input(l.shape([1, 2, 4])?)?
+    let table = full.tape.input(l.matrix_shape(2, 2))?
+    var y = input
+    for i in 0..<2 {
+        let call = models.Invocation(layer: i, rotary: .some(table))
+        y = block.forward(&full, y, .causal, call: .some(call))?
+    }
+    let plan = full.tape.plan(core.read_span([y]))?
+    var all = cpu.Cpu().prepare(plan)?
+    full.bind(&all, plan)?
+    all.upload(input, l.Matrix.of(input.size, [1, 2, 3, 4, 4, 2, 3, 1])?)?
+    all.upload(table, rope.table(core.read_span([0, 1]))?)?
+    all.run(.replay)?
+    let expected = all.download(y)?.dense()
+    let view = expected.span()
+
+    var cached = nn.Graph.create(p, mode: .inference)?
+    let row = cached.tape.input(l.shape([1, 1, 4])?)?
+    let offset = cached.tape.input(l.matrix_shape(1, 1), dtype: .int32)?
+    let rotary = cached.tape.input(l.matrix_shape(1, 2))?
+    var h = row
+    for i in 0..<2 {
+        let call = models.Invocation(layer: i, rotary: .some(rotary), capacity: 2)
+        h = block.forward(&cached, h, .packed(offset), call: .some(call))?
+    }
+    let single = cached.tape.plan(core.read_span([h]))?
+    var caches = 0
+    for op in single.calls {
+        if op.op == l.op_cache {
+            caches += 1
+        }
+    }
+    assert(caches == 4)
+    var session = cpu.Cpu().prepare(single)?
+    cached.bind(&session, single)?
+    for n in 0..<2 {
+        let x = if n ==
+            0 {
+            l.Matrix.of(row.size, [1, 2, 3, 4])?
+        } else { l.Matrix.of(row.size, [4, 2, 3, 1])? }
+        session.upload(row, x)?
+        session.upload_indices(offset, l.Indices.of(offset.size, [i32(n)])?)?
+        session.upload(rotary, rope.table(core.read_span([n]))?)?
+        session.run(.replay)?
+        close(session.download(h)?, view[n * 4..<n * 4 + 4])
+    }
+    return .ok(())
+}
+
+@test func model_state_contract() -> Result<(), l.Error> {
+    var registry = nn.Registry.create(seed: 9)
+    let path = nn.Path.root("projection")
+    let layer = nn.Linear.create(&registry, path, 2, 2)?
+    let spec = nn.Applied<nn.Linear>(module: layer, shape: l.matrix_shape(1, 2))
+    let x = l.Matrix.of(spec.shape, [1, 2])?
+    let graph = nn.build(spec, registry, mode: .training)?
+    assert(graph.info().trainable == 6)
+    if case .ok(_) = nn.prepare(consume graph, cpu.Cpu()) {
+        return .err(.invalid_binding)
+    }
+    registry.freeze(path.child("bias"))?
+    let inspected = nn.build(spec, registry, mode: .inspection)?
+    assert(inspected.info().trainable == 4)
+    var first = nn.prepare(consume inspected, cpu.Cpu(), execution: .eager)?
+    let state = first.snapshot()?
+    assert(state.subtree(path).entries.count() == 2)
+    let changed = state.replacing(path.child("weight"), l.full(l.matrix_shape(2, 2), 0)?)?
+    let prior = first.predict(x)?
+    var second = nn.prepare(nn.build(spec, registry)?, cpu.Cpu(), state: .some(changed))?
+    assert(second.predict(x)?.get(0, 0)? == 0 && prior.get(0, 0)? != 0)
+    if case .ok(_) = first.load(state.subtree(path.child("bias"))) {
+        return .err(.invalid_binding)
+    }
+    assert(first.predict(x)?.get(0, 0)? == prior.get(0, 0)?)
+    second.load(state)?
+    assert(second.predict(x)?.get(0, 0)? == prior.get(0, 0)?)
+    if case .ok(_) = state.replacing(path.child("weight"), x) {
+        return .err(.shape)
+    }
+    return .ok(())
+}
+
+@test func address_vjp() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let x = tape.input(l.matrix_shape(2, 2))?
+    let target = inspect.Address.named("policy.gru", "hidden", invocation: 2)
+    var hook = inspect.NamedSelection(
+        target: target,
+        limit: 16,
+        action: .steer,
+        differentiable: true
+    )
+    let earlier = hook.observe(
+        &tape,
+        inspect.Address.named("policy.gru", "hidden", invocation: 1),
+        x
+    )?
+    assert(earlier.id == x.id)
+    let changed = hook.observe(&tape, target, x)?
+    guard let patch = hook.patch, let mask = hook.mask else {
+        return .err(.invalid_binding)
+    }
+    let total = tape.sum(changed)?
+    let grad = tape.backward(total)?.get(patch)?
+    let plan = tape.plan(core.read_span([changed, grad]))?
+    var s = cpu.Cpu().prepare(plan)?
+    s.upload(x, l.full(x.size, 2)?)?
+    s.upload(patch, l.full(x.size, 5)?)?
+    s.upload_mask(mask, inspect.position_mask(x.size, row: 1)?)?
+    s.run(.replay)?
+    close(s.download(changed)?, core.read_span([f32(2), 2, 7, 7]))
+    close(s.download(grad)?, core.read_span([f32(0), 0, 1, 1]))
+    if case .ok(_) = hook.observe(&tape, target, x) {
+        return .err(.duplicate)
+    }
+    var small = inspect.NamedSelection(target: target, limit: 15)
+    if case .ok(_) = small.observe(&tape, target, x) {
+        return .err(.exhausted)
+    }
+    return .ok(())
+}

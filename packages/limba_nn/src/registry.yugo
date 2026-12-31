@@ -1,0 +1,428 @@
+import core
+import math
+import sync
+import limba as l
+
+let next_registry: sync.Atomic<u64> = sync.atomic(u64(1))
+
+public enum Role: core.Equatable {
+    case weight
+    case bias
+    case norm
+    case embedding
+    case buffer
+}
+public enum Init {
+    case zeros
+    case ones
+    case xavier
+    case kaiming
+    case uniform(f32)
+    case normal(f32)
+    public func matrix(_ key: inout l.Key, _ size: l.Shape) -> Result<l.Matrix, l.Error> {
+        if !size.valid() {
+            return .err(.shape)
+        }
+        let input = if size.rank > 1 { size.dim(size.rank - 2)? } else { size.cols }
+        switch self {
+            case .zeros:
+                return l.full(size, 0)
+            case .ones:
+                return l.full(size, 1)
+            case .xavier:
+                return key.matrix(
+                    size,
+                    scale: core.sqrt(6.0 / (f32(input) + f32(size.cols)))
+                )
+            case .kaiming:
+                return key.matrix(size, scale: core.sqrt(6.0 / f32(input)))
+            case .uniform(let s):
+                if !core.is_finite(s) || s < 0 {
+                    return .err(.invalid_data)
+                }
+                return key.matrix(size, scale: s)
+            case .normal(let s):
+                if !core.is_finite(s) || s < 0 {
+                    return .err(.invalid_data)
+                }
+                var values = core.buffer<f32>(capacity: size.count())
+                for _ in 0..<size.count() {
+                    let r = core.sqrt(-2.0 * math.log(1.0 - f64(key.uniform())))
+                    values.append(
+                        s * f32(r * math.cos(6.283185307179586 * f64(key.uniform())))
+                    )
+                }
+                return l.Matrix.from(size, consume values)
+        }
+    }
+}
+
+public struct Path {
+    public let bytes: core.Array<u8>
+    public static func root(_ name: StaticString) -> Path {
+        var out = core.buffer<u8>(capacity: 32)
+        for c in core.string_bytes(name) {
+            out.append(c)
+        }
+        return Path(bytes: core.freeze(consume out))
+    }
+    public static func layer(_ index: Int) -> Path {
+        if index < 0 {
+            return Path.root("root")
+        }
+        return Path.root("layers").index(index)
+    }
+    public func child(_ name: StaticString) -> Path {
+        var out = core.copy_to_buffer(self.bytes)
+        if out.count() > 0 {
+            out.append(46)
+        }
+        for c in core.string_bytes(name) {
+            out.append(c)
+        }
+        return Path(bytes: core.freeze(consume out))
+    }
+    public func index(_ i: Int) -> Path {
+        var out = core.copy_to_buffer(self.bytes)
+        out.append(46)
+        var n = i
+        if n < 0 {
+            return Path.root("")
+        }
+        var digits = core.buffer<u8>(capacity: 20)
+        while n > 0 || digits.count() == 0 {
+            digits.append(u8(n % 10) + 48)
+            n /= 10
+        }
+        while let d = digits.pop() {
+            out.append(d)
+        }
+        return Path(bytes: core.freeze(consume out))
+    }
+    func valid() -> Bool {
+        var dot = true
+        for c in self.bytes {
+            if c <= 32 || (c == 46 && dot) {
+                return false
+            }
+            dot = c == 46
+        }
+        return !dot
+    }
+    public func contains(_ candidate: core.Array<u8>) -> Bool {
+        let n = self.bytes.count()
+        let s = candidate.span()
+        return s.count >= n && (s.count == n || s[n] == 46) &&
+            core.bytes_equal(s[0..<n], self.bytes.span())
+    }
+}
+
+public struct ParameterRef {
+    let owner: u64
+    public let index: Int
+    public let size: l.Shape
+}
+public struct Alias {
+    public let path: Path
+    public let target: Path
+    public let transpose: Bool
+}
+public struct Definition {
+    public let path: Path
+    public let role: Role
+    public let trainable: Bool
+    public let initial: l.Matrix
+    public let layer: Int
+    public let name: StaticString
+}
+
+public struct Registry {
+    let owner: u64
+    var rng: l.Key
+    var specs: core.Buffer<Definition>
+    var aliases: core.Buffer<Alias>
+    var names: core.HashSet<core.Array<u8>>
+
+    public static func create(seed: u64) -> Registry {
+        return Registry(
+            owner: next_registry.fetch_add(1, ordering: .relaxed),
+            rng: l.Key(state: seed),
+            specs: core.buffer<Definition>(capacity: 16),
+            aliases: core.buffer<Alias>(capacity: 4),
+            names: core.hash_set<core.Array<u8>>(capacity: 16)
+        )
+    }
+    public func items() -> ReadSpan<Definition> from self {
+        return self.specs.span()
+    }
+    public func count(trainable_only: Bool = false) -> Int {
+        var n = 0
+        for item in self.specs.span() {
+            if !trainable_only || item.trainable {
+                n += item.initial.size.count()
+            }
+        }
+        return n
+    }
+    public mutating func insert(
+        _ path: Path,
+        _ value: l.Matrix,
+        role: Role = .weight,
+        trainable: Bool = true,
+        layer: Int = 0,
+        name: StaticString = "weight"
+    ) -> Result<ParameterRef, l.Error> {
+        if !path.valid() {
+            return .err(.invalid_data)
+        }
+        if !self.names.insert(path.bytes) {
+            return .err(.duplicate)
+        }
+        let index = self.specs.count()
+        self.specs.append(
+            Definition(
+                path: path,
+                role: role,
+                trainable: trainable && role !=
+                    .buffer,
+                initial: value,
+                layer: layer,
+                name: name
+            )
+        )
+        return .ok(ParameterRef(owner: self.owner, index: index, size: value.size))
+    }
+    public mutating func parameter(
+        _ path: Path,
+        _ size: l.Shape,
+        initializer: Init = .xavier,
+        role: Role = .weight,
+        trainable: Bool = true,
+        layer: Int = 0,
+        name: StaticString = "weight"
+    ) -> Result<ParameterRef, l.Error> {
+        var rng = self.rng
+        let value = initializer.matrix(&rng, size)?
+        let ref = self.insert(
+            path,
+            value,
+            role: role,
+            trainable: trainable,
+            layer: layer,
+            name: name
+        )?
+        self.rng = rng
+        return .ok(ref)
+    }
+    public mutating func alias(_ path: Path, _ target: ParameterRef, transpose: Bool = false)
+        -> Result<ParameterRef, l.Error> {
+        if !path.valid() || target.owner != self.owner || target.index >= self.specs.count() ||
+            (transpose && target.size.rank != 2) {
+            return .err(.invalid_binding)
+        }
+        if !self.names.insert(path.bytes) {
+            return .err(.duplicate)
+        }
+        self.aliases.append(
+            Alias(path: path, target: self.specs[target.index].path, transpose: transpose)
+        )
+        return .ok(target)
+    }
+}
+
+extension Parameters {
+    public func registry() -> Registry {
+        return Registry.create(seed: self.rng_.state)
+    }
+}
+
+public enum Mode: core.Equatable {
+    case training
+    case inference
+    case inspection
+}
+public struct Graph {
+    public var tape: l.Tape
+    public var parameters: Parameters
+    public let mode: Mode
+    let owner: u64
+    let start: Int
+
+    public static func create(_ registry: borrowing Registry, mode: Mode = .training)
+        -> Result<Graph, l.Error> {
+        var t = l.Tape.create()
+        var p = Parameters.create(registry.rng)
+        return Graph.attach(&t, &p, registry, mode: mode)
+    }
+    public static func attach(
+        _ t: inout l.Tape,
+        _ p: inout Parameters,
+        _ registry: borrowing Registry,
+        mode: Mode,
+        named: Bool = true
+    ) -> Result<Graph, l.Error> {
+        let start = p.items().count
+        for old in p.items() {
+            if !t.owns(old.value) {
+                return .err(.foreign_value)
+            }
+            if registry.names.contains(old.key()) {
+                return .err(.duplicate)
+            }
+        }
+        if let aliases = p.aliases {
+            for tie in aliases {
+                if registry.names.contains(tie.path.bytes) {
+                    return .err(.duplicate)
+                }
+            }
+        }
+        for item in registry.items() {
+            let value = t.input(
+                item.initial.size,
+                trainable: item.trainable && mode != .inference
+            )?
+            p.list_.append(
+                Parameter(
+                    layer: item.layer,
+                    name: item.name,
+                    value: value,
+                    initial: item.initial,
+                    path: .some(item.path),
+                    role: item.role,
+                    trainable: item.trainable
+                )
+            )
+        }
+        p.rng_ = registry.rng
+        p.named = p.named || named
+        var aliases = core.buffer<Alias>(capacity: registry.aliases.count())
+        if let prior = p.aliases {
+            for a in prior {
+                aliases.append(a)
+            }
+        }
+        for a in registry.aliases.span() {
+            aliases.append(a)
+        }
+        p.aliases = .some(core.freeze(consume aliases))
+        return .ok(
+            Graph(
+                tape: core.replace(&t, l.Tape.create()),
+                parameters: core.replace(&p, Parameters.create(l.Key(state: 0))),
+                mode: mode,
+                owner: registry.owner,
+                start: start
+            )
+        )
+    }
+    public mutating func detach(_ t: inout l.Tape, _ p: inout Parameters) {
+        core.swap(&self.tape, &t)
+        core.swap(&self.parameters, &p)
+    }
+    public func value(_ ref: ParameterRef) -> Result<l.Value, l.Error> {
+        if ref.owner != self.owner || self.start + ref.index >= self.parameters.items().count {
+            return .err(.foreign_value)
+        }
+        return .ok(self.parameters.items()[self.start + ref.index].value)
+    }
+    public func bind<S: l.Session>(
+        _ session: inout S,
+        _ plan: l.Plan,
+        state: Optional<NamedState> = .none
+    ) -> Result<(), l.Error> {
+        let items = self.parameters.items()
+        var values: Optional<core.Array<l.Matrix>> = .none
+        if let snapshot = state {
+            values = .some(snapshot.resolve(items, self.parameters.aliases)?)
+        }
+        for i in 0..<items.count {
+            switch plan.slot(items[i].value) {
+                case .ok(_):
+                    let value = if let saved = values { saved[i] } else { items[i].initial }
+                    session.upload(items[i].value, value)?
+                case .err(.invalid_binding):
+                    continue
+                case .err(let failure):
+                    return .err(failure)
+            }
+        }
+        return .ok(())
+    }
+    public mutating func dropout(_ x: l.Value, probability: f32) -> Result<l.Value, l.Error> {
+        if !(probability >= 0 && probability < 1) {
+            return .err(.invalid_data)
+        }
+        if !self.tape.owns(x) {
+            return .err(.foreign_value)
+        }
+        if self.mode != .training || probability == 0 {
+            return .ok(x)
+        }
+        if case .none = self.parameters.random_input {
+            self.parameters.random_input = .some(
+                self.tape.input(l.shape([3])?, dtype: .int32)?
+            )
+        }
+        guard let key = self.parameters.random_input else {
+            return .err(.invalid_binding)
+        }
+        self.parameters.stream += 1
+        return self.tape.dropout(
+            x,
+            key: key,
+            stream: self.parameters.stream,
+            probability: probability
+        )
+    }
+}
+
+// Aborted updates reuse the microbatch number so retries draw the same random
+// values.
+public func bind_random<S: l.Session>(
+    _ session: inout S,
+    _ input: Optional<l.Value>,
+    seed: u64,
+    microbatch: Int,
+    training: Bool = true
+) -> Result<(), l.Error> {
+    guard let key = input else {
+        return .ok(())
+    }
+    if microbatch < 0 {
+        return .err(.bounds)
+    }
+    var rng = l.Key(state: seed &+ (u64(microbatch) &* 0x9e3779b97f4a7c15))
+    let word = rng.next()
+    return session.upload_indices(
+        key,
+        l.Indices.of(
+            key.size,
+            [i32(truncating: word), i32(truncating: word >> 32), if training { 1 } else { 0 }]
+        )?
+    )
+}
+
+extension Registry {
+    public mutating func freeze(_ path: Path) -> Result<(), l.Error> {
+        var found = false
+        for i in 0..<self.specs.count() {
+            let p = self.specs[i]
+            if path.contains(p.path.bytes) {
+                self.specs[i] = Definition(
+                    path: p.path,
+                    role: p.role,
+                    trainable: false,
+                    initial: p.initial,
+                    layer: p.layer,
+                    name: p.name
+                )
+                found = true
+            }
+        }
+        if !found {
+            return .err(.invalid_binding)
+        }
+        return .ok(())
+    }
+}

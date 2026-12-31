@@ -1,0 +1,332 @@
+import core
+
+public struct Gradients {
+    let graph_: u64
+    let first_: Int
+    let edges_: [Int; 5]
+    func entry(_ id: Int) -> Int {
+        if self.first_ == 0 {
+            return id
+        }
+        if id >= self.first_ {
+            return id - self.first_ + 5
+        }
+        for k in 0..<5 {
+            if self.edges_[k] == id {
+                return k
+            }
+        }
+        return -1
+    }
+    var entries_: core.Buffer<Optional<Value>>
+    public func get(_ x: Value) -> Result<Value, Error> {
+        if x.graph_ != self.graph_ || x.id >= self.entries_.count() {
+            return .err(.foreign_value)
+        }
+        guard let value = self.entries_[x.id] else {
+            return .err(.missing_gradient)
+        }
+        return .ok(value)
+    }
+    mutating func accumulate(_ tape: inout Tape, _ x: Value, _ dx: Value) -> Result<(), Error> {
+        if !x.watched_ {
+            return .ok(())
+        }
+        if x.size != dx.size || !tape.owns(dx) {
+            return .err(.invalid_binding)
+        }
+        let index = self.entry(x.id)
+        if index < 0 {
+            return .err(.invalid_binding)
+        }
+        if let prior = self.entries_[index] {
+            let combined = tape.add(prior, dx)?
+            self.entries_[index] = .some(combined)
+        } else {
+            self.entries_[index] = .some(dx)
+        }
+        return .ok(())
+    }
+}
+
+extension Tape {
+    public mutating func backward(_ loss: Value) -> Result<Gradients, Error> {
+        if loss.size.count() != 1 {
+            return .err(.shape)
+        }
+        let seed = self.affine(loss, 0, 1)?
+        return self.vjp(loss, seed: seed)
+    }
+
+    public mutating func vjp(_ output: Value, seed: Value) -> Result<Gradients, Error> {
+        if !self.owns(output) || !self.owns(seed) {
+            return .err(.foreign_value)
+        }
+        if !output.watched_ {
+            return .err(.missing_gradient)
+        }
+        if output.size != seed.size || seed.dtype != .float32 {
+            return .err(.shape)
+        }
+        return self.pullback(output, seed, 0)
+    }
+
+    mutating func pullback(
+        _ output: Value,
+        _ seed: Value,
+        _ first: Int,
+        edges: [Int; 5] = [-1, -1, -1, -1, -1],
+        through: Optional<core.Array<Bool>> = .none
+    ) -> Result<Gradients, Error> {
+        var grads = Gradients(
+            graph_: self.graph_,
+            first_: first,
+            edges_: edges,
+            entries_: core.buffer_repeating(
+                Optional<Value>.none,
+                count: self.nodes_.count() - first + (if first > 0 { 5 } else { 0 })
+            )
+        )
+        let start = grads.entry(output.id)
+        grads.entries_[start] = .some(seed)
+        var region: Optional<Replay> = .none
+        var index = output.id + 1
+        while index > first {
+            if let prior = region {
+                if index == prior.start {
+                    self.redirect(prior)
+                    region = .none
+                }
+            }
+            index -= 1
+            guard let g = grads.entries_[grads.entry(index)] else {
+                continue
+            }
+            if let mask = through {
+                if !mask[index] {
+                    continue
+                }
+            }
+            let node = self.nodes_[index]
+            if node.checkpoint_ >= 0 {
+                region = .some(self.replay_region(node.checkpoint_, index)?)
+            }
+            let op = node.op
+            let a = self.nodes_[node.a].value
+            let b = self.nodes_[node.b].value
+            if op == op_input || op == op_detach || op == op_literal || op == op_labels || op ==
+                op_choose_left || op == op_choose_right {
+                continue
+            }
+            if composite(op) {
+                let boundary = self.nodes_.count()
+                let expression = self.expansion(node)?
+                let ids = [node.a, node.b, node.c, node.d, node.seed]
+                let local = self.pullback(expression, g, boundary, edges: ids)?
+                for j in 0..<5 {
+                    let id = ids[j]
+                    if id < 0 {
+                        continue
+                    }
+                    var seen = false
+                    for k in 0..<j {
+                        if ids[k] == id {
+                            seen = true
+                        }
+                    }
+                    if !seen {
+                        if let v = local.entries_[j] {
+                            let target = self.nodes_[id].value
+                            grads.accumulate(&self, target, v)?
+                        }
+                    }
+                }
+                continue
+            }
+            if op == op_join {
+                let left = self.narrow(g, 0, start: 0, count: node.arg)?
+                let right = self.narrow(g, 0, start: node.arg, count: b.size.count())?
+                let dx = self.reshape(left, a.size)?
+                let dy = self.reshape(right, b.size)?
+                grads.accumulate(&self, a, dx)?
+                grads.accumulate(&self, b, dy)?
+                continue
+            }
+            if op == op_relu_grad {
+                let db = self.emit(op_relu_grad, a, g, a.size)?
+                grads.accumulate(&self, b, db)?
+                continue
+            }
+            if op == op_peak_grad {
+                let db = self.peak_direction(a, g, b.size)?
+                grads.accumulate(&self, b, db)?
+                continue
+            }
+            if op == op_scatter {
+                let da = self.emit(op_lookup, g, b, a.size)?
+                grads.accumulate(&self, a, da)?
+                continue
+            }
+            if op >= op_view {
+                self.rank_grad(node, g, a, b, &grads)?
+                continue
+            }
+            if op >= op_lookup {
+                self.extra_grad(node, g, a, b, &grads)?
+                continue
+            }
+            if op == op_custom {
+                let rule = self.rules_[node.arg]
+                let v = rule.pointee.backward(&self, b, a, g)?
+                grads.accumulate(&self, b, v)?
+                continue
+            }
+            if op == op_add {
+                grads.accumulate(&self, a, g)?
+                grads.accumulate(&self, b, g)?
+                continue
+            }
+            if op == op_multiply || op == op_mm || op == op_minimum {
+                if a.watched_ {
+                    let left = self.product_grad(op, a, b, g, left: true)?
+                    grads.accumulate(&self, a, left)?
+                }
+                if b.watched_ {
+                    let right = self.product_grad(op, a, b, g, left: false)?
+                    grads.accumulate(&self, b, right)?
+                }
+                continue
+            }
+            let dx = self.unary_grad(node, a, g)?
+            grads.accumulate(&self, a, dx)?
+        }
+        return .ok(consume grads)
+    }
+
+    // Only simplify transposes introduced by the reverse pass. The user's
+    // forward values must remain available as distinct gradient targets.
+    mutating func gradient_transpose(_ x: Value) -> Result<Value, Error> {
+        let source = self.nodes_[x.id]
+        if source.op == op_transpose {
+            return .ok(self.nodes_[source.a].value)
+        }
+        return self.matrix_transpose(x)
+    }
+
+    mutating func product_grad(_ op: Int, _ a: Value, _ b: Value, _ g: Value, left: Bool)
+        -> Result<Value, Error> {
+        if op == op_mm {
+            if left {
+                let t = self.gradient_transpose(b)?
+                return self.mm(g, t)
+            }
+            let t = self.gradient_transpose(a)?
+            return self.mm(t, g)
+        }
+        if op == op_multiply {
+            return self.mul(g, if left { b } else { a })
+        }
+        let mask = self.emit(if left { op_choose_left } else { op_choose_right }, a, b, a.size)?
+        return self.mul(g, mask)
+    }
+
+    mutating func unary_grad(_ node: Node, _ a: Value, _ g: Value) -> Result<Value, Error> {
+        let op = node.op
+        if op == op_affine {
+            return self.affine(g, node.factor)
+        }
+        if op == op_transpose {
+            let product = self.nodes_[g.id]
+            if product.op == op_mm {
+                let lhs = self.nodes_[product.a]
+                let rhs = self.nodes_[product.b].value
+                if lhs.op == op_transpose && rhs.size.count() <= g.size.count() {
+                    let x = self.nodes_[lhs.a].value
+                    let dy = self.gradient_transpose(rhs)?
+                    return self.mm(dy, x)
+                }
+            }
+            return self.matrix_transpose(g)
+        }
+        if op == op_relu {
+            return self.emit(op_relu_grad, a, g, a.size)
+        }
+        if op == op_gelu {
+            return self.emit(op_gelu_grad, a, g, a.size)
+        }
+        if op == op_norm {
+            return self.emit(op_norm_grad, a, g, a.size)
+        }
+        if op == op_softmax {
+            return self.emit(op_softmax_grad, node.value, g, a.size)
+        }
+        if op == op_log_probs {
+            return self.emit(op_log_grad, node.value, g, a.size)
+        }
+        if op == op_sum_rows || op == op_sum_cols {
+            let r = self.broadcast(g, matrix_shape(a.size.rows, a.size.cols))?
+            if a.size.rank != 2 {
+                return self.view(r, a.size)
+            }
+            return .ok(r)
+        }
+        if op == op_expand_rows {
+            return self.sum_rows(g)
+        }
+        if op == op_expand_cols {
+            return self.sum_cols(g)
+        }
+        if op == op_slice {
+            return self.pad(g, start: node.arg, width: a.size.cols)
+        }
+        if op == op_pad {
+            return self.slice(g, start: node.arg, width: a.size.cols)
+        }
+        if op == op_exp {
+            return self.mul(node.value, g)
+        }
+        if op == op_log_sigmoid {
+            return self.emit(op_sigmoid_grad, a, g, a.size)
+        }
+        if op == op_rsqrt {
+            let y2 = self.mul(node.value, node.value)?
+            let y3 = self.mul(y2, node.value)?
+            let scaled = self.affine(y3, -0.5)?
+            return self.mul(g, scaled)
+        }
+        return .err(.missing_gradient)
+    }
+}
+
+public struct DifferentiatedPlan {
+    public let plan: Plan
+    public let value: Value
+    public let gradients: core.Array<Value>
+}
+
+extension Tape {
+    public mutating func grad(_ loss: Value, wrt input: Value) -> Result<Value, Error> {
+        let g = self.backward(loss)?
+        return g.get(input)
+    }
+
+    public mutating func value_and_grad(_ loss: Value, wrt inputs: ReadSpan<Value>)
+        -> Result<DifferentiatedPlan, Error> {
+        let g = self.backward(loss)?
+        var outputs = core.buffer<Value>(capacity: inputs.count + 1)
+        var gradients = core.buffer<Value>(capacity: inputs.count)
+        outputs.append(loss)
+        for input in inputs {
+            let dx = g.get(input)?
+            outputs.append(dx)
+            gradients.append(dx)
+        }
+        return .ok(
+            DifferentiatedPlan(
+                plan: self.plan(outputs.span())?,
+                value: loss,
+                gradients: core.freeze(consume gradients)
+            )
+        )
+    }
+}

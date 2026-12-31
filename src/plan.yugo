@@ -1,0 +1,430 @@
+import core
+import system
+
+public struct Plane: core.Equatable {
+    public let rows: Int
+    public let cols: Int
+    public func count() -> Int {
+        return self.rows * self.cols
+    }
+}
+extension Shape {
+    public func plane() -> Plane {
+        return Plane(rows: self.rows, cols: self.cols)
+    }
+}
+
+public struct Dispatch {
+    public let op: Int
+    public let a: Int
+    public let b: Int
+    public let c: Int = 0
+    public let d: Int = 0
+    public let seed: Int = -1
+    public let retained: Bool = false
+    public let out: Int
+    public let size: Plane
+    public let source: Plane
+    public let arg: Int
+    public let factor: f32
+    public let bias: f32
+    public let meta: Int = 0
+    public let sequence: Int = 0
+    public let index_words: Bool = false
+}
+
+public struct Plan {
+    public let calls: core.Array<Dispatch>
+    public let slots: core.Array<Shape>
+    public let inputs: core.Array<Value>
+    public let bytes: Int
+    public let logical_bytes: Int
+    public let folded_values: Int = 0
+    public let physical: Bool = false
+    let fused_updates_: Bool = false
+    let literals_: Bool = false
+    let graph_: u64
+    let bindings_: core.Array<Int>
+    let inputs_by_id_: core.Array<Bool>
+    let ready_: core.Array<Int>
+    let retained_view_: core.Array<Bool>
+    var frozen_: Optional<core.Array<Int>> = .none
+    public let values: core.Array<Value>
+    public let operations: core.Array<Int>
+    public let storage: core.Array<Int>
+    public let types: core.Array<DType>
+    public let metadata: core.Array<Int>
+    public let aliases: Int
+    public let copied_bytes: Int
+
+    public func cache_slot(_ index: Int, _ size: Shape) -> Result<Int, Error> {
+        var n = 0
+        for d in self.calls {
+            if d.op == op_cache {
+                if n == index {
+                    let batch = if size.rank == 3 { size.extent(0) } else { 1 }
+                    if batch != d.source.rows || size.cols != d.size.cols ||
+                        size.rows > d.size.rows {
+                        return .err(.shape)
+                    }
+                    return .ok(d.out)
+                }
+                n += 1
+            }
+        }
+        return .err(.bounds)
+    }
+    public func slot(_ value: Value) -> Result<Int, Error> {
+        if value.graph_ != self.graph_ || value.id >= self.bindings_.count() {
+            return .err(.foreign_value)
+        }
+        let i = self.bindings_[value.id]
+        if i < 0 {
+            return .err(.invalid_binding)
+        }
+        return .ok(i)
+    }
+}
+
+extension Tape {
+    public func plan(_ outputs: ReadSpan<Value>) -> Result<Plan, Error> {
+        if outputs.count == 0 {
+            return .err(.invalid_binding)
+        }
+        let n = self.nodes_.count()
+        var last = core.buffer_repeating(-1, count: n)
+        var requested = core.buffer_repeating(false, count: n)
+        for output in outputs {
+            if !self.owns(output) {
+                return .err(.foreign_value)
+            }
+            requested[output.id] = true
+            last[output.id] = n
+        }
+        var literals = false
+        var i = n
+        while i > 0 {
+            i -= 1
+            let node = self.nodes_[i]
+            if last[i] < 0 || node.op == op_input {
+                continue
+            }
+            if node.op == op_literal {
+                literals = true
+                continue
+            }
+            if is_view(node.op) {
+                last[node.a] = core.max(last[node.a], last[i])
+                continue
+            }
+            if last[node.a] < 0 {
+                last[node.a] = i
+            }
+            if last[node.b] < 0 {
+                last[node.b] = i
+            }
+            if last[node.c] < 0 {
+                last[node.c] = i
+            }
+            if node.seed >= 0 && last[node.seed] < 0 {
+                last[node.seed] = i
+            }
+            if last[node.d] < 0 {
+                last[node.d] = i
+            }
+        }
+        var slots = core.buffer<Shape>(capacity: n)
+        var expiry = core.buffer<Int>(capacity: n)
+        var locations = core.buffer_repeating(-1, count: n)
+        var bindings = core.buffer_repeating(-1, count: n)
+        var input_ids = core.buffer_repeating(false, count: n)
+        var inputs = core.buffer<Value>(capacity: n)
+        var calls = core.buffer<Dispatch>(capacity: n)
+        var ready = core.buffer_repeating(-1, count: n)
+        var retained_view = core.buffer_repeating(false, count: n)
+        var types = core.buffer<DType>(capacity: n)
+        var metadata = core.buffer<Int>(capacity: 64)
+        metadata.append(0)
+        var operations = core.buffer<Int>(capacity: n)
+        var values = core.buffer<Value>(capacity: n)
+        var aliases = 0
+        var copied = 0
+        var bytes = 0
+        // Dispatch inputs must name real slots. Give nullary literals one
+        // shared unused word rather than pinning an unrelated model input.
+        if literals {
+            slots.append(scalar())
+            types.append(.float32)
+            expiry.append(n)
+            bytes = 4
+        }
+        for j in 0..<n {
+            let node = self.nodes_[j]
+            values.append(node.value)
+            operations.append(node.op)
+            if last[j] < 0 {
+                continue
+            }
+            if is_view(node.op) {
+                aliases += 1
+                let base = locations[node.a]
+                locations[j] = base
+                ready[j] = ready[node.a]
+                if requested[j] {
+                    bindings[j] = base
+                    retained_view[base] = true
+                }
+                continue
+            }
+            let is_input = node.op == op_input
+            let size = node.value.size
+            var target = slots.count()
+            if !is_input && node.op != op_cache {
+                for k in 0..<slots.count() {
+                    if expiry[k] < j && slots[k] == size && types[k] == node.value.dtype {
+                        target = k
+                        break
+                    }
+                }
+            }
+            if target == slots.count() {
+                let cost = size.count() * 4
+                if cost > Int.max_value - bytes {
+                    return .err(.exhausted)
+                }
+                bytes += cost
+                slots.append(size)
+                types.append(node.value.dtype)
+                expiry.append(n)
+            }
+            locations[j] = target
+            ready[j] = if is_input { 0 } else { calls.count() + 1 }
+            if is_input || requested[j] {
+                bindings[j] = target
+            }
+            if is_input {
+                input_ids[j] = true
+                inputs.append(node.value)
+                continue
+            }
+            expiry[target] = if node.op == op_cache { n } else { last[j] }
+            if node.op == op_pack || node.op == op_transpose {
+                copied += size.count() * 4
+            }
+            let offset = metadata.count()
+            if let info = node.info {
+                for value in info {
+                    metadata.append(value)
+                }
+            }
+            let index = if node.op == op_grouped || node.op ==
+                op_group_vjp { node.d } else { node.b }
+            calls.append(
+                Dispatch(
+                    op: node.op,
+                    a: if node.op == op_literal { 0 } else { locations[node.a] },
+                    b: if node.op == op_literal { 0 } else { locations[node.b] },
+                    c: if node.op == op_literal { 0 } else { locations[node.c] },
+                    d: if node.op ==
+                        op_literal { 0 } else { locations[node.d] },
+                    seed: if node.seed <
+                        0 { -1 } else { locations[node.seed] },
+                    retained: last[j] == n,
+                    out: target,
+                    size: size.plane(),
+                    source: if node.op ==
+                        op_literal {
+                            scalar().plane()
+                        } else { self.nodes_[node.a].value.size.plane() },
+                    arg: node.arg,
+                    factor: node.factor,
+                    bias: node.bias,
+                    meta: offset,
+                    sequence: node.sequence,
+                    index_words: self.nodes_[index].value.dtype == .int32
+                )
+            )
+        }
+        return .ok(
+            Plan(
+                calls: core.freeze(consume calls),
+                slots: core.freeze(consume slots),
+                inputs: core.freeze(consume inputs),
+                bytes: bytes,
+                logical_bytes: bytes,
+                literals_: literals,
+                graph_: self.graph_,
+                bindings_: core.freeze(consume bindings),
+                inputs_by_id_: core.freeze(consume input_ids),
+                ready_: core.freeze(consume ready),
+                retained_view_: core.freeze(consume retained_view),
+                values: core.freeze(consume values),
+                operations: core.freeze(consume operations),
+                storage: core.freeze(consume locations),
+                types: core.freeze(consume types),
+                metadata: core.freeze(consume metadata),
+                aliases: aliases,
+                copied_bytes: copied
+            )
+        )
+    }
+}
+
+public enum Mode: core.Equatable {
+    case eager
+    case replay
+}
+
+public protocol Session {
+    mutating func upload_words(_ input: Value, _ tensor: Matrix) -> Result<(), Error>
+    func download_words(_ output: Value) -> Result<Matrix, Error>
+    mutating func upload(_ input: Value, _ tensor: Matrix) -> Result<(), Error> {
+        if input.dtype != .float32 {
+            return .err(.invalid_binding)
+        }
+        return self.upload_words(input, tensor)
+    }
+    func download(_ output: Value) -> Result<Matrix, Error> {
+        if output.dtype != .float32 {
+            return .err(.invalid_binding)
+        }
+        return self.download_words(output)
+    }
+    mutating func upload_indices(_ input: Value, _ tensor: Indices) -> Result<(), Error> {
+        if input.dtype != .int32 {
+            return .err(.invalid_binding)
+        }
+        var words = core.buffer<f32>(capacity: input.size.count())
+        for n in tensor.dense() {
+            words.append(core.f32_from_bits(u32(truncating: n)))
+        }
+        return self.upload_words(input, Matrix.from(tensor.size, consume words)?)
+    }
+    func download_indices(_ output: Value) -> Result<Indices, Error> {
+        if output.dtype != .int32 {
+            return .err(.invalid_binding)
+        }
+        let tensor = self.download_words(output)?
+        var ids = core.buffer<i32>(capacity: output.size.count())
+        for n in tensor.dense() {
+            ids.append(i32(read_index(n)))
+        }
+        return Indices.from(output.size, consume ids)
+    }
+    mutating func upload_mask(_ input: Value, _ tensor: Mask) -> Result<(), Error> {
+        if input.dtype != .boolean {
+            return .err(.invalid_binding)
+        }
+        var words = core.buffer<f32>(capacity: input.size.count())
+        for flag in tensor.dense() {
+            words.append(core.f32_from_bits(if flag { 1 } else { 0 }))
+        }
+        return self.upload_words(input, Matrix.from(tensor.size, consume words)?)
+    }
+    func download_mask(_ output: Value) -> Result<Mask, Error> {
+        if output.dtype != .boolean {
+            return .err(.invalid_binding)
+        }
+        let tensor = self.download_words(output)?
+        var flags = core.buffer<Bool>(capacity: output.size.count())
+        for n in tensor.dense() {
+            flags.append(read_index(n) != 0)
+        }
+        return Mask.from(output.size, consume flags)
+    }
+    mutating func run(_ mode: Mode) -> Result<(), Error>
+    func profile_layout() -> Optional<ProfileLayout> {
+        return .none
+    }
+    mutating func profile(_ mode: Mode, through: Optional<Value>) -> Result<Profile, Error>
+        uses system.Clock {
+        if let _ = through {
+            return .err(.unsupported)
+        }
+        guard let layout = self.profile_layout() else {
+            return .err(.unsupported)
+        }
+        var recorder = Recorder.begin(capacity: 1)?
+        let start = profile_clock()?
+        self.run(mode)?
+        let end = profile_clock()?
+        recorder.batch("session", from: start, to: end)
+        return .ok(
+            recorder.finish(
+                layout.plan,
+                layout.backend,
+                mode,
+                calls: layout.plan.calls.count(),
+                dispatches: layout.dispatches,
+                workspace: layout.workspace_bytes,
+                end: end
+            )
+        )
+    }
+    mutating func run_prefix(through output: Value, mode: Mode) -> Result<(), Error> {
+        return .err(.unsupported)
+    }
+    mutating func seed_cache(_ index: Int, from source: borrowing Self, value: Value) -> Result<(),
+        Error> {
+        return .err(.unsupported)
+    }
+    mutating func advance(_ input: Value, _ output: Value) -> Result<(), Error>
+}
+
+public enum Precision: core.Equatable, core.Format {
+    case f32_storage
+    case f64_storage
+}
+public struct Numerics {
+    public let storage: Precision = .f32_storage
+    public let compute: Precision = .f32_storage
+    public let accumulation: Precision = .f32_storage
+}
+
+public protocol Backend {
+    associatedtype Engine: Session
+    func name() -> StaticString
+    func available() -> Bool {
+        return true
+    }
+    func numerics() -> Numerics {
+        return Numerics()
+    }
+    func supports(_ op: Int) -> Bool
+    func storage(_ plan: Plan) -> Result<StorageEstimate, Error> {
+        return .ok(plan.estimate())
+    }
+    func prepare(_ plan: Plan) -> Result<Self.Engine, Error>
+}
+
+public func eager<B: Backend>(
+    _ device: borrowing B,
+    _ op: Int,
+    _ lhs: Matrix,
+    rhs: Optional<Matrix> = .none
+) -> Result<Matrix, Error> {
+    var tape = Tape.create()
+    let a = tape.input(lhs.size)?
+    var second: Optional<Value> = .none
+    var out = a
+    if let matrix = rhs {
+        let b = tape.input(matrix.size)?
+        second = .some(b)
+        if op == op_mm {
+            out = tape.matmul(a, b)?
+        } else {
+            out = tape.binary(op, a, b)?
+        }
+    } else {
+        out = tape.unary(op, a)?
+    }
+    var session = device.prepare(tape.plan(core.read_span([out]))?)?
+    session.upload(a, lhs)?
+    if let b = second {
+        if let matrix = rhs {
+            session.upload(b, matrix)?
+        }
+    }
+    session.run(.eager)?
+    return session.download(out)
+}

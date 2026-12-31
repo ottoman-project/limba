@@ -1,0 +1,710 @@
+import core
+import text
+import io
+import system
+import math
+import limba as l
+import limba_data as data
+import limba_io as codec
+import limba_cpu as cpu
+import limba_metal as metal
+import limba_text as tokens
+import limba_train as train
+
+func literal(_ value: StaticString) -> core.Array<u8> {
+    return data.copy_bytes(core.string_bytes(value))
+}
+func same(_ bytes: core.Array<u8>, _ value: StaticString) -> Bool {
+    return core.bytes_equal(bytes.span(), core.string_bytes(value))
+}
+// Single streams use the same tiles, so keep their original checkpoint identity.
+func metal_backend(_ name: core.Array<u8>, windows: Bool = false) -> Optional<metal.Metal> {
+    if same(name, "metal-flash") {
+        return .some(metal.Metal(flash: true))
+    }
+    if same(name, "metal-online") {
+        return .some(metal.Metal(tiled_attention: false))
+    }
+    if same(name, "metal-tiled") {
+        return .some(metal.Metal(tiled_windows: true))
+    }
+    if same(name, "metal") {
+        return .some(metal.Metal(tiled_windows: !windows))
+    }
+    return .none
+}
+func integer(_ value: core.Array<u8>) -> Result<Int, l.Error> {
+    guard case .ok(let view) = text.validate(value.span()) else {
+        return .err(.invalid_data)
+    }
+    guard case .ok(let n) = text.parse_integer<Int>(view) else {
+        return .err(.invalid_data)
+    }
+    if n < 0 {
+        return .err(.invalid_data)
+    }
+    return .ok(n)
+}
+func fraction(_ value: core.Array<u8>) -> Result<Int, l.Error> {
+    guard case .ok(let view) = text.validate(value.span()) else {
+        return .err(.invalid_data)
+    }
+    guard case .ok(let f) = text.parse_f64(view) else {
+        return .err(.invalid_data)
+    }
+    if !(f >= 0.001 && f <= 0.999) {
+        return .err(.invalid_data)
+    }
+    return .ok(Int(f * 1000.0 + 0.5))
+}
+func language_budget(_ value: core.Array<u8>) -> Result<data.LanguageBudget, l.Error> {
+    let bytes = value.span()
+    for i in 1..<bytes.count {
+        if bytes[i] == 61 && i + 1 < bytes.count {
+            let n = integer(data.copy_bytes(bytes[i + 1..<bytes.count]))?
+            if n < 1 {
+                return .err(.invalid_data)
+            }
+            return .ok(data.LanguageBudget(language: data.copy_bytes(bytes[0..<i]), value: n))
+        }
+    }
+    return .err(.invalid_data)
+}
+func prepare(_ args: core.Array<core.Array<u8>>, tokenizer_only: Bool = false) -> Result<(),
+    l.Error> uses system.Files, system.Entropy, system.Clock {
+    var inputs = core.buffer<core.Array<u8>>(capacity: 4)
+    var valid = core.buffer<core.Array<u8>>(capacity: 4)
+    var sep = literal("")
+    var path = literal("")
+    var field = literal("text")
+    var prompt = literal("prompt")
+    var completion = literal("completion")
+    var reuse = literal("")
+    var external = literal("")
+    var json = false
+    var explicit_format = false
+    var sft = false
+    var bytes = false
+    var vocab = 512
+    var sample = 1048576
+    var segment = literal("raw")
+    var norm = literal("none")
+    var policy = literal("prefix")
+    var special: Optional<tokens.SpecialPolicy> = .none
+    var specials = core.buffer<core.Array<u8>>(capacity: 4)
+    var weights = core.buffer<Int>(capacity: 4)
+    var languages = core.buffer<data.LanguageBudget>(capacity: 4)
+    var quotas = core.buffer<data.LanguageBudget>(capacity: 4)
+    var budget = 16777216
+    var sequence = 256
+    var seed = 67
+    var split = 0
+    var i = if tokenizer_only { 3 } else { 2 }
+    while i < args.count() {
+        if i + 1 >= args.count() {
+            return .err(.invalid_data)
+        }
+        let k = args[i]
+        let v = args[i + 1]
+        if same(k, "--input") {
+            inputs.append(v)
+        } else if same(k, "--validation") {
+            valid.append(v)
+        } else if same(k, "--validation-fraction") {
+            split = fraction(v)?
+        } else if same(k, "--seed") {
+            seed = integer(v)?
+        } else if same(k, "--separator") {
+            sep = v
+        } else if same(k, "--output") {
+            path = v
+        } else if same(k, "--vocab-size") {
+            vocab = integer(v)?
+        } else if same(k, "--sequence") {
+            sequence = integer(v)?
+        } else if same(k, "--shard-bytes") {
+            budget = integer(v)?
+        } else if same(k, "--pretokenizer") {
+            segment = v
+        } else if same(k, "--normalize") {
+            norm = v
+        } else if !tokenizer_only && same(k, "--special") {
+            special = .some(special_policy(v)?)
+        } else if same(k, "--special-token") {
+            specials.append(v)
+        } else if same(k, "--sampling") && (same(v, "prefix") || same(v, "reservoir")) {
+            policy = v
+        } else if same(k, "--input-weight") {
+            weights.append(integer(v)?)
+        } else if same(k, "--language-weight") {
+            languages.append(language_budget(v)?)
+        } else if same(k, "--language-quota") {
+            quotas.append(language_budget(v)?)
+        } else if same(k, "--sample-bytes") {
+            sample = integer(v)?
+        } else if same(k, "--text-field") {
+            field = v
+        } else if same(k, "--prompt-field") {
+            prompt = v
+        } else if same(k, "--completion-field") {
+            completion = v
+        } else if same(k, "--tokenizer-from-model") {
+            external = v
+        } else if same(k, "--tokenizer-from") {
+            reuse = v
+        } else if same(k, "--format") && (same(v, "jsonl") || same(v, "text")) {
+            explicit_format = true
+            json = same(v, "jsonl")
+        } else if same(k, "--task") && (same(v, "sft") || same(v, "pretrain")) {
+            sft = same(v, "sft")
+        } else if same(k, "--tokenizer") && (same(v, "bytes") || same(v, "bpe")) {
+            bytes = same(v, "bytes")
+        } else {
+            return .err(.invalid_data)
+        }
+        i += 2
+    }
+    if path.count() == 0 || (sft && prompt.count() == 0) {
+        return .err(.invalid_data)
+    }
+    if !explicit_format && inputs.count() > 0 {
+        let name = inputs[0].span()
+        json = name.count >= 6 && core.bytes_equal(
+            name[name.count - 6..<name.count],
+            core.string_bytes(".jsonl")
+        )
+    }
+    if (sft && explicit_format && !json) || (reuse.count() > 0 && bytes) {
+        return .err(.invalid_data)
+    }
+    let labeled = languages.count() > 0 || quotas.count() > 0
+    let reservoir = same(policy, "reservoir") || labeled || weights.count() > 0
+    let fitting = external.count() == 0 && reuse.count() == 0
+    if (
+        !fitting && (
+            tokenizer_only || specials.count() > 0 || reservoir || !same(norm, "none") ||
+                !same(segment, "raw")
+        )
+    ) || (labeled && !(json || sft)) || (bytes && reservoir) || inputs.count() == 0 {
+        return .err(.invalid_data)
+    }
+    let rules = tokens.Rules.named(segment, norm)?
+    var sampling: Optional<data.SamplingPlan> = .none
+    if reservoir {
+        sampling = .some(
+            data.SamplingPlan(
+                weights: core.freeze(consume weights),
+                languages: core.freeze(consume languages),
+                quotas: core.freeze(consume quotas)
+            )
+        )
+    }
+    let names = core.freeze(consume specials)
+    var fields: Optional<data.JsonlSource> = .none
+    if sft {
+        fields = .some(
+            data.JsonlSource(body: completion, prompt: prompt, read_language: labeled)
+        )
+    } else if json {
+        fields = .some(
+            data.JsonlSource(body: field, prompt: literal(""), read_language: labeled)
+        )
+    }
+    let builder = data.CorpusBuilder(
+        inputs: core.freeze(consume inputs),
+        validation: core.freeze(consume valid),
+        separator: sep,
+        json: fields,
+        split: data.Split(seed: u64(seed), validation_per_mille: split),
+        sequence: sequence,
+        vocabulary: if bytes { 258 +
+                names.count() } else { vocab },
+        rules: .some(rules),
+        special: special,
+        specials: .some(names),
+        sampling: sampling,
+        sample_bytes: sample,
+        shard_bytes: budget
+    )
+    if tokenizer_only {
+        if split >= 1000 || (builder.validation.count() > 0 && split != 0) {
+            return .err(.invalid_data)
+        }
+        let start = now()?
+        let bpe = builder.fit()?
+        let dir = new_directory(path)?
+        let hash = data.save_tokenizer(dir, bpe)?
+        print(
+            "vocabulary \(bpe.vocabulary()+2) merges \(bpe.merges.count()/2) fingerprint \(hash) ms \(elapsed(start,now()?))"
+        )
+        return .ok(())
+    }
+    var tokenizer: Optional<tokens.Bpe> = .none
+    var imported: Optional<tokens.HfTokenizer> = .none
+    if external.count() > 0 {
+        if reuse.count() > 0 || bytes {
+            return .err(.invalid_data)
+        }
+        let dir = data.directory(external.span())?
+        if let local = data.LocalBundle.detect(dir)? {
+            tokenizer = .some(local.tokenizer)
+        } else {
+            imported = .some(tokens.HfTokenizer.load(dir)?)
+        }
+    } else if reuse.count() > 0 {
+        let dir = data.directory(reuse.span())?
+        if case .ok(_) = codec.open(dir, literal("manifest")) {
+            let old = data.Corpus.open(reuse)?
+            imported = old.external
+            tokenizer = .some(old.tokenizer)
+        } else {
+            tokenizer = .some(data.load_tokenizer(dir)?)
+        }
+    }
+    let start = now()?
+    builder.prepare(path.span(), tokenizer: tokenizer, external: imported)?
+    let ms = elapsed(start, now()?)
+    let corpus = data.Corpus.open(path)?
+    let count = corpus.training.stats.tokens + corpus.validation.stats.tokens
+    print("prepared tokens \(count) ms \(ms) tokens_per_second \(1000.0*f64(count)/ms)")
+    return .ok(())
+}
+func stats(_ name: StaticString, _ part: data.Partition, _ sequence: Int) {
+    let s = part.stats
+    var size = 0
+    var largest = 0
+    for shard in part.shards {
+        size += shard.bytes
+        largest = core.max(largest, shard.bytes)
+    }
+    let capacity = core.max(1, s.windows * sequence)
+    print(
+        "\(name) documents \(s.documents) windows \(s.windows) shards \(part.shards.count()) tokens \(s.tokens) supervised \(s.supervised) utilization \(f64(s.tokens)/f64(capacity)) coverage \(f64(s.supervised)/f64(core.max(1,s.tokens))) bytes \(size) largest_shard \(largest)"
+    )
+}
+func scan(_ corpus: data.Corpus, epochs: Int) -> Result<(), l.Error> uses system.Files,
+    system.Clock {
+    var batches = tokens.PackedBatch.create(sequence: corpus.sequence, batch: 4)?
+    var loader = data.DataLoader.create(corpus)?
+    for epoch in 0..<epochs {
+        var supervised = 0
+        var occupied = 0
+        var count = 0
+        let start = now()?
+        while count < corpus.training.stats.windows {
+            count += loader.next(&batches)?
+            supervised += batches.valid()
+            for r in batches.rows() {
+                if r.position >= 0 {
+                    occupied += 1
+                }
+            }
+        }
+        let ms = elapsed(start, now()?)
+        if supervised != corpus.training.stats.supervised || occupied !=
+            corpus.training.stats.tokens || count != corpus.training.stats.windows {
+            return .err(.invalid_data)
+        }
+        print(
+            "epoch \(epoch+1) windows \(count) tokens \(occupied) supervised \(supervised) ms \(ms) tokens_per_second \(1000.0*f64(occupied)/ms)"
+        )
+    }
+    return .ok(())
+}
+func show(_ ids: core.Buffer<i32>, _ tokenizer: tokens.Bpe) -> Result<(), l.Error> {
+    let n = ids.count()
+    if n == 0 {
+        return .ok(())
+    }
+    let encoded = l.Indices.from(l.matrix_shape(n, 1), consume ids)?
+    let raw = tokenizer.decode(encoded)?
+    // The window may stop in the middle of a UTF-8 scalar.
+    let span = raw.span()
+    for tail in 0..<core.min(4, span.count) {
+        if case .ok(let sample) = text.validate(span[0..<span.count - tail]) {
+            print("sample \(sample)")
+            break
+        }
+    }
+    return .ok(())
+}
+func preview(_ corpus: data.Corpus) -> Result<(), l.Error> uses system.Files {
+    print(
+        "vocabulary \(corpus.vocabulary()) sequence \(corpus.sequence) sft \(corpus.sft) identity \(corpus.identity)"
+    )
+    stats("train", corpus.training, corpus.sequence)
+    stats("validation", corpus.validation, corpus.sequence)
+    var loader = data.DataLoader.create(corpus, shuffle: false)?
+    var batch = tokens.PackedBatch.create(sequence: corpus.sequence, batch: 1)?
+    let _ = loader.next(&batch)?
+    var ids = core.buffer<i32>(capacity: corpus.sequence)
+    if let tok = corpus.external {
+        for row in batch.rows() {
+            if row.position >= 0 {
+                ids.append(i32(row.target))
+            }
+        }
+        let preview = tok.decode_ids(ids.span(), skip_special: true)?
+        if case .ok(let v) = text.validate(preview.span()) {
+            print("\(v)")
+        }
+        return .ok(())
+    }
+    for row in batch.rows() {
+        if row.position < 0 {
+            break
+        }
+        if row.position == 0 && Int(row.input) < corpus.tokenizer.vocabulary() {
+            ids.append(i32(row.input))
+        }
+        if Int(row.target) < corpus.tokenizer.vocabulary() {
+            ids.append(i32(row.target))
+        }
+        if Int(row.target) == corpus.vocabulary() - 1 {
+            show(consume ids, corpus.tokenizer)?
+            ids = core.buffer<i32>(capacity: 32)
+        }
+    }
+    return show(consume ids, corpus.tokenizer)
+}
+func now() -> Result<system.Time, l.Error> uses system.Clock {
+    guard case .ok(let t) = system.Clock.monotonic() else {
+        return .err(.device)
+    }
+    return .ok(t)
+}
+func elapsed(_ a: system.Time, _ b: system.Time) -> f64 {
+    return f64(b.seconds - a.seconds) * 1000.0 + f64(b.nanoseconds - a.nanoseconds) / 1000000.0
+}
+struct Options {
+    var batch: Int = 4
+    var seed: Int = 67
+    var steps: Int = 10
+    var every: Int = 0
+    var checkpoint: core.Array<u8>
+    var resume: core.Array<u8>
+    var source: core.Array<u8>
+    var weights: core.Array<u8>
+    let evaluate: Bool
+}
+func run<B: l.Backend>(_ backend: B, _ corpus: data.Corpus, _ opt: Options) -> Result<(), l.Error>
+    uses system.Files, system.Entropy, system.Clock {
+    if opt.batch < 1 || opt.batch > 4096 / corpus.sequence || opt.steps < 1 || (
+        (opt.every > 0 || opt.evaluate) && corpus.validation.stats.windows == 0
+    ) {
+        print("require positive steps, at most 4096 rows and a validation split for evaluation")
+        return .err(.invalid_data)
+    }
+    let exp = data.Experiment.create(
+        corpus,
+        backend: backend.name(),
+        batch: opt.batch,
+        seed: u64(opt.seed)
+    )?
+    var session = backend.prepare(exp.update.plan)?
+    var archive: Optional<core.Array<u8>> = .none
+    let from = if opt.evaluate { opt.checkpoint } else { opt.resume }
+    if from.count() > 0 {
+        let path = data.Path.resolve(from.span())?
+        archive = .some(train.load(path.parent, name: path.name.span(), limit: 268435456)?)
+    } else if opt.evaluate {
+        return .err(.checkpoint)
+    }
+    var cursor = train.Cursor(step: 0, sample: 0, key: u64(opt.seed))
+    if opt.source.count() > 0 || opt.weights.count() > 0 {
+        if from.count() != 0 || opt.evaluate {
+            return .err(.invalid_data)
+        }
+        let original = data.Corpus.open(opt.source)?
+        let source = data.Experiment.create(
+            original,
+            backend: backend.name(),
+            batch: opt.batch,
+            seed: u64(opt.seed)
+        )?
+        let path = data.Path.resolve(opt.weights.span())?
+        let bytes = train.load(path.parent, name: path.name.span(), limit: 268435456)?
+        var trained = backend.prepare(source.update.plan)?
+        let _ = source.initialize(&trained, archive: .some(bytes))?
+        cursor = exp.start_from(&session, source: source, trained: trained)?
+    } else {
+        cursor = exp.initialize(&session, archive: archive)?
+    }
+    var loader = data.DataLoader.create(corpus, seed: cursor.key, position: cursor.sample)?
+    var batch = tokens.PackedBatch.create(sequence: corpus.sequence, batch: opt.batch)?
+    let steps = if opt.evaluate { 1 } else { opt.steps }
+    let dest = if opt.checkpoint.count() > 0 { opt.checkpoint } else { opt.resume }
+    for i in 0..<steps {
+        if !opt.evaluate {
+            let start = now()?
+            let n = loader.next(&batch)?
+            let loaded = now()?
+            let loss = exp.step(&session, batch, cursor: &cursor, windows: n)?
+            let ms = elapsed(start, now()?)
+            print(
+                "step \(cursor.step) loss \(loss) windows \(cursor.sample) supervised \(batch.valid()) loader_ms \(elapsed(start,loaded)) ms \(ms) tokens_per_second \(1000.0*f64(batch.valid())/ms)"
+            )
+        }
+        let periodic = opt.every > 0 && cursor.step % opt.every == 0
+        if opt.evaluate || periodic {
+            var evaluation = backend.prepare(exp.forward)?
+            let mean = exp.evaluate(session, &evaluation)?
+            let value = mean.value()?
+            print(
+                "validation step \(cursor.step) loss \(value) perplexity \(math.exp(value)) supervised \(mean.count)"
+            )
+        }
+        if !opt.evaluate && dest.count() > 0 && (periodic || i == steps - 1) {
+            let path = data.Path.resolve(dest.span())?
+            let bytes = train.checkpoint(
+                exp.update,
+                session,
+                identity: exp.identity,
+                cursor: cursor
+            )?
+            train.save(path.parent, name: path.name.span(), bytes: bytes.span())?
+        }
+    }
+    return .ok(())
+}
+
+func command() -> Result<(), l.Error> uses system.Environment, system.Files, system.Entropy,
+    system.Clock {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else {
+        return .err(.invalid_data)
+    }
+    if args.count() >= 2 && same(args[1], "tokenizer") {
+        return tokenizer_command(args)
+    }
+    if args.count() >= 2 && same(args[1], "measure") {
+        return measure_command(args)
+    }
+    if args.count() >= 2 && same(args[1], "eval") {
+        return eval_command(args)
+    }
+    if args.count() >= 3 && same(args[1], "sae") {
+        return sae_command(args)
+    }
+    if args.count() >= 2 && (
+        same(args[1], "activations") || same(args[1], "patch") || same(args[1], "trace") ||
+            same(args[1], "lens") || same(args[1], "discover")
+    ) {
+        return study_command(args)
+    }
+    if args.count() >= 3 && same(args[1], "export") && same(args[2], "--run-dir") {
+        return export_run(args)
+    }
+    if args.count() >= 3 && (
+        (same(args[1], "inspect") && same(args[2], "--model")) || same(args[1], "logits") ||
+            same(args[1], "generate") || same(args[1], "export")
+    ) {
+        return model_command(args)
+    }
+    if args.count() == 2 && same(args[1], "--help") {
+        print("corpus prepare --input FILE [--input FILE ...] --output NEW_DIR")
+        print("  [--task pretrain|sft] [--format text|jsonl] [--separator LINE]")
+        print("  [--validation FILE | --validation-fraction F] [--sequence N] [--seed N]")
+        print(
+            "  [--tokenizer bytes|bpe | --tokenizer-from DIR | --tokenizer-from-model DIR] [--vocab-size N]"
+        )
+        print(
+            "  [--sample-bytes N] [--shard-bytes N] [--text-field NAME] [--special literal|allow|reject]"
+        )
+        print("  [--prompt-field NAME] [--completion-field NAME]")
+        tokenizer_help()
+        print("model activations --model DIR --prompt TEXT --output NEW_DIR [--verify]")
+        print(
+            "model patch --model DIR --output NEW_DIR --clean TEXT --corrupt TEXT --positive TEXT --negative TEXT"
+        )
+        print("  Use --pairs FILE.jsonl in place of the four prompt and target arguments.")
+        print(
+            "model trace --receiver layers.L.value.H [--receiver-position N] with the same pair options as patch"
+        )
+        print("model discover [--top-k N] with the same pair and site options as patch or trace")
+        print("model sae collect --model DIR --input PROMPTS.txt --site KEY --output NEW_DIR")
+        print(
+            "model sae train --data DIR [--site KEY] [--features N --batch N --steps N --lr R --penalty P --seed N] --output NEW_DIR"
+        )
+        print("model sae analyze --data DIR --sae DIR [--batch N --top-k N] --output NEW_DIR")
+        print(
+            "model sae discover --model DIR --sae DIR --select PAIRS.jsonl --eval PAIRS.jsonl [--controls PAIRS.jsonl --top-k N] --output NEW_DIR"
+        )
+        print(
+            "model sae edit --model DIR --sae DIR --prompt TEXT --positive TOKEN --negative TOKEN --feature N [--position N] (--scale N | --add N) --output NEW_DIR"
+        )
+        print(
+            "  [--sites residual,attention,mlp,head,pattern,value,kv_value] [--heads N|START:END]"
+        )
+        print(
+            "model lens --model DIR --prompt TEXT --positive TEXT [--negative TEXT] --output NEW_DIR"
+        )
+        print("  [--layers START:END] [--max-capture-mib N]")
+        print("  [--adapter DIR] [--device cpu|metal] [--workers N] [--repeat N]")
+        print(
+            "model eval --input SUITE.jsonl --output NEW_DIR [--tokens] [--boundary strict|separate] [--stride N]"
+        )
+        print(
+            "  --model DIR [--adapter DIR] [--device cpu|metal|metal-flash|metal-tiled|metal-online] [--workers N --batch N --sequence N]"
+        )
+        print("  --run-dir DIR [--best | --step N | --all-checkpoints]")
+        print(
+            "model eval --validate-data DIR --input SUITE.jsonl [--boundary strict|separate --stride N]"
+        )
+        print("model inspect --model DIR [--prompt TEXT]")
+        print("model generate --model DIR [--adapter DIR] | --run-dir DIR [--best | --step N]")
+        print("  or --data DIR --checkpoint FILE [--checkpoint-batch N --checkpoint-seed N]")
+        print(
+            "  [--prompt TEXT ...] [--device cpu|metal|metal-flash|metal-online|metal-tiled] [--workers N]"
+        )
+        print(
+            "  [--max-new-tokens N] [--temperature F --top-k N --top-p F --seed N] [--batch N | --no-cache]"
+        )
+        print("  [--stream] [--output NEW_FILE] [--ignore-eos] [--repeat N]")
+        print("  [--timings with --ignore-eos and a single prompt]")
+        print(
+            "model logits --model DIR [--adapter DIR] --prompt TEXT [--reference] [--output FILE]"
+        )
+        print(
+            "model export --model DIR [--adapter DIR] | --run-dir DIR [--best] --output NEW_DIR [--format huggingface|peft] [--shard-bytes N]"
+        )
+        print("model export --run-dir DIR [--best | --step N] --format limba --output NEW_DIR")
+        print("  or --data DIR --checkpoint FILE [--checkpoint-batch N --checkpoint-seed N]")
+        print("corpus inspect --data DIR [--scan-epochs N]")
+        print(
+            "corpus train --data DIR --model DIR [--recompute] [--workers N] [--export-final NEW_DIR]"
+        )
+        print("  [--adapter DIR | --lora-rank N [--lora-alpha F] [--lora-targets q_proj,v_proj]]")
+        print("  [--plan-only] [--memory-limit-mib N]")
+        print("corpus train --data DIR [--steps N] [--eval-every N] [--checkpoint FILE]")
+        print("  [--resume FILE | --init-from FILE --source-data DIR]")
+        print("corpus evaluate --data DIR --checkpoint FILE")
+        print(
+            "train and evaluate accept --batch N --seed N --device cpu|metal|metal-flash|metal-online|metal-tiled"
+        )
+        print(
+            "corpus train --data DIR [--run-dir NEW_DIR] [--max-steps N | --epochs N | --max-tokens N]"
+        )
+        print("  [--accumulate N] [--lr F] [--schedule constant|linear|cosine] [--min-lr F]")
+        print("  [--warmup-steps N | --warmup-tokens N] [--weight-decay F] [--clip F]")
+        print("  [--log-every N] [--save-every N] [--keep-last N] [--patience N] [--min-delta F]")
+        print(
+            "  [--architecture transformer|looped-transformer] [--iterations N] [--dropout P] [--recompute]"
+        )
+        print("  [--intermediate-weight W]   fraction of loss across earlier loop passes, 0 <= W < 1")
+        print(
+            "  Looped models support --iterations N for generate, logits, eval, inspection and SAE studies."
+        )
+        print("  [--width N] [--layers N] [--heads N] [--freeze-embeddings] [--freeze-layers N]")
+        print("  [--no-decay-bias-norm] [--embedding-lr-multiplier F] [--init-from RUN_DIR]")
+        print("  [--profile NEW_FILE [--profile-step N] [--profile-eager]]")
+        print("  [--sample-every N --sample-prompt TEXT ... --sample-max-new-tokens N]")
+        print("  [--sample-temperature F --sample-top-k N --sample-top-p F --sample-seed N]")
+        print("  [--init-seed N --data-seed N --dropout-seed N] [--max-tokens N --exact-tokens]")
+        print(
+            "model measure --run-dir DIR [--batch N --warmup N --repetitions N | --verify-only]"
+        )
+        print("corpus train --run-dir DIR --resume-latest [--steps N]")
+        print("corpus evaluate --run-dir DIR [--best]")
+        return .ok(())
+    }
+    if args.count() > 1 && (same(args[1], "train") || same(args[1], "evaluate")) {
+        var j = 2
+        while j < args.count() {
+            let k = args[j]
+            if !same(k, "--steps") && !same(k, "--data") && !same(k, "--device") &&
+                !same(k, "--batch") && !same(k, "--seed") && !same(k, "--eval-every") &&
+                !same(k, "--checkpoint") && !same(k, "--resume") && !same(k, "--source-data") &&
+                !same(k, "--init-from") {
+                return train_command(args)
+            }
+            j += 2
+        }
+    }
+    if args.count() < 4 || args.count() % 2 != 0 {
+        return .err(.invalid_data)
+    }
+    if same(args[1], "prepare") {
+        return prepare(args)
+    }
+    let inspect = same(args[1], "inspect")
+    let evaluate = same(args[1], "evaluate")
+    if !inspect && !evaluate && !same(args[1], "train") {
+        return .err(.invalid_data)
+    }
+    var path = literal("")
+    var epochs = 0
+    var device = literal("cpu")
+    var opt = Options(
+        checkpoint: literal(""),
+        resume: literal(""),
+        source: literal(""),
+        weights: literal(""),
+        evaluate: evaluate
+    )
+    var i = 2
+    while i < args.count() {
+        let k = args[i]
+        let v = args[i + 1]
+        if same(k, "--data") {
+            path = v
+        } else if inspect && same(k, "--scan-epochs") {
+            epochs = integer(v)?
+        } else if inspect {
+            return .err(.invalid_data)
+        } else if same(k, "--device") {
+            device = v
+        } else if same(k, "--batch") {
+            opt.batch = integer(v)?
+        } else if same(k, "--steps") {
+            opt.steps = integer(v)?
+        } else if same(k, "--seed") {
+            opt.seed = integer(v)?
+        } else if same(k, "--eval-every") {
+            opt.every = integer(v)?
+        } else if same(k, "--checkpoint") {
+            opt.checkpoint = v
+        } else if same(k, "--resume") {
+            opt.resume = v
+        } else if same(k, "--source-data") {
+            opt.source = v
+        } else if same(k, "--init-from") {
+            opt.weights = v
+        } else {
+            return .err(.invalid_data)
+        }
+        i += 2
+    }
+    if path.count() == 0 || (evaluate && opt.resume.count() > 0) {
+        return .err(.invalid_data)
+    }
+    let corpus = data.Corpus.open(path)?
+    if inspect {
+        preview(corpus)?
+        if epochs > 0 {
+            scan(corpus, epochs: epochs)?
+        }
+        return .ok(())
+    }
+    if let _ = corpus.external {
+        return .err(.invalid_data)
+    }
+    if same(device, "cpu") {
+        return run(cpu.Cpu(), corpus, opt)
+    }
+    if let gpu = metal_backend(device) {
+        return run(gpu, corpus, opt)
+    }
+    return .err(.invalid_data)
+}
+func main() -> Int {
+    switch command() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            io.eprint_line(error)
+            io.eprint_line(
+                "corpus prepare --input FILE --output NEW_DIR | inspect --data DIR | train --data DIR | evaluate --data DIR --checkpoint FILE"
+            )
+            return 1
+    }
+}

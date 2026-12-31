@@ -1,0 +1,34 @@
+[package]
+name = "corpus"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+
+[dependencies]
+limba_runtime = { path = "../../packages/limba_runtime" }
+limba_eval = { path = "../../packages/limba_eval" }
+limba_hf = { path = "../../packages/limba_hf" }
+limba_io = { path = "../../packages/limba_io" }
+limba_data = { path = "../../packages/limba_data" }
+limba = { path = "../.." }
+limba_cpu = { path = "../../packages/limba_cpu" }
+limba_metal = { path = "../../packages/limba_metal" }
+limba_nn = { path = "../../packages/limba_nn" }
+limba_train = { path = "../../packages/limba_train" }
+limba_models = { path = "../../packages/limba_models" }
+limba_interp = { path = "../../packages/limba_interp" }
+limba_sae = { path = "../../packages/limba_sae" }
+limba_text = { path = "../../packages/limba_text" }
+
+[profile.debug]
+optimization = 0
+overflow-checks = true
+
+[profile.release]
+optimization = 2
+overflow-checks = true
+
+[test]
+timeout = 180
+steps = 200000000
+leaks = "fail"

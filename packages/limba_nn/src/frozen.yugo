@@ -1,0 +1,103 @@
+import core
+import limba as l
+
+public struct FrozenWeights<B: l.WeightBackend>: l.Backend {
+    public typealias Engine = B.Engine
+    public let backend: B
+    public let state: StateDict
+    let bindings: core.Array<l.WeightBinding<B.Weight>>
+
+    public static func create(_ backend: B, _ parameters: borrowing Parameters)
+        -> Result<FrozenWeights<B>, l.Error> {
+        return FrozenWeights<B>.freeze(consume backend, parameters.state_dict())
+    }
+
+    public static func restore(
+        _ backend: B,
+        _ parameters: borrowing Parameters,
+        _ state: StateDict
+    ) -> Result<FrozenWeights<B>, l.Error> {
+        let items = parameters.items()
+        let values = state.named().resolve(
+            items,
+            if let _ = state.aliases { parameters.aliases } else { .none }
+        )?
+        var entries = core.buffer<Parameter>(capacity: items.count)
+        for i in 0..<items.count {
+            let p = items[i]
+            entries.append(
+                Parameter(
+                    layer: p.layer,
+                    name: p.name,
+                    value: p.value,
+                    initial: values[i],
+                    path: p.path,
+                    role: p.role,
+                    trainable: p.trainable
+                )
+            )
+        }
+        return FrozenWeights<B>.freeze(
+            consume backend,
+            StateDict(entries: core.freeze(consume entries), aliases: parameters.aliases)
+        )
+    }
+
+    static func freeze(_ backend: B, _ state: StateDict) -> Result<FrozenWeights<B>, l.Error> {
+        var bindings = core.buffer<l.WeightBinding<B.Weight>>(capacity: state.entries.count())
+        for p in state.entries {
+            let weight = backend.freeze(p.initial)?
+            bindings.append(l.WeightBinding<B.Weight>(input: p.value, weight: weight))
+        }
+        return .ok(
+            FrozenWeights<B>(
+                backend: consume backend,
+                state: state,
+                bindings: core.freeze(consume bindings)
+            )
+        )
+    }
+
+    public func name() -> StaticString {
+        return self.backend.name()
+    }
+    public func available() -> Bool {
+        return self.backend.available()
+    }
+    public func supports(_ op: Int) -> Bool {
+        return self.backend.supports(op)
+    }
+    public func numerics() -> l.Numerics {
+        return self.backend.numerics()
+    }
+    public func storage(_ plan: l.Plan) -> Result<l.StorageEstimate, l.Error> {
+        var estimate = self.backend.storage(plan)?
+        estimate.shared_bytes = plan.with_weights(self.bindings.span())?.shared_bytes()
+        return .ok(estimate)
+    }
+    public func prepare(_ plan: l.Plan) -> Result<B.Engine, l.Error> {
+        return self.backend.prepare_shared(plan, self.bindings.span())
+    }
+    public func prepare_for(_ plan: l.Plan, _ parameters: borrowing Parameters) -> Result<B.Engine,
+        l.Error> {
+        if parameters.items().count != self.bindings.count() {
+            return .err(.invalid_binding)
+        }
+        var mapped = core.buffer<l.WeightBinding<B.Weight>>(capacity: self.bindings.count())
+        for p in parameters.items() {
+            for i in 0..<self.bindings.count() {
+                let key = self.state.entries[i]
+                if key.key() == p.key() {
+                    mapped.append(
+                        l.WeightBinding<B.Weight>(input: p.value, weight: self.bindings[i].weight)
+                    )
+                    break
+                }
+            }
+        }
+        if mapped.count() != self.bindings.count() {
+            return .err(.invalid_binding)
+        }
+        return self.backend.prepare_shared(plan, mapped.span())
+    }
+}

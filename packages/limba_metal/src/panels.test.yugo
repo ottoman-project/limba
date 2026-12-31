@@ -1,0 +1,120 @@
+import core
+import limba as l
+import gpu
+
+func panel_input(_ x: WriteSpan<f32>, _ seed: Int) {
+    for i in 0..<x.count {
+        x[i] = f32((i * seed + 1) % 31 - 15) / 32.0
+    }
+}
+
+@test func panel_layouts() -> Result<(), gpu.Error> {
+    let device = gpu.Device.system()?
+    let m = 32
+    let k = 32
+    let n = 64
+    var a = device.buffer<f32>(count: m * k)?
+    var b = device.buffer<f32>(count: k * n)?
+    var y = device.buffer<f32>(count: m * n)?
+    panel_input(a.write(), 7)
+    panel_input(b.write(), 11)
+    for layout in 0..<7 {
+        let left = layout == 1 || layout == 3
+        let right = layout == 2 || layout == 5
+        let pending = device.submit { [
+            a = borrow a,
+            b = borrow b,
+            y = inout y,
+            m,
+            k,
+            n,
+            layout,
+            left,
+            right
+        ] batch in
+            let x = a.pointee.read()
+            let w = b.pointee.read()
+            let out = y.pointee.write()
+            if layout == 3 {
+                run_weight_panel<true>(&batch, m, k, n, x, w, w, consume out)
+            } else if layout == 4 {
+                run_projection<false, true>(&batch, m, k, n, x, w, w[0..<n], consume out)
+            } else if layout == 5 {
+                run_projection<true, true>(&batch, m, k, n, x, w, w, consume out)
+            } else if layout == 6 {
+                run_residual(&batch, m, k, n, x, w, w[0..<n], w, consume out)
+            } else {
+                run_panel(&batch, m, k, n, x, w, consume out, left: left, right: right)
+            }
+        }
+        gpu.wait(consume pending)?
+        let x = a.read()
+        let w = b.read()
+        let out = y.read()
+        for i in 0..<m {
+            for j in 0..<n {
+                var expected: f64 = 0
+                for h in 0..<k {
+                    let u = if left { x[h * m + i] } else { x[i * k + h] }
+                    let v = if right { w[j * k + h] } else { w[h * n + j] }
+                    expected += f64(u) * f64(v)
+                }
+                if layout == 3 || layout == 5 || layout == 6 {
+                    expected += f64(w[i * n + j])
+                }
+                if layout == 4 || layout == 6 {
+                    expected += f64(w[j])
+                }
+                assert(expected == f64(out[i * n + j]))
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func projection_gradient_placement() -> Result<(), l.Error> {
+    for mode in 0..<5 {
+        var t = l.Tape.create()
+        let w = t.input(l.matrix_shape(256, 256))?
+        let x = t.input(l.matrix_shape(1024, 256))?
+        let g = t.input(x.size)?
+        let other = t.input(x.size)?
+        let dx = t.mm(g, t.matrix_transpose(w)?)?
+        let a = if mode == 1 { dx } else { x }
+        let b = if mode == 2 { other } else if mode == 3 { dx } else { g }
+        let dw = t.mm(t.matrix_transpose(a)?, b)?
+        let input = if mode == 4 { t.add(other, dx)? } else { dx }
+        let plan = t.plan(core.read_span([input, dw]))?
+        let (_, groups) = prepare_groups(plan, enabled: true, ordered: false, flash: false)?
+        assert(groups[0].gradients == (mode == 0 || mode == 4))
+        if mode == 4 {
+            assert(groups[0].length == 5 && groups[0].skip == 2)
+        }
+        let (_, plain) = prepare_groups(plan, enabled: false, ordered: false, flash: false)?
+        assert(!plain[0].gradients)
+    }
+    return .ok(())
+}
+
+@test func projection_gradient_reuse() -> Result<(), l.Error> {
+    for spare in [false, true] {
+        var t = l.Tape.create()
+        let w = t.input(l.matrix_shape(256, 256))?
+        let src = t.input(l.matrix_shape(1024, 256))?
+        let seed = t.input(src.size)?
+        let prior = t.input(src.size)?
+        let x = t.affine(src, 2)?
+        let temp = if spare { t.affine(seed, 3)? } else { seed }
+        let g = t.affine(temp, 4)?
+        let dx = t.mm(g, t.matrix_transpose(w)?)?
+        let dw = t.mm(t.matrix_transpose(x)?, g)?
+        let input = t.add(prior, dx)?
+        let plan = t.plan(core.read_span([dw, input]))?
+        let (placed, groups) = prepare_groups(plan, enabled: true, ordered: false, flash: true)?
+        let first = if spare { 3 } else { 2 }
+        assert(groups[first].gradients == spare)
+        assert(placed.storage[input.id] == placed.storage[if spare { temp.id } else { x.id }])
+        assert(placed.slots.count() == plan.inputs.count() + first + 1)
+    }
+    return .ok(())
+}

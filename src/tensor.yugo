@@ -1,0 +1,455 @@
+import core
+
+public enum Error: core.Equatable, core.Format {
+    case shape
+    case bounds
+    case foreign_value
+    case missing_gradient
+    case unsupported
+    case invalid_binding
+    case duplicate
+    case device
+    case exhausted
+    case invalid_data
+    case checkpoint
+    case legacy_checkpoint_export_with_v1
+}
+
+public struct Shape: core.Equatable, core.Format {
+    public let rows: Int
+    public let cols: Int
+    public let rank: Int = 2
+    let first_: Int = 0
+    let second_: Int = 0
+    let large_: Optional<core.Array<Int>> = .none
+    public func valid() -> Bool {
+        return self.rows > 0 && self.cols > 0 && self.rows <= (Int.max_value / 8) / self.cols
+    }
+    public func count() -> Int {
+        return self.rows * self.cols
+    }
+    public func axis(_ i: Int) -> Result<Int, Error> {
+        if i < -self.rank || i >= self.rank {
+            return .err(.bounds)
+        }
+        return .ok(if i < 0 { self.rank + i } else { i })
+    }
+    public func dim(_ i: Int) -> Result<Int, Error> {
+        let a = self.axis(i)?
+        return .ok(self.extent(a))
+    }
+    func extent(_ a: Int) -> Int {
+        if let dims = self.large_ {
+            return dims[a]
+        }
+        if a == self.rank - 1 {
+            return self.cols
+        }
+        if self.rank == 2 {
+            return self.rows
+        }
+        if a == 0 {
+            return self.first_
+        }
+        if self.rank == 3 {
+            return self.rows / self.first_
+        }
+        if a == 1 {
+            return self.second_
+        }
+        return self.rows / self.first_ / self.second_
+    }
+    public func dimensions() -> core.Array<Int> {
+        if let dims = self.large_ {
+            return dims
+        }
+        var dims = core.buffer<Int>(capacity: self.rank)
+        for i in 0..<self.rank {
+            dims.append(self.extent(i))
+        }
+        return core.freeze(consume dims)
+    }
+    public func equals(_ other: borrowing Self) -> Bool {
+        if self.rows != other.rows || self.cols != other.cols || self.rank != other.rank ||
+            self.first_ != other.first_ || self.second_ != other.second_ {
+            return false
+        }
+        if self.rank > 4 {
+            for i in 0..<self.rank {
+                if self.extent(i) != other.extent(i) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+}
+
+public func matrix_shape(_ rows: Int, _ cols: Int) -> Shape {
+    return Shape(rows: rows, cols: cols)
+}
+public func scalar() -> Shape {
+    return Shape(rows: 1, cols: 1, rank: 0)
+}
+public func shape<const N: Int>(_ dims: [Int; N]) -> Result<Shape, Error> {
+    return dimensions(core.read_span(dims))
+}
+public func dimensions(_ dims: ReadSpan<Int>) -> Result<Shape, Error> {
+    var count = 1
+    for n in dims {
+        if n <= 0 || n > (Int.max_value / 8) / count {
+            return .err(.shape)
+        }
+        count *= n
+    }
+    let r = dims.count
+    if r == 0 {
+        return .ok(scalar())
+    }
+    let c = dims[r - 1]
+    var other: Optional<core.Array<Int>> = .none
+    if r > 4 {
+        var out = core.buffer<Int>(capacity: r)
+        for n in dims {
+            out.append(n)
+        }
+        other = .some(core.freeze(consume out))
+    }
+    return .ok(
+        Shape(
+            rows: count / c,
+            cols: c,
+            rank: r,
+            first_: if r >= 3 { dims[0] } else { 0 },
+            second_: if r >= 4 { dims[1] } else { 0 },
+            large_: other
+        )
+    )
+}
+
+public enum DType: core.Equatable, core.Format {
+    case float32
+    case int32
+    case boolean
+    public func bytes() -> Int {
+        return 4
+    }
+}
+
+public struct Layout {
+    public let size: Shape
+    public let offset: Int = 0
+    let steps_: Optional<core.Array<Int>> = .none
+    public func contiguous() -> Bool {
+        if let steps = self.steps_ {
+            var span = 1
+            var i = self.size.rank
+            while i > 0 {
+                i -= 1
+                let n = self.size.extent(i)
+                if n > 1 && steps[i] != span {
+                    return false
+                }
+                span *= n
+            }
+        }
+        return true
+    }
+    func plain() -> Bool {
+        return self.offset == 0 && self.contiguous()
+    }
+    func step(_ i: Int) -> Int {
+        if let s = self.steps_ {
+            return s[i]
+        }
+        var result = 1
+        for j in i + 1..<self.size.rank {
+            result *= self.size.extent(j)
+        }
+        return result
+    }
+    public func stride(_ axis: Int) -> Result<Int, Error> {
+        let i = self.size.axis(axis)?
+        return .ok(self.step(i))
+    }
+    func locate(_ flat: Int) -> Int {
+        if let steps = self.steps_ {
+            var i = self.size.rank
+            var j = flat
+            var pos = self.offset
+            while i > 0 {
+                i -= 1
+                let n = self.size.extent(i)
+                pos += (j % n) * steps[i]
+                j /= n
+            }
+            return pos
+        }
+        return self.offset + flat
+    }
+    func permuted(_ order: ReadSpan<Int>) -> Result<Layout, Error> {
+        if order.count != self.size.rank {
+            return .err(.shape)
+        }
+        var dims = core.buffer<Int>(capacity: order.count)
+        var strides = core.buffer<Int>(capacity: order.count)
+        var used = core.buffer_repeating(false, count: order.count)
+        for raw in order {
+            let a = self.size.axis(raw)?
+            if used[a] {
+                return .err(.bounds)
+            }
+            used[a] = true
+            dims.append(self.size.extent(a))
+            strides.append(self.step(a))
+        }
+        return .ok(
+            Layout(
+                size: dimensions(dims.span())?,
+                offset: self.offset,
+                steps_: .some(core.freeze(consume strides))
+            )
+        )
+    }
+    func sliced(_ axis: Int, _ start: Int, _ count: Int) -> Result<Layout, Error> {
+        let a = self.size.axis(axis)?
+        if start < 0 || count < 1 || start > self.size.extent(a) - count {
+            return .err(.bounds)
+        }
+        var dims = core.copy_to_buffer(self.size.dimensions())
+        dims[a] = count
+        var strides = core.buffer<Int>(capacity: self.size.rank)
+        for i in 0..<self.size.rank {
+            strides.append(self.step(i))
+        }
+        return .ok(
+            Layout(
+                size: dimensions(dims.span())?,
+                offset: self.offset + start *
+                    self.step(a),
+                steps_: .some(core.freeze(consume strides))
+            )
+        )
+    }
+    func expanded(_ size: Shape) -> Result<Layout, Error> {
+        let skip = size.rank - self.size.rank
+        if skip < 0 || !size.valid() {
+            return .err(.shape)
+        }
+        var strides = core.buffer_zeroed<Int>(count: size.rank)
+        for i in 0..<self.size.rank {
+            let n = self.size.extent(i)
+            if n == size.extent(i + skip) {
+                strides[i + skip] = self.step(i)
+            } else if n != 1 {
+                return .err(.shape)
+            }
+        }
+        return .ok(
+            Layout(
+                size: size,
+                offset: self.offset,
+                steps_: .some(core.freeze(consume strides))
+            )
+        )
+    }
+    func reform(_ size: Shape) -> Result<Layout, Error> {
+        if !size.valid() || self.size.count() != size.count() {
+            return .err(.shape)
+        }
+        if self.contiguous() {
+            return .ok(Layout(size: size, offset: self.offset))
+        }
+        var strides = core.buffer_zeroed<Int>(count: size.rank)
+        var i = self.size.rank
+        var j = size.rank
+        while i > 0 {
+            i -= 1
+            var n = self.size.extent(i)
+            if n == 1 {
+                continue
+            }
+            let step = self.step(i)
+            while i > 0 {
+                let v = self.size.extent(i - 1)
+                if v != 1 && self.step(i - 1) != step * n {
+                    break
+                }
+                n *= v
+                i -= 1
+            }
+            var used = 1
+            while j > 0 && (used < n || size.extent(j - 1) == 1) {
+                j -= 1
+                strides[j] = step * used
+                used *= size.extent(j)
+            }
+            if used != n {
+                return .err(.shape)
+            }
+        }
+        if j != 0 {
+            return .err(.shape)
+        }
+        return .ok(
+            Layout(
+                size: size,
+                offset: self.offset,
+                steps_: .some(core.freeze(consume strides))
+            )
+        )
+    }
+}
+
+public struct Tensor<T: Copyable> {
+    public let size: Shape
+    public let layout: Layout
+    let data_: core.Array<T>
+    public static func from(_ size: Shape, _ values: core.Buffer<T>) -> Result<Tensor<T>, Error> {
+        if !size.valid() || size.count() != values.count() {
+            return .err(.shape)
+        }
+        return .ok(
+            Tensor<T>(
+                size: size,
+                layout: Layout(size: size),
+                data_: core.freeze(consume values)
+            )
+        )
+    }
+    public static func of<const N: Int>(_ size: Shape, _ values: [T; N]) -> Result<Tensor<T>,
+        Error> {
+        return Tensor<T>.from(size, core.buffer_from(values))
+    }
+    func alias(_ l: Layout) -> Tensor<T> {
+        return Tensor<T>(size: l.size, layout: l, data_: self.data_)
+    }
+    public func view(_ size: Shape) -> Result<Tensor<T>, Error> {
+        return .ok(self.alias(self.layout.reform(size)?))
+    }
+    public func reshape(_ size: Shape) -> Result<Tensor<T>, Error> {
+        if case .ok(let v) = self.view(size) {
+            return .ok(v)
+        }
+        if !size.valid() || size.count() != self.size.count() {
+            return .err(.shape)
+        }
+        return .ok(Tensor<T>(size: size, layout: Layout(size: size), data_: self.dense()))
+    }
+    public func permute(_ order: ReadSpan<Int>) -> Result<Tensor<T>, Error> {
+        return .ok(self.alias(self.layout.permuted(order)?))
+    }
+    public func narrow(_ axis: Int, start: Int, count: Int) -> Result<Tensor<T>, Error> {
+        return .ok(self.alias(self.layout.sliced(axis, start, count)?))
+    }
+    public func transpose(_ first: Int, _ second: Int) -> Result<Tensor<T>, Error> {
+        let a = self.size.axis(first)?
+        let b = self.size.axis(second)?
+        var order = core.buffer<Int>(capacity: self.size.rank)
+        for i in 0..<self.size.rank {
+            order.append(if i == a { b } else if i == b { a } else { i })
+        }
+        return self.permute(order.span())
+    }
+    // Transpose of the folded matrix. Use transpose(i,j) to preserve rank.
+    public func transposed() -> Tensor<T> {
+        let size = matrix_shape(self.size.cols, self.size.rows)
+        if self.size.rank == 2 {
+            let l = Layout(
+                size: size,
+                offset: self.layout.offset,
+                steps_: .some(
+                    core.freeze(
+                        core.buffer_from([self.layout.step(1), self.layout.step(0)])
+                    )
+                )
+            )
+            return self.alias(l)
+        }
+        return Tensor<T>(
+            size: size,
+            layout: Layout(
+                size: size,
+                steps_: .some(core.freeze(core.buffer_from([1, self.size.cols])))
+            ),
+            data_: self.dense()
+        )
+    }
+    public func window(_ row: Int, _ col: Int, _ size: Shape) -> Result<Tensor<T>, Error> {
+        if self.size.rank != 2 || size.rank != 2 {
+            return .err(.shape)
+        }
+        let x = self.narrow(0, start: row, count: size.rows)?
+        return x.narrow(1, start: col, count: size.cols)
+    }
+    public func at(_ indices: ReadSpan<Int>) -> Result<T, Error> {
+        if indices.count != self.size.rank {
+            return .err(.bounds)
+        }
+        var pos = self.layout.offset
+        for i in 0..<indices.count {
+            if indices[i] < 0 || indices[i] >= self.size.extent(i) {
+                return .err(.bounds)
+            }
+            pos += self.layout.step(i) * indices[i]
+        }
+        return .ok(self.data_[pos])
+    }
+    public func get(_ row: Int, _ col: Int) -> Result<T, Error> {
+        if row < 0 || row >= self.size.rows || col < 0 || col >= self.size.cols {
+            return .err(.bounds)
+        }
+        return .ok(self.data_[self.layout.locate(row * self.size.cols + col)])
+    }
+    public func is_dense() -> Bool {
+        return self.layout.plain() && self.data_.count() == self.size.count()
+    }
+    public func dense() -> core.Array<T> {
+        if self.is_dense() {
+            return self.data_
+        }
+        var result = core.buffer<T>(capacity: self.size.count())
+        for i in 0..<self.size.count() {
+            result.append(self.data_[self.layout.locate(i)])
+        }
+        return core.freeze(consume result)
+    }
+}
+
+public typealias Matrix = Tensor<f32>
+public typealias Indices = Tensor<i32>
+public typealias Mask = Tensor<Bool>
+
+public func full(_ size: Shape, _ value: f32) -> Result<Matrix, Error> {
+    if !size.valid() {
+        return .err(.shape)
+    }
+    return Matrix.from(size, core.buffer_repeating(value, count: size.count()))
+}
+
+public struct Key {
+    public var state: u64
+    public mutating func next() -> u64 {
+        self.state = self.state &+ 0x9e3779b97f4a7c15
+        var z = self.state
+        z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+        return z ^ (z >> 31)
+    }
+    public mutating func split() -> Key {
+        return Key(state: self.next())
+    }
+    public mutating func uniform() -> f32 {
+        return f32(self.next() >> 40) / 16777216.0
+    }
+    public mutating func matrix(_ size: Shape, scale: f32) -> Result<Matrix, Error> {
+        if !size.valid() {
+            return .err(.shape)
+        }
+        var values = core.buffer<f32>(capacity: size.count())
+        for _ in 0..<size.count() {
+            values.append((self.uniform() * 2.0 - 1.0) * scale)
+        }
+        return Matrix.from(size, consume values)
+    }
+}

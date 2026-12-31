@@ -1,0 +1,237 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_nn as nn
+import limba_interp as inspect
+import limba_io as codec
+
+struct SweepGraph {
+    let model: runtime.Forward
+    let patch: inspect.Patch
+    let params: nn.Parameters
+    let factors: nn.Parameters
+    let plan: l.Plan
+    let attribution: Optional<inspect.AttributionPlan>
+
+    static func build(
+        _ bundle: borrowing runtime.Bundle,
+        _ reuse: Optional<runtime.Weights>,
+        _ opt: ModelOptions,
+        _ selector: inspect.SiteSelector,
+        _ rows: Int,
+        limit: Int,
+        differentiable: Bool = false
+    ) -> Result<SweepGraph, l.Error> {
+        var t = l.Tape.create()
+        var params = nn.Parameters.create(l.Key(state: 0))
+        var factors = nn.Parameters.create(l.Key(state: 0))
+        var patch = inspect.Patch.create(selector, limit: limit, differentiable: differentiable)?
+        let model = bundle.forward(
+            &t,
+            &params,
+            &factors,
+            &patch,
+            rows: rows,
+            adapter: opt.config,
+            reuse: reuse
+        )?
+        let plan = patch.plan(t, logits: model.logits)?
+        var attribution: Optional<inspect.AttributionPlan> = .none
+        if differentiable {
+            attribution = .some(patch.attribution(&t, logits: model.logits)?)
+        }
+        return .ok(
+            SweepGraph(
+                model: model,
+                patch: consume patch,
+                params: consume params,
+                factors: consume factors,
+                plan: plan,
+                attribution: attribution
+            )
+        )
+    }
+
+    func capture<S: l.Session>(_ session: inout S, _ pair: PromptPair) -> Result<(
+        f64, inspect.ActivationCache
+    ), l.Error> {
+        self.model.bind(&session, pair.clean.span())?
+        session.run(.replay)?
+        let clean = inspect.logit_difference(
+            session.download(self.model.logits)?,
+            positive: pair.positive,
+            negative: pair.negative
+        )?
+        return .ok((clean, self.patch.download(session)?))
+    }
+
+    func run<S: l.Session>(
+        _ session: inout S,
+        _ pair: PromptPair,
+        _ repeat_count: Int,
+        _ file: inout system.File,
+        _ group: inout GroupStats
+    ) -> Result<(), l.Error> uses system.Clock {
+        for rep in 0..<repeat_count {
+            let start = now()?
+            let (clean, cache) = self.capture(&session, pair)?
+            let captured = now()?
+            self.model.bind(&session, pair.corrupt.span())?
+            let results = self.patch.sweep(
+                &session,
+                logits: self.model.logits,
+                source: cache,
+                clean: clean,
+                positive: pair.positive,
+                negative: pair.negative
+            )?
+            let finish = now()?
+            let ms = elapsed(start, finish)
+            let sweep = elapsed(captured, finish)
+            print(
+                "pair \(pair.index) repeat \(rep) capture_ms \(elapsed(start,captured)) interventions \(results.count()) sweep_ms \(sweep) ms_per_intervention \(sweep/f64(results.count())) total_ms \(ms)"
+            )
+            if rep + 1 == repeat_count {
+                group.record(pair, results, &file, ms, sweep)?
+            }
+        }
+        return .ok(())
+    }
+}
+
+func patch_study<B: l.WeightBackend>(
+    _ backend: B,
+    _ job: Study,
+    _ bundle: borrowing runtime.Bundle,
+    _ selector: inspect.SiteSelector
+) -> Result<(), l.Error> uses system.Clock, system.Files {
+    let pairs = study_pairs(job, bundle)?
+    var lengths = core.buffer<Int>(capacity: 8)
+    for pair in pairs {
+        let rows = pair.clean.count()
+        let _ = check_capture_size(bundle.config, selector, rows, job.limit)?
+        var found = false
+        for n in lengths.span() {
+            if n == rows {
+                found = true
+            }
+        }
+        if !found {
+            lengths.append(rows)
+        }
+    }
+    var graph = SweepGraph.build(
+        bundle,
+        .none,
+        job.model,
+        selector,
+        lengths[0],
+        limit: job.limit,
+        differentiable: job.top_k > 0
+    )?
+    let base = graph.model.identity
+    let adapter = job.model.load_adapter(base, graph.factors)?
+    let weights = nn.FrozenWeights<B>.create(consume backend, graph.params)?
+    let dest = new_directory(job.model.output)?
+    var file = codec.create(dest, literal("results.jsonl"))?
+    var manifest = study_header(job, base, adapter, graph.patch.senders())?
+    if job.top_k > 0 {
+        append_json(
+            &manifest,
+            ",\"attribution\":\"gradient_times_difference\",\"top_k\":\(job.top_k)"
+        )?
+    }
+    if let receiver = selector.receiver {
+        codec.append(&manifest, ",\"method\":\"receiver_replay\",\"receiver\":")
+        codec.quote(&manifest, inspect.activation_key(receiver.site)?)?
+    }
+    append_json(
+        &manifest,
+        ",\"query_heads\":\(bundle.config.heads),\"kv_heads\":\(bundle.config.kv_heads)"
+    )?
+    codec.append(&manifest, ",\"metric\":\"positive_minus_negative\",\"pairs\":[")
+    for pair in pairs {
+        if pair.index > 0 {
+            manifest.append(44)
+        }
+        append_json(
+            &manifest,
+            "{\"index\":\(pair.index),\"line\":\(pair.line),\"positive\":\(pair.positive),\"negative\":\(pair.negative),\"clean\":"
+        )?
+        token_list(&manifest, pair.clean)
+        codec.append(&manifest, ",\"corrupt\":")
+        token_list(&manifest, pair.corrupt)
+        manifest.append(125)
+    }
+    codec.append(&manifest, "]}\n")
+    var summary = core.buffer<u8>(capacity: 512)
+    append_json(
+        &summary,
+        "{\"pairs\":\(pairs.count()),\"shared_weight_bytes\":\(graph.params.count()*4),\"groups\":["
+    )?
+    for rows in lengths.span() {
+        if rows != lengths[0] {
+            summary.append(44)
+            graph = SweepGraph.build(
+                bundle,
+                .some(runtime.Weights(state: weights.state, identity: base)),
+                job.model,
+                selector,
+                rows,
+                limit: job.limit,
+                differentiable: job.top_k > 0
+            )?
+        }
+        let sizes = check_capture_size(bundle.config, selector, rows, job.limit)?
+        if sizes.bytes() != graph.patch.bytes() {
+            return .err(.shape)
+        }
+        let storage = weights.backend.storage(graph.plan)?
+        var session = weights.prepare_for(graph.plan, graph.params)?
+        if let a = adapter {
+            graph.factors.load_state(&session, a.weights)?
+        }
+        graph.patch.bind(&session)?
+        print(
+            "rows \(rows) capture_bytes \(graph.patch.bytes()) head_bytes \(sizes.head_bytes) value_bytes \(sizes.value_bytes) kv_value_bytes \(sizes.kv_value_bytes) pattern_bytes \(sizes.pattern_bytes) plan_bytes \(storage.plan_bytes) workspace_bytes \(storage.workspace_bytes)"
+        )
+        var group = GroupStats.create(graph.patch.senders().count, rows, selector.receiver)?
+        if let attribution = graph.attribution {
+            group.reverse = .some(weights.backend.storage(attribution.plan)?)
+            var reverse = weights.prepare_for(attribution.plan, graph.params)?
+            if let a = adapter {
+                graph.factors.load_state(&reverse, a.weights)?
+            }
+            graph.patch.bind(&reverse)?
+            for pair in pairs {
+                if pair.clean.count() == rows {
+                    graph.discover(&session, &reverse, attribution, pair, job, &file, &group)?
+                }
+            }
+        } else {
+            for pair in pairs {
+                if pair.clean.count() == rows {
+                    graph.run(&session, pair, job.model.repeat_count, &file, &group)?
+                }
+            }
+        }
+        group.report(&summary, graph.patch, storage, sizes)?
+        for kind in selector.kinds {
+            write_heatmap(
+                dest,
+                group,
+                selector,
+                kind,
+                graph.patch.senders(),
+                bundle.tokenizer,
+                pairs,
+                lengths.count() > 1
+            )?
+        }
+    }
+    codec.append(&summary, "]}\n")
+    codec.save(dest, "summary.json", core.freeze(consume summary))?
+    return codec.save(dest, "manifest.json", core.freeze(consume manifest))
+}

@@ -1,0 +1,168 @@
+import core
+import limba as l
+import limba_models as models
+import limba_nn as nn
+import limba_cpu as cpu
+import limba_interp as inspect
+import limba_text as tokens
+
+@test func local_generation_matches_full_rows_and_rolls() -> Result<(), l.Error> {
+    let c = models.Config(vocabulary: 259, sequence: 3, width: 4, heads: 1, layers: 1, batch: 2)
+    var tape = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 12))
+    let decoder = models.generation_decoder(&tape, &p, c)?
+    var engine = cpu.Cpu().prepare(tape.plan(core.read_span([decoder.logits]))?)?
+    p.bind(&engine)?
+    var session = models.DecoderGenerationSession<cpu.CpuSession>.create(decoder, consume engine)?
+    let first = models.GenerationRequest(
+        id: 8,
+        prompt: core.array_from<i32, 2>([257, 256]),
+        max_new_tokens: 1
+    )
+    session.submit(first)?
+    if case .ok(_) = session.submit(first) {
+        return .err(.duplicate)
+    }
+    session.submit(
+        models.GenerationRequest(
+            id: 5,
+            prompt: core.array_from<i32,
+                5>([257, 3, 4, 5, 256]),
+            max_new_tokens: 2,
+            ignore_eos: true
+        )
+    )?
+    let scores = session.logits()?
+    assert(scores.size.rows == 2 && scores.size.cols == 259)
+    var t = l.Tape.create()
+    var ref = nn.Parameters.create(l.Key(state: 12))
+    var hooks = inspect.Pass()
+    let full = models.decoder(&t, &ref, c, &hooks)?
+    var source = cpu.Cpu().prepare(t.plan(core.read_span([full.logits]))?)?
+    ref.bind(&source)?
+    let indices = l.Indices.of(full.input.size, [257, 256, 0, 4, 5, 256])?
+    full.bind(&source, tokens.Batch(inputs: indices, targets: indices, valid: 5))?
+    source.run(.replay)?
+    let rows = source.download(full.logits)?
+    for j in 0..<259 {
+        assert(scores.get(0, j)? == rows.get(1, j)?)
+        assert(scores.get(1, j)? == rows.get(5, j)?)
+    }
+    let events = session.step()?
+    assert(events.count() == 2 && events[0].finished && !events[1].finished)
+    assert(session.available() == 1)
+    session.submit(first)?
+    let rolled = session.logits()?
+    let next = l.Indices.of(full.input.size, [257, 256, 0, 5, 256, events[1].token])?
+    full.bind(&source, tokens.Batch(inputs: next, targets: next, valid: 5))?
+    source.run(.replay)?
+    let expected = source.download(full.logits)?
+    for j in 0..<259 {
+        assert(rolled.get(0, j)? == scores.get(0, j)?)
+        assert(rolled.get(1, j)? == expected.get(5, j)?)
+    }
+    let done = session.step()?
+    assert(done[0].token == events[0].token && done[1].finished && session.active() == 0)
+    return .ok(())
+}
+
+@test func local_generation_framing_and_eos() -> Result<(), l.Error> {
+    let bpe = tokens.Bpe.from_merges(core.read_span([i32(195), 169]))?
+    let bytes = bpe.decode_ids(core.read_span([i32(257), 256, 258]), skip_special: true)?
+    assert(core.bytes_equal(bytes.span(), core.string_bytes("é")))
+    let c = models.Config(vocabulary: 259, sequence: 1, width: 2, heads: 1, layers: 1)
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    let decoder = models.generation_decoder(&t, &p, c)?
+    var engine = cpu.Cpu().prepare(t.plan(core.read_span([decoder.logits]))?)?
+    p.bind(&engine)?
+    var values = core.buffer_zeroed<f32>(count: 518)
+    values[514] = 2
+    values[516] = 1
+    engine.upload(decoder.embedding, l.Matrix.from(decoder.embedding.size, consume values)?)?
+    for item in p.items() {
+        if item.name == "final.weight" || item.name == "final.bias" {
+            engine.upload(
+                item.value,
+                l.full(item.value.size, if item.name == "final.bias" { 1 } else { 0 })?
+            )?
+        }
+    }
+    var session = models.DecoderGenerationSession<cpu.CpuSession>.create(decoder, consume engine)?
+    let prompt = core.array_from<i32, 1>([257])
+    session.submit(models.GenerationRequest(id: 0, prompt: prompt, max_new_tokens: 2))?
+    let end = session.step()?
+    assert(end[0].token == 258 && end[0].finished && session.active() == 0)
+    session.submit(
+        models.GenerationRequest(id: 0, prompt: prompt, max_new_tokens: 2, ignore_eos: true)
+    )?
+    let more = session.step()?
+    assert(more[0].token == 258 && !more[0].finished)
+    let stop = session.step()?
+    assert(stop[0].finished)
+    return .ok(())
+}
+
+@test func looped_cache_matches_window() -> Result<(), l.Error> {
+    let c = models.Config(
+        vocabulary: 259,
+        sequence: 5,
+        width: 8,
+        heads: 2,
+        layers: 1,
+        batch: 2,
+        iterations: 2
+    )
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 12))
+    let model = models.generation_decoder(&t, &p, c)?
+    let weights = nn.FrozenWeights<cpu.Cpu>.create(cpu.Cpu(), p)?
+    let pre = weights.prepare(model.generation_plan(t, retain_kv: true)?)?
+    let full = weights.prepare(model.generation_plan(t)?)?
+    var window = models.DecoderGenerationSession<cpu.CpuSession>.create(model, consume full)?
+    let initial = models.DecoderGenerationSession<cpu.CpuSession>.create(model, consume pre)?
+    var tape = l.Tape.create()
+    var params = nn.Parameters.create(l.Key(state: 99))
+    let step = models.generation_decoder(&tape, &params, c, incremental: true)?
+    let engine = weights.prepare_for(step.generation_plan(tape)?, params)?
+    var cached = models.CachedDecoderSession<cpu.CpuSession>.create(
+        consume initial,
+        step,
+        consume engine
+    )?
+    let long = models.GenerationRequest(
+        id: 0,
+        prompt: core.array_from<i32, 2>([257, 1]),
+        max_new_tokens: 6,
+        ignore_eos: true
+    )
+    window.submit(long)?
+    cached.submit(long)?
+    for i in 0..<6 {
+        if i == 0 || i == 2 {
+            let short = models.GenerationRequest(
+                id: i + 1,
+                prompt: core.array_from<i32, 1>([257]),
+                max_new_tokens: 1,
+                ignore_eos: true
+            )
+            window.submit(short)?
+            cached.submit(short)?
+        }
+        let expected = window.logits()?.dense()
+        let observed = cached.logits()?.dense()
+        for j in 0..<(window.active() * c.vocabulary) {
+            assert(core.abs(expected[j] - observed[j]) < 0.00003)
+        }
+        let a = window.step()?
+        let b = cached.step()?
+        assert(a.count() == b.count())
+        for j in 0..<a.count() {
+            assert(
+                a[j].id == b[j].id && a[j].token == b[j].token && a[j].finished == b[j].finished
+            )
+        }
+    }
+    assert(cached.available() == 2)
+    return .ok(())
+}

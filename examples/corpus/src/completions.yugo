@@ -1,0 +1,295 @@
+import core
+import system
+import text
+import io
+import limba as l
+import limba_data as data
+import limba_io as codec
+import limba_models as models
+import limba_text as text_tokens
+import limba_hf as hf
+
+struct Completions {
+    let rows: Int
+    var input: core.Buffer<i32>
+    var lengths: core.Buffer<Int>
+    var keys: core.Buffer<l.Key>
+    var next: core.Buffer<i32>
+    var output: Generated
+
+    static func create(_ prompts: core.Array<core.Array<i32>>, _ rows: Int, _ opt: ModelOptions)
+        -> Completions {
+        let batch = prompts.count()
+        var input = core.buffer_zeroed<i32>(count: batch * rows)
+        for i in 0..<batch {
+            for j in 0..<prompts[i].count() {
+                input[i * rows + j] = prompts[i][j]
+            }
+        }
+        return Completions(
+            rows: rows,
+            input: consume input,
+            lengths: core.buffer_zeroed<Int>(count: batch),
+            keys: core.buffer_repeating(l.Key(state: 0), count: batch),
+            next: core.buffer_zeroed<i32>(count: batch),
+            output: Generated.create(batch, opt)
+        )
+    }
+
+    mutating func reset(_ prompts: core.Array<core.Array<i32>>, _ seed: Int) {
+        for i in 0..<prompts.count() {
+            self.lengths[i] = prompts[i].count()
+            self.keys[i] = l.Key(state: u64(seed))
+            self.next[i] = 0
+            self.output.reset(i)
+        }
+    }
+
+    mutating func sample(
+        _ scores: l.Matrix,
+        _ sampling: models.Sampling,
+        _ opt: ModelOptions,
+        _ bundle: borrowing hf.Bundle,
+        _ rep: Int
+    ) -> Result<Bool, l.Error> {
+        var more = false
+        for i in 0..<self.next.count() {
+            if self.next[i] == -1 {
+                continue
+            }
+            let token = sampling.select(scores, key: &self.keys[i], row: i)?
+            let done = (!opt.ignore_eos && Int(token) == bundle.config.eos) ||
+                self.output.counts[i] + 1 == opt.count
+            self.output.record(
+                models.GeneratedToken(id: i, token: token, finished: done),
+                opt,
+                .imported(bundle.tokenizer),
+                rep
+            )?
+            if done {
+                self.next[i] = -1
+                continue
+            }
+            self.next[i] = token
+            more = true
+            if !opt.cache {
+                self.input[i * self.rows + self.lengths[i]] = token
+                self.lengths[i] += 1
+            }
+        }
+        return .ok(more)
+    }
+}
+
+enum CompletionTokenizer {
+    case local(text_tokens.Bpe)
+    case imported(text_tokens.HfTokenizer)
+
+    func eos() -> Int {
+        switch self {
+            case .local(let tok):
+                return tok.vocabulary() + 1
+            case .imported(let tok):
+                return tok.eos
+        }
+    }
+    func decode(_ ids: ReadSpan<i32>) -> Result<core.Array<u8>, l.Error> {
+        switch self {
+            case .local(let tok):
+                return tok.decode_ids(ids, skip_special: true)
+            case .imported(let tok):
+                return tok.decode_ids(ids, skip_special: true)
+        }
+    }
+}
+
+struct Generated {
+    var tokens: core.Buffer<core.Buffer<i32>>
+    var counts: core.Buffer<Int>
+    var streams: core.Buffer<text_tokens.Utf8Stream>
+
+    static func create(_ count: Int, _ opt: ModelOptions) -> Generated {
+        let keep = if opt.stream && opt.output.count() == 0 { 0 } else { count }
+        var tokens = core.buffer<core.Buffer<i32>>(capacity: keep)
+        for _ in 0..<keep {
+            tokens.append(core.buffer<i32>(capacity: core.min(opt.count, 16)))
+        }
+        let n = if opt.stream { count } else { 0 }
+        return Generated(
+            tokens: consume tokens,
+            counts: core.buffer_zeroed<Int>(count: count),
+            streams: core.buffer_repeating(text_tokens.Utf8Stream.create(), count: n)
+        )
+    }
+
+    mutating func reset(_ i: Int) {
+        self.counts[i] = 0
+        if self.tokens.count() > 0 {
+            self.tokens[i].clear()
+        }
+    }
+
+    mutating func record(
+        _ event: models.GeneratedToken,
+        _ opt: ModelOptions,
+        _ decoder: CompletionTokenizer,
+        _ rep: Int
+    ) -> Result<(), l.Error> {
+        let i = event.id
+        let pos = self.counts[i]
+        self.counts[i] += 1
+        if self.tokens.count() > 0 {
+            self.tokens[i].append(event.token)
+        }
+        if opt.stream && rep + 1 == opt.repeat_count {
+            let bytes = decoder.decode(core.read_span([event.token]))?
+            let delta = self.streams[i].push(bytes.span(), final: event.finished)
+            let eos = !opt.ignore_eos && Int(event.token) == decoder.eos()
+            let line = token_json(event, pos, delta, eos)
+            var out = io.stdout()
+            if case .err(_) = out.write_all(line.span()) {
+                return .err(.device)
+            }
+        }
+        return .ok(())
+    }
+
+    func publish(_ opt: ModelOptions, _ decoder: CompletionTokenizer) -> Result<(), l.Error>
+        uses system.Files {
+        var output = core.buffer<u8>(capacity: 256)
+        for i in 0..<self.tokens.count() {
+            let ids = self.tokens[i].span()
+            let bytes = decoder.decode(ids)?
+            if self.tokens.count() == 1 {
+                if !opt.stream {
+                    for token in ids {
+                        print("generated \(token)")
+                    }
+                    if case .ok(let decoded) = text.validate(bytes.span()) {
+                        print("\(decoded)")
+                    }
+                }
+                codec.push(&output, bytes.span())
+            } else {
+                let line = completion_json(i, ids, bytes)
+                if !opt.stream {
+                    guard case .ok(let record) = text.validate(line.span()) else {
+                        return .err(.invalid_data)
+                    }
+                    print("\(record)")
+                }
+                codec.push(&output, line.span())
+                output.append(10)
+            }
+        }
+        if opt.output.count() > 0 {
+            let path = data.Path.resolve(opt.output.span())?
+            var f = codec.create(path.parent, path.name)?
+            codec.write(&f, output.span())?
+        }
+        return .ok(())
+    }
+}
+
+func completion_json(_ index: Int, _ ids: ReadSpan<i32>, _ bytes: core.Array<u8>)
+    -> core.Array<u8> {
+    var out = core.buffer<u8>(capacity: 128)
+    codec.append(&out, "{\"index\":")
+    codec.decimal(&out, index)
+    codec.append(&out, ",\"tokens\":[")
+    for j in 0..<ids.count {
+        if j > 0 {
+            out.append(44)
+        }
+        codec.decimal(&out, Int(ids[j]))
+    }
+    codec.append(&out, "],\"text\":")
+    if case .ok(_) = text.validate(bytes.span()) {
+        codec.json_text(&out, bytes)
+    } else {
+        codec.append(&out, "null")
+    }
+    out.append(125)
+    return core.freeze(consume out)
+}
+
+func token_json(
+    _ event: models.GeneratedToken,
+    _ position: Int,
+    _ delta: core.Array<u8>,
+    _ eos: Bool
+) -> core.Array<u8> {
+    var out = core.buffer<u8>(capacity: 128)
+    codec.append(&out, "{\"index\":")
+    codec.decimal(&out, event.id)
+    codec.append(&out, ",\"position\":")
+    codec.decimal(&out, position)
+    codec.append(&out, ",\"token\":")
+    codec.decimal(&out, Int(event.token))
+    codec.append(&out, ",\"text\":")
+    codec.json_text(&out, delta)
+    codec.append(&out, ",\"finish_reason\":")
+    if !event.finished {
+        codec.append(&out, "null")
+    } else if eos {
+        codec.append(&out, "\"eos\"")
+    } else {
+        codec.append(&out, "\"length\"")
+    }
+    codec.append(&out, "}\n")
+    return core.freeze(consume out)
+}
+
+func continuous<S: l.Session>(
+    _ decoder: models.GenerationSession<S>,
+    _ pre: models.Llama,
+    _ source: inout S,
+    _ prompts: core.Array<core.Array<i32>>,
+    _ sampling: models.Sampling,
+    _ opt: ModelOptions,
+    _ bundle: borrowing hf.Bundle
+) -> Result<(), l.Error> uses system.Clock, system.Files {
+    var batch = models.ContinuousBatch<S>.create(consume decoder)
+    var output = Generated.create(prompts.count(), opt)
+    for rep in 0..<opt.repeat_count {
+        var pending = 0
+        var prefills = 0
+        var steps = 0
+        var refills = 0
+        let start = now()?
+        while pending < prompts.count() || batch.active() > 0 {
+            let fresh = batch.active() == 0
+            while pending < prompts.count() && batch.available() > 0 {
+                batch.submit(
+                    models.GenerationRequest(
+                        id: pending,
+                        prompt: prompts[pending],
+                        max_new_tokens: opt.count,
+                        sampling: sampling,
+                        seed: u64(opt.seed),
+                        ignore_eos: opt.ignore_eos
+                    )
+                )?
+                output.reset(pending)
+                pending += 1
+                if !fresh {
+                    refills += 1
+                }
+            }
+            if fresh {
+                prefills += 1
+            } else {
+                steps += 1
+            }
+            let events = if fresh { batch.prefill(pre, &source)? } else { batch.step()? }
+            for event in events {
+                output.record(event, opt, .imported(bundle.tokenizer), rep)?
+            }
+        }
+        let ms = elapsed(start, now()?)
+        opt.report(
+            "continuous \(rep) ms \(ms) requests \(pending) prefills \(prefills) steps \(steps) refills \(refills)"
+        )
+    }
+    return output.publish(opt, .imported(bundle.tokenizer))
+}

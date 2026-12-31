@@ -1,0 +1,95 @@
+import core
+import limba as l
+import limba_accelerate as apple
+
+func check_product(_ left: Bool, _ right: Bool, _ retain: Bool) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(if left { l.matrix_shape(3, 2) } else { l.matrix_shape(2, 3) })?
+    let b = t.input(if right { l.matrix_shape(2, 3) } else { l.matrix_shape(3, 2) })?
+    let x = if left { t.matrix_transpose(a)? } else { a }
+    let w = if right { t.matrix_transpose(b)? } else { b }
+    let y = t.mm(x, w)?
+    let plan = if retain {
+        t.plan(core.read_span([x, w, y]))?
+    } else { t.plan(core.read_span([y]))? }
+    let backend = apple.device()?
+    var s = backend.prepare(plan)?
+    if retain {
+        assert(s.dispatch_count() == 3)
+    } else {
+        assert(s.dispatch_count() == 1)
+    }
+    let data = l.Matrix.of(l.matrix_shape(2, 3), [1, 2, 3, 4, 5, 6])?
+    let weights = l.Matrix.of(l.matrix_shape(3, 2), [1, 0, 0, 1, 1, 1])?
+    s.upload(a, if left { data.transposed() } else { data })?
+    s.upload(b, if right { weights.transposed() } else { weights })?
+    s.run(.replay)?
+    let result = s.download(y)?
+    assert(result.get(0, 0)? == 4 && result.get(0, 1)? == 5)
+    assert(result.get(1, 0)? == 10 && result.get(1, 1)? == 11)
+    if retain {
+        let xx = s.download(x)?
+        let ww = s.download(w)?
+        assert(xx.get(1, 1)? == 5 && ww.get(0, 1)? == 0)
+    }
+    return .ok(())
+}
+
+@test func matrix_layouts() -> Result<(), l.Error> {
+    check_product(false, false, false)?
+    check_product(false, true, false)?
+    check_product(true, false, false)?
+    check_product(true, true, false)?
+    return check_product(true, true, true)
+}
+
+@test func shared_and_reused_slots() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let input = t.input(l.matrix_shape(2, 2))?
+    let scratch = t.affine(input, 2)?
+    let a = t.matrix_transpose(scratch)?
+    let b = t.affine(input, 1, 1)?
+    let y = t.mm(a, b)?
+    let plan = t.plan(core.read_span([y]))?
+    // b reuses scratch's physical slot. Delaying the read of scratch would
+    // silently feed the wrong matrix to the product.
+    assert(plan.calls[0].out == plan.calls[2].out)
+    let backend = apple.device()?
+    var s = backend.prepare(plan)?
+    assert(s.dispatch_count() == 4)
+    let data = l.Matrix.of(input.size, [1, 2, 3, 4])?
+    s.upload(input, data)?
+    s.run(.replay)?
+    let result = s.download(y)?
+    assert(result.get(0, 0)? == 28 && result.get(1, 1)? == 52)
+
+    let tr = t.matrix_transpose(input)?
+    let c = t.mm(tr, input)?
+    let d = t.mm(input, tr)?
+    var multi = backend.prepare(t.plan(core.read_span([c, d]))?)?
+    assert(multi.dispatch_count() == 3)
+    multi.upload(input, data)?
+    multi.run(.replay)?
+    let cc = multi.download(c)?
+    let dd = multi.download(d)?
+    assert(cc.get(0, 0)? == 10 && dd.get(0, 0)? == 5)
+    return .ok(())
+}
+
+@test func reference_product() -> Result<(), l.Error> {
+    var key = l.Key(state: 67)
+    let x = key.matrix(l.matrix_shape(35, 37), scale: 0.25)?
+    let w = key.matrix(l.matrix_shape(37, 67), scale: 0.25)?
+    let backend = apple.device()?
+    let y = l.eager(backend, l.op_mm, x, rhs: .some(w))?
+    for r in 0..<35 {
+        for col in 0..<67 {
+            var expected: f64 = 0
+            for k in 0..<37 {
+                expected += f64(x.get(r, k)?) * f64(w.get(k, col)?)
+            }
+            assert(core.abs(f64(y.get(r, col)?) - expected) < 1e-6)
+        }
+    }
+    return .ok(())
+}

@@ -1,0 +1,117 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_data as data
+import limba_io as codec
+import limba_interp as inspect
+
+struct FeaturePair {
+    let pair: PromptPair
+    let position: Int
+    let input: PairInput
+    let split: Int
+
+    func name() -> StaticString {
+        if self.split == 0 {
+            return "select"
+        }
+        if self.split == 1 {
+            return "eval"
+        }
+        return "controls"
+    }
+}
+
+func feature_position(_ pair: PromptPair, _ record: data.Record) -> Result<Int, l.Error> {
+    let json = codec.Json.parse(record.body)?
+    var pos = -1
+    var changes = 0
+    for i in 0..<pair.clean.count() {
+        if pair.clean[i] != pair.corrupt[i] {
+            pos = i
+            changes += 1
+        }
+    }
+    if changes == 0 {
+        io.eprint_line("Line \(record.line) needs two different prompts.")
+        return .err(.invalid_data)
+    }
+    if let _ = json.optional_field("position")? {
+        pos = json.int_field("position")?
+        if pos >= pair.clean.count() {
+            return .err(.bounds)
+        }
+    } else if changes != 1 {
+        io.eprint_line(
+            "Line \(record.line) needs a zero-based position because several tokens differ."
+        )
+        return .err(.invalid_data)
+    }
+    return .ok(pos)
+}
+
+struct SplitPrompt {
+    let split: Int
+    let ids: core.Array<i32>
+}
+
+// Compare token sequences on both sides. Reversing a pair or changing
+// the continuation cannot make a selection prompt held out.
+func disjoint_prompts(_ cases: core.Array<FeaturePair>) -> Result<(), l.Error> {
+    var prompts = core.buffer<SplitPrompt>(capacity: cases.count() * 2)
+    for item in cases {
+        prompts.append(SplitPrompt(split: item.split, ids: item.pair.clean))
+        prompts.append(SplitPrompt(split: item.split, ids: item.pair.corrupt))
+    }
+    var before = { [] (a: borrowing SplitPrompt, b: borrowing SplitPrompt) -> Bool in
+        if a.ids.count() != b.ids.count() {
+            return a.ids.count() < b.ids.count()
+        }
+        for i in 0..<a.ids.count() {
+            if a.ids[i] != b.ids[i] {
+                return a.ids[i] < b.ids[i]
+            }
+        }
+        return a.split < b.split
+    }
+    core.sort(prompts.mutable_span(), &before)
+    for i in 1..<prompts.count() {
+        if prompts[i].split != prompts[i - 1].split && prompts[i].ids == prompts[i - 1].ids {
+            io.eprint_line("Selection, evaluation and controls must have disjoint prompts.")
+            return .err(.invalid_data)
+        }
+    }
+    return .ok(())
+}
+
+func feature_pairs(
+    _ job: SaeOptions,
+    _ bundle: borrowing runtime.Bundle,
+    _ selector: inspect.SiteSelector
+) -> Result<core.Array<FeaturePair>, l.Error> uses system.Files {
+    var out = core.buffer<FeaturePair>(capacity: 16)
+    let paths = core.array_from<core.Array<u8>,
+        3>([job.selection, job.evaluation, job.controls])
+    for split in 0..<paths.count() {
+        if paths[split].count() == 0 {
+            continue
+        }
+        var source = data.TextSource.open(paths[split].span(), separator: literal(""))?
+        let start = out.count()
+        while let record = source.next()? {
+            let input = PairInput.parse(record)?
+            let pair = input.encode(bundle.tokenizer, out.count(), record.line)?
+            let pos = feature_position(pair, record)?
+            let _ = check_capture_size(bundle.config, selector, pair.clean.count(), job.limit)?
+            out.append(FeaturePair(pair: pair, position: pos, input: input, split: split))
+        }
+        if out.count() == start {
+            return .err(.invalid_data)
+        }
+    }
+    let cases = core.freeze(consume out)
+    disjoint_prompts(cases)?
+    return .ok(cases)
+}

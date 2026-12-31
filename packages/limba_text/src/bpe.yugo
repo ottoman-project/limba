@@ -1,0 +1,301 @@
+import core
+import text
+import limba_io as codec
+import limba as l
+
+// Negative sentinels prevent merges across documents and SFT fields.
+public struct BpeSample {
+    var ids: core.Buffer<i32>
+    let limit: Int
+    public static func create(limit: Int = 1048576) -> Result<BpeSample, l.Error> {
+        if limit < 1 || limit > 16777216 {
+            return .err(.invalid_data)
+        }
+        return .ok(BpeSample(ids: core.buffer<i32>(capacity: limit), limit: limit))
+    }
+    public mutating func join(_ sample: borrowing BpeSample) {
+        if self.ids.count() > 0 && self.ids[self.ids.count() - 1] >= 0 && !self.full() {
+            self.ids.append(-1)
+        }
+        for id in sample.ids.span() {
+            if self.full() {
+                break
+            }
+            self.ids.append(id)
+        }
+    }
+    public func full() -> Bool {
+        return self.ids.count() >= self.limit
+    }
+    public mutating func append(_ field: ReadSpan<u8>) {
+        if self.full() || field.count == 0 {
+            return
+        }
+        for i in 0..<core.min(self.limit - self.ids.count(), field.count) {
+            self.ids.append(i32(field[i]))
+        }
+        if !self.full() {
+            self.ids.append(-1)
+        }
+    }
+
+    public mutating func append_text(_ field: ReadSpan<u8>, rules: Rules) -> Result<(), l.Error> {
+        if self.full() || field.count == 0 {
+            return .ok(())
+        }
+        if rules.normalization == 0 && rules.split == 0 {
+            self.append(field)
+            return .ok(())
+        }
+        let normalized = rules.normalize(field)?
+        let bytes = normalized.span()
+        var start = 0
+        for end in rules.boundaries(bytes)? {
+            self.append(bytes[start..<end])
+            start = end
+            if self.full() {
+                break
+            }
+        }
+        return .ok(())
+    }
+
+    public func train(vocabulary: Int) -> Result<Bpe, l.Error> {
+        return self.fit(vocabulary: vocabulary, rules: Rules.raw())
+    }
+    public func fit(
+        vocabulary: Int,
+        rules: Rules,
+        specials: Optional<core.Array<core.Array<u8>>> = .none
+    ) -> Result<Bpe, l.Error> {
+        if vocabulary < 256 || vocabulary > 131072 {
+            return .err(.invalid_data)
+        }
+        if self.ids.count() == 0 && vocabulary > 256 {
+            return .err(.invalid_data)
+        }
+        let n = if let items = specials { items.count() } else { 0 }
+        if vocabulary < 256 + n {
+            return .err(.invalid_data)
+        }
+        let table = learn_pairs(self.ids.span(), vocabulary - n)
+        return Bpe.build(table.span(), rules: rules, specials: specials)
+    }
+}
+
+public struct Bpe: Tokenizer {
+    public let merges: core.Array<i32>
+    let ranks: core.Array<Merge>
+    let cached: core.Array<u8>
+    let offsets: core.Array<Int>
+    let lengths: core.Array<Int>
+    let horizon: Int
+    public let rules: Rules
+    public let specials: core.Array<core.Array<u8>>
+    public static func from_merges(_ table: ReadSpan<i32>) -> Result<Bpe, l.Error> {
+        return Bpe.build(table, rules: Rules.raw())
+    }
+    public static func build(
+        _ table: ReadSpan<i32>,
+        rules: Rules,
+        specials: Optional<core.Array<core.Array<u8>>> = .none
+    ) -> Result<Bpe, l.Error> {
+        let size = 256 + table.count / 2
+        let extra = if let list = specials {
+            list
+        } else { core.freeze(core.buffer<core.Array<u8>>(capacity: 0)) }
+        var seen = core.hash_set<core.Array<u8>>(capacity: extra.count())
+        for name in extra {
+            if name.count() < 1 || name.count() > 4096 || !seen.insert(name) ||
+                rules.normalize(name.span())? != name {
+                return .err(.invalid_data)
+            }
+            if case .err(_) = text.validate(name.span()) {
+                return .err(.invalid_data)
+            }
+        }
+        if table.count % 2 != 0 || size + extra.count() > 131072 || extra.count() > 1024 {
+            return .err(.invalid_data)
+        }
+        var ids = core.buffer<i32>(capacity: table.count)
+        var ranks = core.buffer_repeating(Merge(), count: table.count + 1)
+        var lengths = core.buffer_zeroed<Int>(count: size)
+        for i in 0..<256 {
+            lengths[i] = 1
+        }
+        var horizon = 0
+        for id in 256..<size {
+            let left = Int(table[(id - 256) * 2])
+            let right = Int(table[(id - 256) * 2 + 1])
+            if left < 0 || right < 0 || left >= id || right >= id {
+                return .err(.invalid_data)
+            }
+            let key = locate(left, right, ranks.span())
+            let length = lengths[left] + lengths[right]
+            if ranks[key].left >= 0 || length > 16777216 {
+                return .err(.invalid_data)
+            }
+            lengths[id] = length
+            horizon += lengths[left]
+            ranks[key] = Merge(left: left, right: right, target: id, rank: id)
+            ids.append(i32(left))
+            ids.append(i32(right))
+        }
+        // Decode long tokens iteratively to bound memory use for a deeply nested
+        // merge graph.
+        var arena = core.buffer<u8>(capacity: size)
+        var offsets = core.buffer<Int>(capacity: size + 1)
+        for id in 0..<size {
+            offsets.append(arena.count())
+            if id < 256 {
+                arena.append(u8(id))
+            } else if lengths[id] <= 128 {
+                for k in 0..<2 {
+                    let child = Int(table[2 * (id - 256) + k])
+                    for j in offsets[child]..<offsets[child + 1] {
+                        let value = arena[j]
+                        arena.append(value)
+                    }
+                }
+            }
+        }
+        offsets.append(arena.count())
+        return .ok(
+            Bpe(
+                merges: core.freeze(consume ids),
+                ranks: core.freeze(consume ranks),
+                cached: core.freeze(consume arena),
+                offsets: core.freeze(consume offsets),
+                lengths: core.freeze(consume lengths),
+                horizon: horizon,
+                rules: rules,
+                specials: extra
+            )
+        )
+    }
+    public func compatible(_ other: Bpe) -> Bool {
+        return self.merges == other.merges && self.specials == other.specials && self.rules.split ==
+            other.rules.split && self.rules.normalization == other.rules.normalization
+    }
+    public func regular() -> Int {
+        return 256 + self.merges.count() / 2
+    }
+    public func vocabulary() -> Int {
+        return self.regular() + self.specials.count()
+    }
+
+    func ordinary(
+        _ bytes: ReadSpan<u8>,
+        _ work: inout core.Buffer<Int>,
+        _ ids: inout core.Buffer<i32>
+    ) -> Result<(), l.Error> {
+        var start = 0
+        for end in self.rules.boundaries(bytes)? {
+            work.clear()
+            for i in start..<end {
+                work.append(Int(bytes[i]))
+            }
+            combine(&work, self.ranks.span())
+            for id in work.span() {
+                ids.append(i32(id))
+            }
+            start = end
+        }
+        return .ok(())
+    }
+
+    func tokenize_normalized(
+        _ bytes: ReadSpan<u8>,
+        _ policy: SpecialPolicy,
+        _ work: inout core.Buffer<Int>
+    ) -> Result<core.Array<i32>, l.Error> {
+        if bytes.count > 2147483647 {
+            return .err(.exhausted)
+        }
+        var ids = core.buffer<i32>(capacity: core.min(1024, bytes.count))
+        var start = 0
+        var i = 0
+        while policy != .literal && self.specials.count() > 0 && i < bytes.count {
+            var best = -1
+            var length = 0
+            for j in 0..<self.specials.count() {
+                let s = self.specials[j]
+                if s.count() > length && bytes.count - i >= s.count() &&
+                    core.bytes_equal(bytes[i..<i + s.count()], s.span()) {
+                    best = j
+                    length = s.count()
+                }
+            }
+            if best < 0 {
+                i += 1
+                continue
+            }
+            if policy == .reject {
+                return .err(.invalid_data)
+            }
+            self.ordinary(bytes[start..<i], &work, &ids)?
+            ids.append(i32(self.regular() + best))
+            i += length
+            start = i
+        }
+        self.ordinary(bytes[start..<bytes.count], &work, &ids)?
+        return .ok(core.freeze(consume ids))
+    }
+    public func tokenize(_ bytes: ReadSpan<u8>, special: SpecialPolicy = .literal)
+        -> Result<core.Array<i32>, l.Error> {
+        var work = core.buffer<Int>(capacity: core.min(1024, bytes.count))
+        if self.rules.normalization == 0 {
+            return self.tokenize_normalized(bytes, special, &work)
+        }
+        let value = self.rules.normalize(bytes)?
+        return self.tokenize_normalized(value.span(), special, &work)
+    }
+    public func encode(_ bytes: ReadSpan<u8>) -> Result<l.Indices, l.Error> {
+        let ids = self.tokenize(bytes)?
+        return l.Indices.from(l.matrix_shape(ids.count(), 1), core.copy_to_buffer(ids))
+    }
+    public func decode(_ tokens: l.Indices) -> Result<core.Array<u8>, l.Error> {
+        let dense = tokens.dense()
+        return self.decode_ids(dense.span())
+    }
+    public func decode_ids(_ ids: ReadSpan<i32>, skip_special: Bool = false)
+        -> Result<core.Array<u8>, l.Error> {
+        var bytes = core.buffer<u8>(capacity: ids.count)
+        var stack = core.buffer<i32>(capacity: 32)
+        for token in ids {
+            if skip_special && (
+                Int(token) == self.vocabulary() || Int(token) == self.vocabulary() + 1
+            ) {
+                continue
+            }
+            if token < 0 || Int(token) >= self.vocabulary() {
+                return .err(.invalid_data)
+            }
+            if Int(token) >= self.regular() {
+                if !skip_special {
+                    codec.push(&bytes, self.specials[Int(token) - self.regular()].span())
+                }
+                continue
+            }
+            let start = self.offsets[Int(token)]
+            let end = self.offsets[Int(token) + 1]
+            if end > start {
+                for j in start..<end {
+                    bytes.append(self.cached[j])
+                }
+                continue
+            }
+            stack.append(token)
+            while let id = stack.pop() {
+                if id < 256 {
+                    bytes.append(u8(id))
+                } else {
+                    let at = (Int(id) - 256) * 2
+                    stack.append(self.merges[at + 1])
+                    stack.append(self.merges[at])
+                }
+            }
+        }
+        return .ok(core.freeze(consume bytes))
+    }
+}

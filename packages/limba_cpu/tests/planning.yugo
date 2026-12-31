@@ -1,0 +1,235 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+@test func packed_rhs_replay() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(l.matrix_shape(67, 31))?
+    let b = t.input(l.matrix_shape(32, 31))?
+    let bt = t.matrix_transpose(b)?
+    let y = t.mm(a, bt)?
+    var parallel = cpu.Cpu(workers: 3).prepare(t.plan(core.read_span([y]))?)?
+    var observed = cpu.Cpu().prepare(t.plan(core.read_span([bt, y]))?)?
+    assert(parallel.dispatch_count() == 1)
+    assert(observed.dispatch_count() == 2)
+    var key = l.Key(state: 435)
+    let lhs = key.matrix(a.size, scale: 0.25)?
+    parallel.upload(a, lhs)?
+    observed.upload(a, lhs)?
+    for _ in 0..<2 {
+        let rhs = key.matrix(b.size, scale: 0.25)?
+        parallel.upload(b, rhs)?
+        observed.upload(b, rhs)?
+        parallel.run(.replay)?
+        observed.run(.eager)?
+        let actual = parallel.download(y)?
+        let full = observed.download(y)?
+        let saved = observed.download(bt)?
+        assert(saved.get(30, 31)? == rhs.get(31, 30)?)
+        for i in 0..<67 {
+            for j in 0..<32 {
+                var reference: f64 = 0
+                for k in 0..<31 {
+                    reference += f64(lhs.get(i, k)?) * f64(rhs.get(j, k)?)
+                }
+                assert(actual.get(i, j)? == full.get(i, j)?)
+                assert(core.abs(reference - f64(actual.get(i, j)?)) < 1e-6)
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func folded_rows_and_squares() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(7, 5))?
+    let b = t.input(l.matrix_shape(1, 5))?
+    let scale = t.broadcast(b, x.size)?
+    let product = t.mul(scale, x)?
+    let bias = t.broadcast(b, x.size)?
+    let shifted = t.add(product, bias)?
+    let square = t.mul(shifted, shifted)?
+    let sums = t.sum_cols(square)?
+    var short = cpu.Cpu().prepare(t.plan(core.read_span([sums]))?)?
+    var full = cpu.Cpu().prepare(t.plan(core.read_span([bias, scale, square, sums]))?)?
+    assert(short.dispatch_count() == 3)
+    assert(full.dispatch_count() == 6)
+    var key = l.Key(state: 19)
+    let data = key.matrix(x.size, scale: 0.25)?
+    let vector = l.Matrix.of(b.size, [0.5, -1, 0.25, 0, 0.125])?
+    short.upload(x, data)?
+    short.upload(b, vector)?
+    full.upload(x, data)?
+    full.upload(b, vector)?
+    short.run(.replay)?
+    full.run(.replay)?
+    let actual = short.download(sums)?
+    let expected = full.download(sums)?
+    let capture = full.download(scale)?
+    for row in 0..<7 {
+        var total: f64 = 0
+        for j in 0..<5 {
+            let weight = vector.get(0, j)?
+            assert(capture.get(row, j)? == weight)
+            let v = f64(weight) * (f64(data.get(row, j)?) + 1)
+            total += v * v
+        }
+        assert(actual.get(row, 0)? == expected.get(row, 0)?)
+        assert(core.abs(f64(actual.get(row, 0)?) - total) < 1e-6)
+    }
+    return .ok(())
+}
+
+@test func shared_or_overwritten_sources() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(5, 3))?
+    let b = t.input(l.matrix_shape(1, 3))?
+    let row = t.affine(b, 2)?
+    let repeated = t.broadcast(row, x.size)?
+    let other = t.affine(b, 3)?
+    let y = t.add(x, repeated)?
+    let z = t.mul(x, repeated)?
+    let reused = t.plan(core.read_span([other, y]))?
+    assert(reused.calls[0].out == reused.calls[2].out)
+    var first = cpu.Cpu().prepare(reused)?
+    assert(first.dispatch_count() == 4)
+    var second = cpu.Cpu().prepare(t.plan(core.read_span([y, z]))?)?
+    assert(second.dispatch_count() == 4)
+    let data = l.full(x.size, 3)?
+    let bias = l.Matrix.of(b.size, [-1, 0, 1])?
+    first.upload(x, data)?
+    first.upload(b, bias)?
+    second.upload(x, data)?
+    second.upload(b, bias)?
+    first.run(.replay)?
+    second.run(.replay)?
+    let left = first.download(y)?
+    let right = second.download(z)?
+    assert(left.get(4, 2)? == 5 && right.get(3, 0)? == -6)
+    return .ok(())
+}
+
+@test func packed_both_transposed() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let a = tape.input(l.matrix_shape(17, 141))?
+    let b = tape.input(l.matrix_shape(32, 17))?
+    let at = tape.matrix_transpose(a)?
+    let bt = tape.matrix_transpose(b)?
+    let y = tape.mm(at, bt)?
+    var workers = cpu.Cpu(workers: 2).prepare(tape.plan(core.read_span([y]))?)?
+    var eager = cpu.Cpu().prepare(tape.plan(core.read_span([at, bt, y]))?)?
+    assert(workers.dispatch_count() == 1)
+    assert(eager.dispatch_count() == 3)
+    var key = l.Key(state: 761)
+    let right = key.matrix(b.size, scale: 0.25)?
+    workers.upload(b, right)?
+    eager.upload(b, right)?
+    for _ in 0..<2 {
+        let left = key.matrix(a.size, scale: 0.25)?
+        workers.upload(a, left)?
+        eager.upload(a, left)?
+        workers.run(.replay)?
+        eager.run(.eager)?
+        let actual = workers.download(y)?
+        let full = eager.download(y)?
+        let captured = eager.download(at)?
+        assert(captured.get(140, 16)? == left.get(16, 140)?)
+        for i in 0..<141 {
+            for j in 0..<32 {
+                var reference: f64 = 0
+                for p in 0..<17 {
+                    reference += f64(left.get(p, i)?) * f64(right.get(j, p)?)
+                }
+                assert(actual.get(i, j)? == full.get(i, j)?)
+                assert(core.abs(f64(actual.get(i, j)?) - reference) < 1e-6)
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func packed_shared_transpose() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let x = tape.input(l.matrix_shape(48, 48))?
+    let xt = tape.matrix_transpose(x)?
+    let y = tape.mm(xt, xt)?
+    var session = cpu.Cpu(workers: 3).prepare(tape.plan(core.read_span([y]))?)?
+    assert(session.dispatch_count() == 1)
+    var key = l.Key(state: 83)
+    let a = key.matrix(x.size, scale: 0.125)?
+    session.upload(x, a)?
+    session.run(.replay)?
+    let actual = session.download(y)?
+    for i in 0..<48 {
+        for j in 0..<48 {
+            var reference: f64 = 0
+            for p in 0..<48 {
+                reference += f64(a.get(p, i)?) * f64(a.get(j, p)?)
+            }
+            assert(core.abs(f64(actual.get(i, j)?) - reference) < 1e-6)
+        }
+    }
+    return .ok(())
+}
+
+@test func packed_serial_block() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let x = tape.input(l.matrix_shape(16, 32))?
+    let b = tape.input(l.matrix_shape(16, 16))?
+    let y = tape.mm(tape.matrix_transpose(x)?, b)?
+    var session = cpu.Cpu(workers: 4).prepare(tape.plan(core.read_span([y]))?)?
+    assert(session.dispatch_count() == 1)
+    session.upload(x, l.full(x.size, 2)?)?
+    session.upload(b, l.full(b.size, 0.25)?)?
+    session.run(.replay)?
+    let result = session.download(y)?
+    for v in result.dense() {
+        assert(v == 8)
+    }
+    return .ok(())
+}
+
+@test func projection_vjp() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(3, 5), trainable: true)?
+    let w = t.input(l.matrix_shape(7, 5), trainable: true)?
+    let wt = t.matrix_transpose(w)?
+    let y = t.mm(x, wt)?
+    let seed = t.input(y.size)?
+    let g = t.vjp(y, seed: seed)?
+    let dx = g.get(x)?
+    let dw = g.get(w)?
+    let dt = g.get(wt)?
+    let plan = t.plan(core.read_span([y, dx, dw]))?
+    assert(plan.calls.count() == 5)
+    var s = cpu.Cpu().prepare(t.plan(core.read_span([dx, dw, dt]))?)?
+    var key = l.Key(state: 719)
+    let a = key.matrix(x.size, scale: 0.5)?
+    let b = key.matrix(w.size, scale: 0.5)?
+    let c = key.matrix(seed.size, scale: 0.5)?
+    s.upload(x, a)?
+    s.upload(w, b)?
+    s.upload(seed, c)?
+    s.run(.replay)?
+    let left = s.download(dx)?
+    let right = s.download(dw)?
+    let intermediate = s.download(dt)?
+    for j in 0..<5 {
+        for r in 0..<3 {
+            var expected: f64 = 0
+            for k in 0..<7 {
+                expected += f64(c.get(r, k)?) * f64(b.get(k, j)?)
+            }
+            assert(core.abs(expected - f64(left.get(r, j)?)) < 1e-6)
+        }
+        for k in 0..<7 {
+            var expected: f64 = 0
+            for r in 0..<3 {
+                expected += f64(c.get(r, k)?) * f64(a.get(r, j)?)
+            }
+            assert(core.abs(expected - f64(right.get(k, j)?)) < 1e-6)
+            assert(right.get(k, j)? == intermediate.get(j, k)?)
+        }
+    }
+    return .ok(())
+}

@@ -1,0 +1,150 @@
+import core
+import io
+import system
+import limba as l
+
+func windows<B: l.Backend>(_ device: B, _ batch: Int, _ seq: Int, _ timed: Bool) -> Result<(),
+    l.Error> uses system.Clock {
+    let n = batch * seq
+    let width = 576
+    let kv = 192
+    let qs = l.shape([batch, seq, width])?
+    let ks = l.shape([batch, seq, kv])?
+    var t = l.Tape.create()
+    let q = t.input(qs, trainable: true)?
+    let k = t.input(ks, trainable: true)?
+    let v = t.input(ks, trainable: true)?
+    let origins = t.input(l.matrix_shape(batch, seq), dtype: .int32)?
+    let g = t.input(qs)?
+    let heads = t.split_heads(q, head: 64)?
+    let key_heads = t.split_heads(k, head: 64)?
+    let val_heads = t.split_heads(v, head: 64)?
+    let y = t.merge_heads(t.grouped_attention(heads, key_heads, val_heads, starts: origins)?)?
+    let reverse = t.vjp(y, seed: g)?
+    let dq = reverse.get(q)?
+    let dk = reverse.get(k)?
+    let dv = reverse.get(v)?
+    let plan = t.plan(core.read_span([y, dq, dk, dv]))?
+    var s = device.prepare(plan)?
+    var rng = l.Key(state: 678)
+    let a = rng.matrix(qs, scale: 1)?
+    let b = rng.matrix(ks, scale: 1)?
+    let c = rng.matrix(ks, scale: 1)?
+    let seed = rng.matrix(qs, scale: 1)?
+    s.upload(q, a)?
+    s.upload(k, b)?
+    s.upload(v, c)?
+    s.upload(g, seed)?
+    var causal = core.buffer<l.Matrix>(capacity: 4)
+    for packed in [false, true] {
+        var starts = core.buffer<i32>(capacity: n)
+        for i in 0..<n {
+            let span = if timed { 37 } else { 37 + 17 * (i / seq) }
+            starts.append(i32(if packed { i % seq / span * span } else { 0 }))
+        }
+        s.upload_indices(origins, l.Indices.from(origins.size, consume starts)?)?
+        s.run(.replay)?
+        if timed {
+            s.run(.replay)?
+            for _ in 0..<5 {
+                let elapsed = time(&s)?
+                print(
+                    "windows \(batch) \(seq) packed \(packed) bytes \(plan.bytes) us \(elapsed)"
+                )
+            }
+        } else {
+            if !packed {
+                for output in [y, dq, dk, dv] {
+                    causal.append(s.download(output)?)
+                }
+            }
+            verify_windows(
+                device,
+                batch,
+                seq,
+                packed,
+                a,
+                b,
+                c,
+                seed,
+                s.download(y)?,
+                s.download(dq)?,
+                s.download(dk)?,
+                s.download(dv)?
+            )?
+        }
+    }
+    if !timed {
+        s.upload_indices(
+            origins,
+            l.Indices.from(origins.size, core.buffer_zeroed<i32>(count: n))?
+        )?
+        s.run(.replay)?
+        let outputs = [y, dq, dk, dv]
+        for i in 0..<4 {
+            let _ = check_grad(s.download(outputs[i])?, causal[i])?
+        }
+    }
+    return .ok(())
+}
+func verify_windows<B: l.Backend>(
+    _ device: borrowing B,
+    _ batch: Int,
+    _ seq: Int,
+    _ packed: Bool,
+    _ a: l.Matrix,
+    _ b: l.Matrix,
+    _ c: l.Matrix,
+    _ seed: l.Matrix,
+    _ out: l.Matrix,
+    _ da: l.Matrix,
+    _ db: l.Matrix,
+    _ dc: l.Matrix
+) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let qs = l.matrix_shape(seq, 576)
+    let ks = l.matrix_shape(seq, 192)
+    let q = t.input(qs, trainable: true)?
+    let k = t.input(ks, trainable: true)?
+    let v = t.input(ks, trainable: true)?
+    let origin = t.input(l.matrix_shape(seq, 1))?
+    let g = t.input(qs)?
+    let y = t.projected_attention(q, k, v, starts: origin, head: 64)?
+    let reverse = t.vjp(y, seed: g)?
+    let dq = reverse.get(q)?
+    let dk = reverse.get(k)?
+    let dv = reverse.get(v)?
+    var s = device.prepare(t.plan(core.read_span([y, dq, dk, dv]))?)?
+    var peak: f32 = 0
+    for window in 0..<batch {
+        var starts = core.buffer<f32>(capacity: seq)
+        let span = 37 + 17 * window
+        for i in 0..<seq {
+            starts.append(if packed { f32(i / span * span) } else { 0 })
+        }
+        s.upload(origin, l.Matrix.from(origin.size, consume starts)?)?
+        s.upload(q, a.narrow(0, start: window, count: 1)?.reshape(qs)?)?
+        s.upload(k, b.narrow(0, start: window, count: 1)?.reshape(ks)?)?
+        s.upload(v, c.narrow(0, start: window, count: 1)?.reshape(ks)?)?
+        s.upload(g, seed.narrow(0, start: window, count: 1)?.reshape(qs)?)?
+        s.run(.replay)?
+        peak = core.max(
+            peak,
+            check_grad(out.narrow(0, start: window, count: 1)?, s.download(y)?)?
+        )
+        peak = core.max(
+            peak,
+            check_grad(da.narrow(0, start: window, count: 1)?, s.download(dq)?)?
+        )
+        peak = core.max(
+            peak,
+            check_grad(db.narrow(0, start: window, count: 1)?, s.download(dk)?)?
+        )
+        peak = core.max(
+            peak,
+            check_grad(dc.narrow(0, start: window, count: 1)?, s.download(dv)?)?
+        )
+    }
+    print("independent windows \(batch) \(seq) packed \(packed) max_error \(peak)")
+    return .ok(())
+}

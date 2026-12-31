@@ -1,0 +1,111 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+// 17 strips across four workers, with an uneven final strip range.
+// The K=482 product crosses 8192 vectors. K=481 stays just below it.
+@test func packing_boundary() -> Result<(), l.Error> {
+    var key = l.Key(state: 411)
+    for k in [481, 482] {
+        for transposed in [false, true] {
+            var t = l.Tape.create()
+            let a = t.input(l.matrix_shape(35, k))?
+            let b = t.input(
+                if transposed { l.matrix_shape(272, k) } else { l.matrix_shape(k, 272) }
+            )?
+            let rhs = if transposed { t.matrix_transpose(b)? } else { b }
+            let y = t.mm(a, rhs)?
+            let plan = t.plan(core.read_span([y]))?
+            var active = cpu.Cpu(workers: 4).prepare(plan)?
+            var parked = cpu.Cpu(workers: 4, active_wait: false).prepare(plan)?
+            assert(active.dispatch_count() == 1)
+            let lhs = key.matrix(a.size, scale: 0.125)?
+            active.upload(a, lhs)?
+            parked.upload(a, lhs)?
+            for _ in 0..<2 {
+                let value = key.matrix(b.size, scale: 0.125)?
+                active.upload(b, value)?
+                parked.upload(b, value)?
+                active.run(.replay)?
+                parked.run(.eager)?
+                let x = lhs.dense()
+                let w = value.dense()
+                let r = active.download(y)?.dense()
+                let p = parked.download(y)?.dense()
+                for i in 0..<35 {
+                    for j in 0..<272 {
+                        var expected: f64 = 0
+                        for h in 0..<k {
+                            let index = if transposed { j * k + h } else { h * 272 + j }
+                            expected += f64(x[i * k + h]) * f64(w[index])
+                        }
+                        assert(r[i * 272 + j] == p[i * 272 + j])
+                        assert(core.abs(expected - f64(r[i * 272 + j])) < 0.00001)
+                    }
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func replay_after_repack() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(49, 128))?
+    let up = t.input(l.matrix_shape(128, 768))?
+    let down = t.input(l.matrix_shape(768, 48))?
+    let y = t.mm(t.mm(x, up)?, down)?
+    let plan = t.plan(core.read_span([y]))?
+    var fast = cpu.Cpu(workers: 3).prepare(plan)?
+    var serial = cpu.Cpu().prepare(plan)?
+    var key = l.Key(state: 215)
+    for v in [x, up, down] {
+        let data = key.matrix(v.size, scale: 0.125)?
+        fast.upload(v, data)?
+        serial.upload(v, data)?
+    }
+    serial.run(.eager)?
+    let expected = serial.download(y)?.dense()
+    for _ in 0..<128 {
+        fast.run(.replay)?
+        let actual = fast.download(y)?.dense()
+        for i in 0..<y.size.count() {
+            assert(actual[i] == expected[i])
+        }
+    }
+    return .ok(())
+}
+
+@test func embedding_nonfinite_replay() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(l.matrix_shape(64, 64))?
+    let b = t.input(a.size)?
+    let y = t.mm(a, b)?
+    let z = t.mm(t.matrix_transpose(a)?, b)?
+    var s = cpu.Cpu(workers: 4).prepare(t.plan(core.read_span([y, z]))?)?
+    var eye = core.buffer_zeroed<f32>(count: a.size.count())
+    for i in 0..<64 {
+        eye[i * 64 + i] = 1
+    }
+    s.upload(a, l.Matrix.from(a.size, consume eye)?)?
+    s.upload(b, l.full(b.size, core.f32_from_bits(0x80000000))?)?
+    s.run(.replay)?
+    for v in [y, z] {
+        for item in s.download(v)?.dense() {
+            assert(core.bit_pattern32(item) == 0)
+        }
+    }
+    for bits in [u32(0x7f800000), u32(0x7fc00000)] {
+        var w = core.buffer_zeroed<f32>(count: b.size.count())
+        w[b.size.count() - 1] = core.f32_from_bits(bits)
+        s.upload(b, l.Matrix.from(b.size, consume w)?)?
+        s.run(.replay)?
+        for v in [y, z] {
+            let result = s.download(v)?
+            let item = result.get(0, 63)?
+            assert(item != item)
+            assert(result.get(0, 62)? == 0)
+        }
+    }
+    return .ok(())
+}

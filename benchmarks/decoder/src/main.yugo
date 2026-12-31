@@ -1,0 +1,298 @@
+import core
+import io
+import system
+import text
+import limba as l
+import limba_cpu as host
+import limba_accelerate as accelerate
+import limba_metal as metal
+import limba_nn as nn
+import limba_train as train
+import limba_models as models
+import limba_text as tokens
+import limba_interp as inspect
+
+func now() -> Result<system.Time, l.Error> uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let time):
+            return .ok(time)
+        case .err(_):
+            return .err(.device)
+    }
+}
+func elapsed(_ a: system.Time, _ b: system.Time) -> f64 {
+    return f64(b.seconds - a.seconds) * 1000.0 + f64(b.nanoseconds - a.nanoseconds) / 1000000.0
+}
+
+func batch(_ c: models.Config) -> Result<tokens.Batch, l.Error> {
+    var doc = core.buffer<u8>(capacity: c.sequence + 1)
+    for i in 0..<c.sequence + 1 {
+        doc.append(u8(97 + i % 4))
+    }
+    let data = core.freeze(consume doc)
+    return tokens.collate(
+        core.read_span([data]),
+        sequence: c.sequence,
+        vocabulary: c.vocabulary
+    )
+}
+
+func build_step(_ c: models.Config, _ parameters: inout nn.Parameters) -> Result<(
+    models.Decoder, l.Value, train.Update
+), l.Error> {
+    var tape = l.Tape.create()
+    var hooks = inspect.Pass()
+    let decoder = models.decoder(&tape, &parameters, c, &hooks)?
+    let labels = tape.input(decoder.input.size, dtype: .int32)?
+    let loss = nn.cross_entropy(&tape, decoder.logits, labels, tokens: c.sequence)?
+    let rate: f32 = if c.sequence == 8 { 0.01 } else { 0.0003 }
+    let update = train.adamw(&tape, parameters, loss, rate: rate)?
+    return .ok((decoder, labels, update))
+}
+
+func run<B: l.Backend>(_ backend: B, _ c: models.Config, _ mode: l.Mode, steps: Int, resume: Bool)
+    -> Result<f32, l.Error> uses system.Clock, system.Files, system.Entropy {
+    let begin = now()?
+    var parameters = nn.Parameters.create(l.Key(state: 67))
+    let (decoder, labels, update) = build_step(c, &parameters)?
+    var session = backend.prepare(update.plan)?
+    update.initialize(&session, parameters)?
+    let sample = batch(c)?
+    decoder.bind(&session, sample)?
+    session.upload_indices(labels, sample.targets)?
+    let prep = elapsed(begin, now()?)
+    print(
+        "plan \(backend.name()) params \(parameters.count()) slots \(update.plan.slots.count()) bytes \(update.plan.bytes) calls \(update.plan.calls.count()) prepare_ms \(prep)"
+    )
+    var initial: f32 = 0
+    var last: f32 = 0
+    for i in 0..<steps {
+        let start = now()?
+        let data = batch(c)?
+        decoder.bind(&session, data)?
+        session.upload_indices(labels, data.targets)?
+        last = update.step(&session, i + 1, mode: mode)?
+        let ms = elapsed(start, now()?)
+        print("step \(i + 1) loss \(last) ms \(ms)")
+        if i == 0 {
+            initial = last
+        }
+    }
+    if steps > 1 && last >= initial {
+        return .err(.invalid_data)
+    }
+    if resume {
+        let cursor = train.Cursor(step: steps, sample: steps, key: 67)
+        let archive = train.checkpoint(update, session, identity: 67, cursor: cursor)?
+        let root = switch system.Files.directory(
+            core.string_bytes("."),
+            allocator: core.system_allocator()
+        ) { case .ok(let dir): consume dir case .err(_): return .err(.checkpoint) }
+        var temporary = switch system.temporary_directory(
+            parent: root,
+            allocator: core.system_allocator()
+        ) { case .ok(let tmp): consume tmp case .err(_): return .err(.checkpoint) }
+        let name = core.string_bytes("decoder.limba")
+        train.save(temporary.directory().pointee, name: name, bytes: archive.span())?
+        let disk = train.load(temporary.directory().pointee, name: name, limit: 1048576)?
+        if case .err(_) = temporary.directory().pointee.remove(
+            name,
+            allocator: core.system_allocator()
+        ) {
+            return .err(.checkpoint)
+        }
+        if case .err(_) = temporary.cleanup() {
+            return .err(.checkpoint)
+        }
+        if disk != archive {
+            return .err(.checkpoint)
+        }
+        let next = train.Cursor(step: steps + 1, sample: steps + 1, key: 67)
+        let expected = update.step(&session, steps + 1, mode: mode)?
+        let final = train.checkpoint(update, session, identity: 67, cursor: next)?
+        var restored = backend.prepare(update.plan)?
+        let saved = train.restore(update, &restored, identity: 67, data: disk.span())?
+        if cursor != saved {
+            return .err(.checkpoint)
+        }
+        decoder.bind(&restored, sample)?
+        restored.upload_indices(labels, sample.targets)?
+        let actual = update.step(&restored, saved.step + 1, mode: mode)?
+        let second = train.checkpoint(update, restored, identity: 67, cursor: next)?
+        if expected != actual || final != second {
+            return .err(.checkpoint)
+        }
+        print("exact resume verified, bytes \(archive.count())")
+    }
+    return .ok(last)
+}
+
+func profile_decoder<B: l.Backend>(_ backend: B, _ c: models.Config, _ mode: l.Mode, _ json: Bool)
+    -> Result<(), l.Error> uses system.Clock {
+    var params = nn.Parameters.create(l.Key(state: 67))
+    let (decoder, labels, update) = build_step(c, &params)?
+    var session = backend.prepare(update.plan)?
+    update.initialize(&session, params)?
+    let input = batch(c)?
+    decoder.bind(&session, input)?
+    session.upload_indices(labels, input.targets)?
+    let _ = update.step(&session, 1, mode: .replay)?
+    decoder.bind(&session, input)?
+    session.upload_indices(labels, input.targets)?
+    let (loss, profile) = update.profile_step(&session, 2, mode: mode)?
+    if json {
+        let data = l.chrome_trace(core.read_span([profile]))?
+        var out = io.stdout()
+        if case .err(_) = out.write_all(data.span()) {
+            return .err(.device)
+        }
+    } else {
+        print("step 2 loss \(loss)")
+        profile.report()
+    }
+    return .ok(())
+}
+
+func command() -> Result<(), l.Error> uses system.Clock, system.Environment, system.Files,
+    system.Entropy {
+    let args = switch system.Environment.arguments(allocator: core.system_allocator()) {
+        case .ok(let v):
+            consume v
+        case .err(_):
+            return .err(.invalid_data)
+    }
+    if args.count() == 2 && core.bytes_equal(args[1].span(), core.string_bytes("--balkan")) {
+        return balkan_benchmark()
+    }
+    var ordered = false
+    var diagnostic = false
+    var profile = false
+    var json = false
+    var fused = true
+    var adam = false
+    var kernels = false
+    var workers = 1
+    var cpu = false
+    var native = false
+    var mode = l.Mode.replay
+    var c = models.small()
+    var steps = 8
+    var resume = true
+    var read_workers = false
+    for i in 1..<args.count() {
+        let arg = switch text.validate(args[i].span()) {
+            case .ok(let s):
+                s
+            case .err(_):
+                return .err(.invalid_data)
+        }
+        if read_workers {
+            guard case .ok(let count) = text.parse_integer<Int>(arg) else {
+                return .err(.invalid_data)
+            }
+            if count < 1 || count > 64 {
+                return .err(.invalid_data)
+            }
+            workers = count
+            read_workers = false
+        } else if text.equal(arg, text.literal("--workers")) {
+            cpu = true
+            read_workers = true
+        } else if text.equal(arg, text.literal("--profile")) {
+            profile = true
+        } else if text.equal(arg, text.literal("--inspect")) {
+            diagnostic = true
+        } else if text.equal(arg, text.literal("--json")) {
+            json = true
+        } else if text.equal(arg, text.literal("--unfused")) {
+            fused = false
+        } else if text.equal(arg, text.literal("--ordered-sums")) {
+            ordered = true
+        } else if text.equal(arg, text.literal("--cpu")) {
+            cpu = true
+        } else if text.equal(arg, text.literal("--accelerate")) {
+            cpu = true
+            native = true
+        } else if text.equal(arg, text.literal("--adam")) {
+            adam = true
+        } else if text.equal(arg, text.literal("--kernels")) {
+            kernels = true
+        } else if text.equal(arg, text.literal("--parallel")) {
+            cpu = true
+            workers = 4
+        } else if text.equal(arg, text.literal("--eager")) {
+            mode = .eager
+        } else if text.equal(arg, text.literal("--benchmark")) {
+            c = models.benchmark()
+            steps = 40
+            resume = false
+        } else if text.equal(arg, text.literal("--pilot")) {
+            c = models.benchmark()
+            steps = 3
+            resume = false
+        } else {
+            return .err(.invalid_data)
+        }
+    }
+    if read_workers || (cpu && (ordered || !fused)) || (json && !diagnostic && !profile) ||
+        ((kernels || adam) && (diagnostic || profile)) || (kernels && adam) || (
+            diagnostic && profile
+        ) {
+        return .err(.invalid_data)
+    }
+    let processor = if native {
+        accelerate.device(workers: workers)?
+    } else { host.Cpu(workers: workers) }
+    let device = metal.Metal(ordered_sums: ordered, fused: fused)
+    if profile {
+        if cpu {
+            return profile_decoder(processor, c, mode, json)
+        }
+        return profile_decoder(device, c, mode, json)
+    }
+    if diagnostic {
+        var params = nn.Parameters.create(l.Key(state: 67))
+        let (decoder, labels, update) = build_step(c, &params)?
+        let input = batch(c)?
+        if cpu {
+            var s = processor.prepare(update.plan)?
+            decoder.bind(&s, input)?
+            s.upload_indices(labels, input.targets)?
+            s.inspect(json: json)
+        } else {
+            var s = device.prepare(update.plan)?
+            decoder.bind(&s, input)?
+            s.upload_indices(labels, input.targets)?
+            s.inspect(json: json)
+        }
+        return .ok(())
+    }
+    if adam {
+        if cpu {
+            return adam_cases(processor)
+        }
+        return adam_cases(device)
+    }
+    if kernels {
+        if cpu {
+            return microbenchmarks(processor)
+        }
+        return microbenchmarks(device)
+    }
+    if cpu {
+        let _ = run(processor, c, mode, steps: steps, resume: resume)?
+    } else {
+        let _ = run(device, c, mode, steps: steps, resume: resume)?
+    }
+    return .ok(())
+}
+
+func main() -> Int {
+    switch command() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            print(error)
+            return 1
+    }
+}

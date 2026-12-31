@@ -1,0 +1,110 @@
+import core
+import limba as l
+
+public protocol Tokenizer {
+    func vocabulary() -> Int
+    func encode(_ bytes: ReadSpan<u8>) -> Result<l.Indices, l.Error>
+    func decode(_ tokens: l.Indices) -> Result<core.Array<u8>, l.Error>
+}
+
+public struct Bytes: Tokenizer {
+    public func vocabulary() -> Int {
+        return 256
+    }
+    public func encode(_ bytes: ReadSpan<u8>) -> Result<l.Indices, l.Error> {
+        var tokens = core.buffer<i32>(capacity: bytes.count)
+        for byte in bytes {
+            tokens.append(i32(byte))
+        }
+        return l.Indices.from(l.matrix_shape(bytes.count, 1), consume tokens)
+    }
+    public func decode(_ tokens: l.Indices) -> Result<core.Array<u8>, l.Error> {
+        var bytes = core.buffer<u8>(capacity: tokens.size.count())
+        let ids = tokens.dense()
+        for id in ids {
+            if id < 0 || id >= 256 {
+                return .err(.invalid_data)
+            }
+            bytes.append(u8(id))
+        }
+        return .ok(core.freeze(consume bytes))
+    }
+}
+
+public struct Batch {
+    public let inputs: l.Indices
+    public let targets: l.Indices
+    public let valid: Int
+}
+
+public func collate(
+    _ documents: ReadSpan<core.Array<u8>>,
+    sequence: Int,
+    vocabulary: Int,
+    prompt: Int = 1
+) -> Result<Batch, l.Error> {
+    if sequence < 1 || prompt < 1 || prompt > sequence || documents.count == 0 ||
+        documents.count > Int.max_value / sequence || vocabulary < 2 {
+        return .err(.invalid_data)
+    }
+    let size = l.matrix_shape(documents.count, sequence)
+    if !size.valid() {
+        return .err(.shape)
+    }
+    var inputs = core.buffer_zeroed<i32>(count: size.count())
+    var labels = core.buffer_repeating(i32(-1), count: size.count())
+    var valid = 0
+    for i in 0..<documents.count {
+        let doc = documents[i]
+        if doc.count() <= prompt || doc.count() - 1 > sequence {
+            return .err(.invalid_data)
+        }
+        for j in 0..<doc.count() - 1 {
+            let x = Int(doc[j])
+            let y = Int(doc[j + 1])
+            if x >= vocabulary || y >= vocabulary {
+                return .err(.invalid_data)
+            }
+            let offset = i * sequence + j
+            inputs[offset] = i32(x)
+            if j + 1 >= prompt {
+                labels[offset] = i32(y)
+                valid += 1
+            }
+        }
+    }
+    return .ok(
+        Batch(
+            inputs: l.Indices.from(size, consume inputs)?,
+            targets: l.Indices.from(size, consume labels)?,
+            valid: valid
+        )
+    )
+}
+
+public func positions(_ batch: Int, _ sequence: Int) -> Result<l.Indices, l.Error> {
+    let size = l.shape([batch, sequence])?
+    if sequence > 2147483647 {
+        return .err(.shape)
+    }
+    var values = core.buffer<i32>(capacity: size.count())
+    for i in 0..<size.count() {
+        values.append(i32(i % sequence))
+    }
+    return l.Indices.from(size, consume values)
+}
+
+public func greedy(_ logits: l.Matrix, row: Int) -> Result<Int, l.Error> {
+    if row < 0 || row >= logits.size.rows {
+        return .err(.bounds)
+    }
+    let values = logits.dense()
+    let offset = row * logits.size.cols
+    var best = 0
+    for j in 1..<logits.size.cols {
+        if values[offset + j] > values[offset + best] {
+            best = j
+        }
+    }
+    return .ok(best)
+}

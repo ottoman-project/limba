@@ -1,0 +1,96 @@
+import core
+import system
+import limba as l
+
+func micros() -> Result<f64, l.Error> uses system.Clock {
+    guard case .ok(let now) = system.Clock.monotonic() else {
+        return .err(.device)
+    }
+    return .ok(1000000.0 * f64(now.seconds) + 0.001 * f64(now.nanoseconds))
+}
+
+func measure<B: l.Backend,
+    F: l.TensorFunction>(
+        _ backend: borrowing B,
+        _ f: borrowing F,
+        _ name: StaticString,
+        _ args: ReadSpan<l.Matrix>,
+        repeats: Int = 1
+    ) -> Result<l.Matrix, l.Error> uses system.Clock {
+    var ports = core.buffer<l.Port>(capacity: args.count)
+    for x in args {
+        ports.append(l.Port(size: x.size))
+    }
+    let start = micros()?
+    let program = l.trace(f, ports.span())?
+    let traced = micros()?
+    var executable = program.prepare(backend)?
+    let ready = micros()?
+    let storage = backend.storage(program.plan)?
+    var result = executable.run(args)?[0]
+    // The smallest CPU replays are shorter than one clock tick.
+    let rounds = if backend.name() == "limba.cpu" { 256 } else { 1 }
+    var samples = core.buffer_zeroed<f64>(count: 11)
+    for i in 0..<14 {
+        let begin = micros()?
+        for _ in 0..<(repeats * rounds) {
+            result = executable.run(args)?[0]
+        }
+        let elapsed = (micros()? - begin) / f64(rounds)
+        if i >= 3 {
+            var k = i - 3
+            while k > 0 && samples[k - 1] > elapsed {
+                let prior = samples[k - 1]
+                samples[k] = prior
+                k -= 1
+            }
+            samples[k] = elapsed
+        }
+    }
+    print(
+        "case \(name) calls \(program.plan.calls.count()) bytes \(storage.reserved_bytes()) trace_us \(traced-start) prepare_us \(ready-traced) median_us \(samples[5])"
+    )
+    return .ok(result)
+}
+
+struct DenseProduct: l.TensorFunction {
+    func build(_ t: inout l.Tape, _ args: ReadSpan<l.Value>) -> Result<core.Array<l.Value>,
+        l.Error> {
+        let loss = ResidualLoss().build(&t, args[0..<2])?[0]
+        let h = t.hessian(loss, wrt: args[0], options: l.DenseOptions(chunk: 8))?
+        let matrix = t.reshape(h, l.matrix_shape(32, 32))?
+        let product = t.matmul(matrix, args[2])?
+        return .ok(core.array_from<l.Value, 1>([product]))
+    }
+}
+
+func benchmark<B: l.Backend>(_ backend: B) -> Result<(), l.Error> uses system.Clock {
+    let w = l.full(l.matrix_shape(32, 1), 0.5)?
+    let v = l.full(w.size, 0.125)?
+    let row = l.full(l.matrix_shape(1, 32), 0.25)?
+    let batch = l.full(l.shape([8, 1, 32])?, 0.25)?
+    let inputs = [w, row, v]
+    let direct = measure(backend, l.hvp(ResidualLoss()), "hvp", core.read_span(inputs))?
+    let dense = measure(backend, DenseProduct(), "dense", core.read_span(inputs))?
+    close(direct, dense.dense().span())?
+    let j = measure(backend, l.jvp(ResidualLoss()), "jvp", core.read_span(inputs))?
+    close(j, core.read_span([f32(8)]))?
+    let single = measure(
+        backend,
+        l.grad(ResidualLoss()),
+        "loop",
+        core.read_span([w, row]),
+        repeats: 8
+    )?
+    let f = l.vmap(
+        l.grad(ResidualLoss()),
+        in_axes: core.read_span([l.Axis.shared, l.Axis.mapped(0)])
+    )
+    let many = measure(backend, consume f, "vmap", core.read_span([w, batch]))?
+    let values = many.dense()
+    let all = values.span()
+    for i in 0..<8 {
+        close(single, all[(i * 32)..<((i + 1) * 32)])?
+    }
+    return .ok(())
+}

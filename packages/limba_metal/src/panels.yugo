@@ -1,0 +1,366 @@
+import builtin
+import gpu
+import tile
+import limba as l
+
+// Recheck the physical row count on every run. Frozen or exchanged inputs can
+// lose the padding required by an eight-row load.
+func strip_product(_ d: l.Dispatch, _ count: Int) -> Bool {
+    return row_product(d) && d.source.cols <= 2147483647 / d.size.cols && count == 8 * d.source.cols
+}
+
+@kernel
+func strip_gemm(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: tile.BlockWrite<f32, 1, 1, 1, 1>,
+    _ k: u32,
+    _ n: u32
+) {
+    assert(k >= 64 && n >= 64 && k % 32 == 0 && n % 32 == 0)
+    assert(a.count == 8 * Int(k) && b.count == Int(k) * Int(n) && b.count <= 2147483647)
+    assert(t.group_size.x == 32 && t.group_size.y == 1 && t.group_size.z == 1)
+    assert(t.subgroup_size == 32 && t.group_index.value < n / 8)
+    let col = t.group_index.value * 8
+    var sum = tile.Fragment<f32, tile.Accumulator>.filled(0)
+    var p: u32 = 0
+    while p < k {
+        // The final loads end at (7, k-1) and (k-1, col+7).
+        // Their spans fit u32, so each linear offset is exact.
+        const for z in 0..<4 {
+            let q = p &+ u32(z &* 8)
+            let index = q &* n &+ col
+            unsafe {
+                let x = builtin.raw_offset_const<f32>(builtin.raw_span_base<f32>(a), Int(q))
+                let w = builtin.raw_offset_const<f32>(
+                    builtin.raw_span_base<f32>(b),
+                    Int(index)
+                )
+                let left = builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Left>,
+                    f32>(x, Int(k), false)
+                let right = builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Right>,
+                    f32>(w, Int(n), false)
+                tile.mma_fragment(left, right, &sum)
+            }
+        }
+        p += 32
+    }
+    y.store(sum, i: 0, j: 0, local: t.local_index, group: t.group_index)
+}
+
+func panel_product(_ d: l.Dispatch) -> Bool {
+    let m = d.size.rows
+    let n = d.size.cols
+    let k = d.source.cols
+    return m >= 256 && n >= 256 && k >= 256 && m % 32 == 0 && n % 32 == 0 && k % 32 == 0 && m <=
+        2147483647 / k && n <= 2147483647 / k && m <= 2147483647 / n
+}
+
+func run_panel(
+    _ batch: inout gpu.Batch,
+    _ m: Int,
+    _ k: Int,
+    _ n: Int,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    left: Bool,
+    right: Bool
+) {
+    if left {
+        run_weight_panel<false>(&batch, m, k, n, a, b, a, consume y)
+    } else if right {
+        run_projection<true, false>(&batch, m, k, n, a, b, a, consume y)
+    } else {
+        run_projection<false, false>(&batch, m, k, n, a, b, a, consume y)
+    }
+}
+
+func run_projection<const Right: Bool,
+    const Add: Bool>(
+        _ batch: inout gpu.Batch,
+        _ m: Int,
+        _ k: Int,
+        _ n: Int,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ extra: ReadSpan<f32>,
+        _ y: WriteSpan<f32>
+    ) {
+    let args = (a, b, extra, consume y, u32(m), u32(k), u32(n))
+    let grid = (n, m / 32, 1)
+    let group = (32, 1, 1)
+    if k == 256 && n == 256 {
+        batch.run(projection<Right, Add, 256, 256>, grid: grid, group: group, consume args)
+    } else if k == 256 && n == 1024 {
+        batch.run(projection<Right, Add, 256, 1024>, grid: grid, group: group, consume args)
+    } else if k == 1024 && n == 256 {
+        batch.run(projection<Right, Add, 1024, 256>, grid: grid, group: group, consume args)
+    } else if Right && !Add && k == 256 && n == 4096 {
+        batch.run(projection<Right, Add, 256, 4096>, grid: grid, group: group, consume args)
+    } else if !Right && !Add && k == 4096 && n == 256 {
+        batch.run(projection<Right, Add, 4096, 256>, grid: grid, group: group, consume args)
+    } else {
+        batch.run(projection<Right, Add, 0, 0>, grid: grid, group: group, consume args)
+    }
+}
+
+func run_residual(
+    _ batch: inout gpu.Batch,
+    _ m: Int,
+    _ k: Int,
+    _ n: Int,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ bias: ReadSpan<f32>,
+    _ skip: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) {
+    let args = (a, b, bias, skip, consume y, u32(m), u32(k), u32(n))
+    let grid = (n, m / 32, 1)
+    let group = (32, 1, 1)
+    if k == 256 && n == 256 {
+        batch.run(residual_panel<256, 256>, grid: grid, group: group, consume args)
+    } else if k == 1024 && n == 256 {
+        batch.run(residual_panel<1024, 256>, grid: grid, group: group, consume args)
+    } else {
+        batch.run(residual_panel<0, 0>, grid: grid, group: group, consume args)
+    }
+}
+
+@kernel
+func residual_panel<const K: Int,
+    const N: Int>(
+        _ t: gpu.ThreadInfo,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ bias: ReadSpan<f32>,
+        _ skip: ReadSpan<f32>,
+        _ y: gpu.UnsafeGridWrite<f32>,
+        _ m: u32,
+        _ k: u32,
+        _ n: u32
+    ) {
+    let inner = if K == 0 { k } else { u32(K) }
+    let cols = if N == 0 { n } else { u32(N) }
+    panel<false, false, true, true, 0>(t, a, b, bias, skip, y, m, inner, cols)
+}
+
+@kernel
+func projection<const Right: Bool, const Add: Bool, const K: Int,
+    const N: Int>(
+        _ t: gpu.ThreadInfo,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ extra: ReadSpan<f32>,
+        _ y: gpu.UnsafeGridWrite<f32>,
+        _ m: u32,
+        _ k: u32,
+        _ n: u32
+    ) {
+    let inner = if K == 0 { k } else { u32(K) }
+    let cols = if N == 0 { n } else { u32(N) }
+    panel<false, Right, Add, false, 0>(t, a, b, extra, extra, y, m, inner, cols)
+}
+
+func run_weight_panel<const Accumulate: Bool>(
+    _ batch: inout gpu.Batch,
+    _ m: Int,
+    _ k: Int,
+    _ n: Int,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ previous: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) {
+    let args = (a, b, previous, consume y, u32(m), u32(k), u32(n))
+    let grid = (n, m / 32, 1)
+    let group = (32, 1, 1)
+    if k == 1024 && m == 256 && n == 256 {
+        batch.run(weight_panel<Accumulate, 256, 256>, grid: grid, group: group, consume args)
+    } else if k == 1024 && m == 256 && n == 1024 {
+        batch.run(weight_panel<Accumulate, 256, 1024>, grid: grid, group: group, consume args)
+    } else if k == 1024 && m == 1024 && n == 256 {
+        batch.run(weight_panel<Accumulate, 1024, 256>, grid: grid, group: group, consume args)
+    } else if !Accumulate && k == 1024 && m == 4096 && n == 256 {
+        batch.run(weight_panel<Accumulate, 4096, 256>, grid: grid, group: group, consume args)
+    } else {
+        batch.run(weight_panel<Accumulate, 0, 0>, grid: grid, group: group, consume args)
+    }
+}
+
+@kernel
+func weight_panel<const Accumulate: Bool, const M: Int,
+    const N: Int>(
+        _ t: gpu.ThreadInfo,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ previous: ReadSpan<f32>,
+        _ y: gpu.UnsafeGridWrite<f32>,
+        _ m: u32,
+        _ k: u32,
+        _ n: u32
+    ) {
+    let rows = if M == 0 { m } else { u32(M) }
+    let inner = if M == 0 { k } else { u32(1024) }
+    let cols = if N == 0 { n } else { u32(N) }
+    panel<true, false, Accumulate, false, 0>(t, a, b, previous, previous, y, rows, inner, cols)
+}
+
+func panel<const Left: Bool, const Right: Bool, const Accumulate: Bool, const Residual: Bool,
+    const RowBase: Int>(
+        _ t: gpu.ThreadInfo,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ previous: ReadSpan<f32>,
+        _ residual: ReadSpan<f32>,
+        _ y: gpu.UnsafeGridWrite<f32>,
+        _ m: u32,
+        _ k: u32,
+        _ n: u32
+    ) {
+    assert(m % 32 == 0 && n % 32 == 0 && k % 32 == 0 && k > 0)
+    assert(
+        a.count == Int(m) * Int(k) && b.count == Int(k) * Int(n) && y.count() == Int(m) * Int(n)
+    )
+    assert(a.count <= 2147483647 && b.count <= 2147483647 && y.count() <= 2147483647)
+    const if Accumulate {
+        assert(previous.count == (if Left || Right { y.count() } else { Int(n) }))
+    }
+    const if Residual {
+        assert(residual.count == y.count())
+    }
+    let group_row = t.group_position.y - u32(RowBase)
+    assert(t.group_position.x < n / 32 && group_row < m / 32)
+    assert(t.group_size.x == 32 && t.group_size.y == 1 && t.group_size.z == 1)
+    assert(t.subgroup_size == 32 && t.group_position.z == 0)
+    let r = group_row * 32
+    let c = t.group_position.x * 32
+    var acc = tile.RegisterTile<f32, tile.Accumulator, 4, 4>.zeros()
+    var p: u32 = 0
+    // Each iteration consumes two complete K fragments. The last 8x8
+    // loads end at most at (r+31, k-1) and (k-1, c+31), with axes
+    // exchanged for transposed storage. All linear offsets therefore
+    // fit the checked spans and the u32 operations below are exact.
+    while p < k {
+        const for z in 0..<2 {
+            let q = p &+ u32(z &* 8)
+            var lhs = tile.RegisterTile<f32, tile.Left, 4, 1>.zeros()
+            var rhs = tile.RegisterTile<f32, tile.Right, 1, 4>.zeros()
+            unsafe {
+                const for i in 0..<4 {
+                    let row = r &+ u32(i &* 8)
+                    let index = if Left { q &* m &+ row } else { row &* k &+ q }
+                    let ptr = builtin.raw_offset_const<f32>(
+                        builtin.raw_span_base<f32>(a),
+                        Int(index)
+                    )
+                    lhs.set_fragment(
+                        i,
+                        0,
+                        builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Left>,
+                            f32>(ptr, Int(if Left { m } else { k }), Left)
+                    )
+                }
+                const for j in 0..<4 {
+                    let col = c &+ u32(j &* 8)
+                    let index = if Right { col &* k &+ q } else { q &* n &+ col }
+                    let ptr = builtin.raw_offset_const<f32>(
+                        builtin.raw_span_base<f32>(b),
+                        Int(index)
+                    )
+                    rhs.set_fragment(
+                        0,
+                        j,
+                        builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Right>,
+                            f32>(ptr, Int(if Right { k } else { n }), Right)
+                    )
+                }
+            }
+            tile.mma(lhs, rhs, &acc)
+        }
+        p += 16
+    }
+    // One subgroup owns this entire 32x32 rectangle. Each store
+    // covers a disjoint 8x8 piece ending inside the checked MxN span.
+    const for i in 0..<4 {
+        const for j in 0..<4 {
+            let index = (r &+ u32(i &* 8)) &* n &+ c &+ u32(j &* 8)
+            unsafe {
+                var value = acc.fragment(i, j)
+                const if Accumulate {
+                    let offset = if Left || Right { index } else { c &+ u32(j &* 8) }
+                    let stride = if Left || Right { Int(n) } else { 0 }
+                    let old = builtin.raw_offset_const<f32>(
+                        builtin.raw_span_base<f32>(previous),
+                        Int(offset)
+                    )
+                    let prior = builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Accumulator>,
+                        f32>(old, stride, false)
+                    value = if Left || Right { prior.add(value) } else { value.add(prior) }
+                }
+                const if Residual {
+                    let prior = builtin.raw_offset_const<f32>(
+                        builtin.raw_span_base<f32>(residual),
+                        Int(index)
+                    )
+                    let skip = builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Accumulator>,
+                        f32>(prior, Int(n), false)
+                    value = skip.add(value)
+                }
+                let ptr = builtin.raw_offset<f32>(y.pointer(), Int(index))
+                builtin.raw_gpu_matrix_store<tile.Fragment<f32, tile.Accumulator>,
+                    f32>(value, ptr, Int(n), false)
+            }
+        }
+    }
+}
+
+@kernel
+func projection_gradients<const AddX: Bool,
+    const AddW: Bool>(
+        _ t: gpu.ThreadInfo,
+        _ g: ReadSpan<f32>,
+        _ w: ReadSpan<f32>,
+        _ x: ReadSpan<f32>,
+        _ prev_x: ReadSpan<f32>,
+        _ prev_w: ReadSpan<f32>,
+        _ dx: gpu.UnsafeGridWrite<f32>,
+        _ dw: gpu.UnsafeGridWrite<f32>
+    ) {
+    let row = t.group_position.y
+    if row < 8 {
+        panel<true, false, AddW, false, 0>(t, x, g, prev_w, prev_w, dw, 256, 1024, 256)
+    } else {
+        panel<false, true, AddX, false, 8>(t, g, w, prev_x, prev_x, dx, 1024, 256, 256)
+    }
+}
+
+func run_projection_gradients(
+    _ batch: inout gpu.Batch,
+    _ g: ReadSpan<f32>,
+    _ w: ReadSpan<f32>,
+    _ x: ReadSpan<f32>,
+    _ prev_x: ReadSpan<f32>,
+    _ prev_w: ReadSpan<f32>,
+    _ dx: WriteSpan<f32>,
+    _ dw: WriteSpan<f32>,
+    _ add_x: Bool,
+    _ add_w: Bool
+) {
+    let grid = (256, 40, 1)
+    let group = (32, 1, 1)
+    let args = (g, w, x, prev_x, prev_w, consume dx, consume dw)
+    if add_x {
+        if add_w {
+            batch.run(projection_gradients<true, true>, grid: grid, group: group, consume args)
+        } else {
+            batch.run(projection_gradients<true, false>, grid: grid, group: group, consume args)
+        }
+    } else if add_w {
+        batch.run(projection_gradients<false, true>, grid: grid, group: group, consume args)
+    } else {
+        batch.run(projection_gradients<false, false>, grid: grid, group: group, consume args)
+    }
+}

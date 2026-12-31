@@ -1,0 +1,223 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_data as data
+import limba_interp as inspect
+import limba_io as codec
+import limba_nn as nn
+import limba_sae as sae
+
+struct FeatureStudy {
+    let site: inspect.Site
+    let k: Int
+    var search: sae.FeatureSearch
+    var order: core.Array<sae.FeatureScore>
+    var evaluation: core.Buffer<sae.FeatureEffects>
+    var controls: core.Buffer<sae.FeatureEffects>
+
+    static func create(_ site: inspect.Site, _ features: Int, _ top: Int) -> Result<FeatureStudy,
+        l.Error> {
+        return .ok(
+            FeatureStudy(
+                site: site,
+                k: core.min(features, top),
+                search: sae.FeatureSearch.create(features: features)?,
+                order: core.freeze(core.buffer<sae.FeatureScore>(capacity: 0)),
+                evaluation: core.buffer_repeating(sae.FeatureEffects(), count: features),
+                controls: core.buffer_repeating(sae.FeatureEffects(), count: features)
+            )
+        )
+    }
+
+    mutating func run<S: l.Session>(
+        _ graph: borrowing SweepGraph,
+        _ model: inout S,
+        _ encoder: borrowing SaeGraph,
+        _ analysis: inout S,
+        _ item: FeaturePair,
+        _ repeats: Int,
+        _ file: inout system.File
+    ) -> Result<(), l.Error> uses system.Clock {
+        let pair = item.pair
+        let pos = item.position
+        let mask = inspect.position_mask(l.shape([1, pair.clean.count(), 1])?, row: pos)?
+        for rep in 0..<repeats {
+            let start = now()?
+            graph.patch.bind(&model)?
+            let (clean, donor) = graph.capture(&model, pair)?
+            let a = encoder.encode(&analysis, donor.get(self.site)?)?
+            graph.model.bind(&model, pair.corrupt.span())?
+            model.run(.replay)?
+            let cache = graph.patch.download(model)?
+            let x = cache.get(self.site)?
+            let b = encoder.encode(&analysis, x)?
+            let captured = now()?
+            let last = rep + 1 == repeats
+            if item.split == 0 {
+                if last {
+                    self.search.update(a, b, position: pos, index: pair.index)?
+                }
+                print("select \(pair.index) repeat \(rep) capture_ms \(elapsed(start,captured))")
+                continue
+            }
+            let logits = model.download(graph.model.logits)?
+            let corrupt = inspect.logit_difference(
+                logits,
+                positive: pair.positive,
+                negative: pair.negative
+            )?
+            let directions = analysis.download(encoder.net.directions)?
+            graph.verify_row(&model, cache, self.site, mask, logits)?
+            let full = graph.replace_row(&model, donor, self.site, mask)?
+            let whole = inspect.logit_difference(
+                full,
+                positive: pair.positive,
+                negative: pair.negative
+            )?
+            var scores = core.buffer<f64>(capacity: self.k)
+            for i in 0..<self.k {
+                let j = self.order[i].feature
+                let changed = sae.transfer(
+                    x,
+                    clean: a,
+                    corrupt: b,
+                    directions: directions,
+                    feature: j,
+                    position: pos
+                )?
+                let patch = sae_replacement(self.site, changed)
+                let edited = graph.replace_row(&model, patch, self.site, mask)?
+                scores.append(
+                    inspect.logit_difference(
+                        edited,
+                        positive: pair.positive,
+                        negative: pair.negative
+                    )?
+                )
+            }
+            let finish = now()?
+            print(
+                "pair \(pair.index) repeat \(rep) capture_ms \(elapsed(start,captured)) interventions \(self.k) total_ms \(elapsed(start,finish))"
+            )
+            if !last {
+                continue
+            }
+            for i in 0..<self.k {
+                let j = self.order[i].feature
+                let ca = a.get(pos, j)?
+                let cb = b.get(pos, j)?
+                let r = inspect.PatchResult(
+                    site: self.site,
+                    position: pos,
+                    clean: clean,
+                    corrupt: corrupt,
+                    patched: scores[i]
+                )
+                if item.split == 1 {
+                    self.evaluation[j].record(r, clean: ca, corrupt: cb)?
+                } else {
+                    self.controls[j].record(r, clean: ca, corrupt: cb)?
+                }
+                feature_result(&file, item, j, ca, cb, r, whole)?
+            }
+        }
+        return .ok(())
+    }
+}
+
+func sae_discover<B: l.WeightBackend>(_ backend: B, _ job: SaeOptions) -> Result<(), l.Error>
+    uses system.Files, system.Clock {
+    let dir = data.directory(job.dictionary.span())?
+    let meta = sae_meta(dir)?
+    let origin = Origin.read(meta)?
+    let features = meta.int_field("features")?
+    let hash = meta.str_field("weights")?
+    let bundle = runtime.load(job.model.path.span(), iterations: job.model.iterations)?
+    let selector = sae_selector(origin.site, bundle.config)?
+    let cases = feature_pairs(job, bundle, selector)?
+    let first = cases[0].pair.clean.count()
+    for item in cases {
+        let n = item.pair.clean.count()
+        sae_budget(origin.width, features, n, 1, job.limit)?
+    }
+    if features > job.limit / 256 {
+        return .err(.exhausted)
+    }
+    var graph = SweepGraph.build(bundle, .none, job.model, selector, first, limit: job.limit)?
+    let base = graph.model.identity
+    let adapter = job.model.load_adapter(base, graph.factors)?
+    if !origin.matches(
+        Origin.model(base, adapter, origin.site, graph.patch.bytes() / 4 / first)?
+    ) {
+        io.eprint_line("The SAE and model must have the same base, adapter, site and width.")
+        return .err(.checkpoint)
+    }
+    var t = l.Tape.create()
+    var encoder = SaeGraph.build(&t, origin.width, features, first, job)?
+    let state = encoder.load(dir, hash)?
+    let weights = nn.FrozenWeights<B>.create(consume backend, graph.params)?
+    var study = FeatureStudy.create(origin.site, features, job.top)?
+    let dest = new_directory(job.model.output)?
+    var file = codec.create(dest, literal("results.jsonl"))?
+    var current = first
+    for phase in 0..<2 {
+        var lengths = core.buffer<Int>(capacity: 8)
+        for item in cases {
+            if (item.split == 0) != (phase == 0) {
+                continue
+            }
+            let n = item.pair.clean.count()
+            var found = false
+            for value in lengths.span() {
+                if value == n {
+                    found = true
+                }
+            }
+            if !found {
+                lengths.append(n)
+            }
+        }
+        for n in lengths.span() {
+            if current != n {
+                graph = SweepGraph.build(
+                    bundle,
+                    .some(runtime.Weights(state: weights.state, identity: base)),
+                    job.model,
+                    selector,
+                    n,
+                    limit: job.limit
+                )?
+                t = l.Tape.create()
+                encoder = SaeGraph.build(&t, origin.width, features, n, job)?
+                current = n
+            }
+            var model = weights.prepare_for(graph.plan, graph.params)?
+            if let a = adapter {
+                graph.factors.load_state(&model, a.weights)?
+            }
+            var analysis = weights.backend.prepare(encoder.plan)?
+            encoder.params.load_state(&analysis, state)?
+            for item in cases {
+                if (item.split == 0) == (phase == 0) && item.pair.clean.count() == n {
+                    study.run(
+                        graph,
+                        &model,
+                        encoder,
+                        &analysis,
+                        item,
+                        job.model.repeat_count,
+                        &file
+                    )?
+                }
+            }
+        }
+        if phase == 0 {
+            study.order = study.search.ranking()?
+            study.write_selection(dest)?
+        }
+    }
+    study.write_summary(dest)?
+    return feature_manifest(dest, job, origin, hash, cases, study.k)
+}

@@ -1,0 +1,167 @@
+import build
+import core
+import text
+
+func macos_target(_ b: borrowing build.Builder) -> Bool {
+    let triple = b.target_triple()
+    if case .ok(.some(_)) = text.find(
+        triple.view(),
+        text.literal("-apple-macos"), from: 0,
+        allocator: core.allocator()
+    ) {
+        return true
+    }
+    return false
+}
+
+// Keep path dependencies intact. Select source paths explicitly so packaging
+// also works in a checkout containing local data, build products and snapshots.
+func install_sources(_ b: inout build.Builder) {
+    for path in [
+        "yugo.toml",
+        "yugo.lock",
+        "build.yugo",
+        ".gitignore",
+        "README.md",
+        "LICENSE",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "packages/limba_cpu/YUGO-LICENSE-MIT",
+        "assets/limba.png",
+        "assets/limba.svg",
+        "scripts/revision",
+        "scripts/snapshot.cmake",
+        "scripts/toolchain.py",
+        "scripts/interop_reference.py",
+        "scripts/fetch_smollm.py",
+        "examples/experiments/stories.toml"
+    ] {
+        b.install(path, to: path)
+    }
+    for path in ["scripts/model", "scripts/experiment"] {
+        b.install_program(path, to: path)
+    }
+    for pattern in [
+        "src/*.yugo",
+        "docs_public/*.md",
+        "examples/corpus/fixtures/*.txt",
+        "examples/corpus/fixtures/*.jsonl",
+        "scripts/*-requirements.txt",
+        "scripts/check*.py",
+        "scripts/benchmark*.py",
+        "scripts/torch_*.py",
+        "scripts/experiments/*.py"
+    ] {
+        let paths = b.glob(pattern)
+        for i in 0..<paths.count() {
+            b.install(paths[i], to: paths[i])
+        }
+    }
+    for directory in ["packages", "examples", "benchmarks"] {
+        for suffix in ["yugo.toml", "yugo.lock", "src/*.yugo", "tests/*.yugo"] {
+            let paths = b.glob("\(directory)/*/\(suffix)")
+            for i in 0..<paths.count() {
+                b.install(paths[i], to: paths[i])
+            }
+        }
+    }
+}
+
+func plan(_ b: inout build.Builder) {
+    install_sources(&b)
+    let files = b.glob("examples/quickstart/src/*.yugo")
+    if files.count() == 0 {
+        b.error("Missing quickstart sources under examples/quickstart/src.")
+        return
+    }
+    var quickstart = build.program("quickstart", files[0])
+        .module_name("limba_quickstart")
+        .module_root("limba_cpu=packages/limba_cpu/src")
+        .flags(["--overflow-checks=on", "--borrow-check=on"])
+    for i in 1..<files.count() {
+        quickstart = quickstart.source(files[i])
+    }
+    // Use the same compiler for the root program, child manifests and test suites.
+    let mode = b.choice_option(
+        "toolchain-mode",
+        default_value: "live",
+        choices: ["live", "snapshot"]
+    )
+    var yugoc = build.text_of("{yugoc}")
+    if mode.equals(build.text_of("snapshot")) {
+        let pin = b.toolchain("limba")
+        if !pin.available {
+            b.error(
+                "No Limba snapshot. Configure [toolchain.limba] in yugo.local.toml or select --option toolchain-mode=live."
+            )
+        }
+        yugoc = build.text_of("\(pin)/bin/yugoc")
+        quickstart = quickstart.compiler(yugoc)
+    }
+    let _ = b.add(quickstart.publish())
+
+    // Nested yugoc invocations otherwise default to the host on cross builds.
+    let target = b.target_triple()
+    // Yugo links Metal at build time even when the CLI selects CPU at run time.
+    let macos = macos_target(b)
+    let flags = ["--frozen", "--overflow-checks=on", "--borrow-check=on"]
+    for (name, directory, enabled) in [
+        ("corpus", "examples/corpus", macos),
+        ("extensions", "examples/extensions", true),
+        ("workflows", "examples/workflows", true),
+        ("research", "examples/research", true),
+        ("transforms", "examples/transforms", macos),
+        ("decoder", "benchmarks/decoder", macos),
+        ("attention", "benchmarks/attention", true),
+        ("gemm", "benchmarks/gemm", true),
+        ("gqa", "benchmarks/gqa", macos),
+        ("alignment", "balkanstories/alignment", b.exists("balkanstories/alignment/yugo.toml")),
+        (
+            "generation",
+            "balkanstories/generation",
+            b.exists("balkanstories/generation/yugo.toml")
+        )
+    ] {
+        if !enabled {
+            continue
+        }
+        let _ = b.add(
+            build.command(name, yugoc)
+                .args(["build", "--manifest-path"])
+                .arg("{root}/\(directory)/yugo.toml")
+                .arg("--profile=\(b.profile())")
+                .arg("--target=\(target)")
+                .args(flags)
+                .set_manual(true)
+        )
+    }
+
+    for (name, directory, enabled) in [
+        ("data", "packages/limba_data", true),
+        ("corpus", "examples/corpus", macos),
+        ("quickstart", "examples/quickstart", true),
+        ("cpu", "packages/limba_cpu", true),
+        ("transforms", "examples/transforms", macos),
+        ("research", "examples/research", true),
+        ("workflows", "examples/workflows", true),
+        ("extensions", "examples/extensions", true),
+        ("gemm", "benchmarks/gemm", true),
+        ("accelerate", "packages/limba_accelerate", macos),
+        ("metal", "packages/limba_metal", macos),
+        ("parity", "benchmarks/decoder", macos)
+    ] {
+        if !enabled {
+            continue
+        }
+        b.add_test(
+            build.test(name, yugoc)
+                .args(["test", "--manifest-path"])
+                .arg("{root}/\(directory)/yugo.toml")
+                .arg("--profile=\(b.profile())")
+                .arg("--target=\(target)")
+                .args(flags)
+                .arg("--leaks=fail")
+                .timeout(seconds: 300)
+        )
+    }
+}

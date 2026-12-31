@@ -1,0 +1,202 @@
+import limba_nn as nn
+import core
+import math
+import limba as l
+
+public enum Decay: core.Equatable {
+    case constant
+    case linear
+    case cosine
+}
+public enum Budget: core.Equatable {
+    case steps
+    case epochs
+    case tokens
+}
+
+public struct Schedule {
+    public let peak: f32 = 0.001
+    public let minimum: f32 = 0
+    public let warmup: Int = 0
+    public let decay: Decay = .constant
+
+    public func rate(completed: Int, increment: Int, total: Int) -> Result<f32, l.Error> {
+        if completed < 0 || increment < 1 || warmup_invalid(self, total) {
+            return .err(.invalid_data)
+        }
+        if completed < self.warmup {
+            let used = completed + core.min(increment, self.warmup - completed)
+            return .ok(self.peak * f32(f64(used) / f64(self.warmup)))
+        }
+        if self.decay == .constant {
+            return .ok(self.peak)
+        }
+        if completed >= total {
+            return .ok(self.minimum)
+        }
+        let x = f64(completed - self.warmup) / f64(total - self.warmup)
+        let factor = if self.decay == .linear {
+            1.0 - x
+        } else { (1.0 + math.cos(3.141592653589793 * x)) * 0.5 }
+        return .ok(self.minimum + (self.peak - self.minimum) * f32(factor))
+    }
+}
+func warmup_invalid(_ s: Schedule, _ total: Int) -> Bool {
+    return total <= 0 || s.warmup < 0 || s.warmup >= total || !core.is_finite(s.peak) ||
+        !core.is_finite(s.minimum) || s.peak <= 0 || s.minimum < 0 || s.minimum > s.peak
+}
+
+public struct Group {
+    public let multiplier: f32 = 1
+    public let decay: f32 = 0.01
+    public let frozen: Bool = false
+}
+public struct Assignment {
+    public let index: Int
+    public let group: Group
+}
+public struct AdamWConfig {
+    public let clip: f32 = 1
+    public let decay: f32 = 0.01
+    public let fused: Bool = true
+    public let groups: Optional<core.Array<Assignment>> = .none
+    func resolve(_ count: Int, _ peak: f32) -> Result<core.Array<Group>, l.Error> {
+        if count < 1 || !core.is_finite(self.clip) || self.clip <= 0 ||
+            !core.is_finite(self.decay) || self.decay < 0 {
+            return .err(.invalid_data)
+        }
+        var rules = core.buffer_repeating(Group(decay: self.decay), count: count)
+        var assigned = core.buffer_repeating(false, count: count)
+        if let overrides = self.groups {
+            for a in overrides {
+                if a.index < 0 || a.index >= count {
+                    return .err(.bounds)
+                }
+                if assigned[a.index] {
+                    return .err(.duplicate)
+                }
+                rules[a.index] = a.group
+                assigned[a.index] = true
+            }
+        }
+        var active = false
+        for g in rules.span() {
+            if g.multiplier <= 0 || g.decay < 0 || !core.is_finite(peak * g.multiplier) ||
+                !core.is_finite(peak * g.multiplier * g.decay) {
+                return .err(.invalid_data)
+            }
+            if !g.frozen {
+                active = true
+            }
+        }
+        if !active {
+            return .err(.invalid_data)
+        }
+        return .ok(core.freeze(consume rules))
+    }
+}
+
+public struct TrainConfig {
+    public let budget: Budget = .steps
+    public let limit: Int
+    public let accumulate: Int = 1
+    public let schedule: Schedule = Schedule()
+    public let optimizer: AdamWConfig
+    public let eval_every: Int = 0
+    public let save_every: Int = 0
+    public let log_every: Int = 1
+    public let patience: Int = 0
+    public let min_delta: f64 = 0
+    public let seed: u64 = 67
+    public let exact_tokens: Bool = false
+
+    public func horizon(microbatches_per_epoch: Int) -> Result<Int, l.Error> {
+        if (self.exact_tokens && self.budget != .tokens) || self.limit < 1 || self.accumulate < 1 ||
+            self.log_every < 1 || self.eval_every < 0 || self.save_every < 0 || self.patience < 0 ||
+            self.min_delta < 0 || !core.is_finite(self.min_delta) || (
+                self.patience > 0 && self.eval_every == 0
+            ) {
+            return .err(.invalid_data)
+        }
+        var total = self.limit
+        if self.budget == .epochs {
+            if microbatches_per_epoch < 1 {
+                return .err(.invalid_data)
+            }
+            let updates = 1 + (microbatches_per_epoch - 1) / self.accumulate
+            if updates > Int.max_value / self.limit {
+                return .err(.exhausted)
+            }
+            total *= updates
+        }
+        if warmup_invalid(self.schedule, total) {
+            return .err(.invalid_data)
+        }
+        return .ok(total)
+    }
+}
+
+public struct TrainState {
+    public var step: Int = 0
+    public var sample: Int = 0
+    public var key: u64 = 67
+    public var microbatches: Int = 0
+    public var epochs: Int = 0
+    public var position: Int = 0
+    public var inputs: Int = 0
+    public var tokens: Int = 0
+    public var best_step: Int = 0
+    public var best_loss: f64 = 0
+    public var baseline: f64 = 0
+    public var stale: Int = 0
+    public var clipped: Int = 0
+    public func cursor() -> Cursor {
+        return Cursor(step: self.step, sample: self.sample, key: self.key)
+    }
+    public mutating func observe(_ loss: f64, min_delta: f64) -> Result<Bool, l.Error> {
+        if !core.is_finite(loss) || self.step < 1 || min_delta < 0 || !core.is_finite(min_delta) {
+            return .err(.invalid_data)
+        }
+        let best = self.best_step == 0 || loss < self.best_loss
+        if self.best_step == 0 || loss < self.baseline - min_delta {
+            self.baseline = loss
+            self.stale = 0
+        } else {
+            self.stale += 1
+        }
+        if best {
+            self.best_step = self.step
+            self.best_loss = loss
+        }
+        return .ok(best)
+    }
+}
+
+public enum Selector {
+    case path(nn.Path)
+    case role(nn.Role)
+    case parameter(nn.ParameterRef)
+    public func assign(_ g: borrowing nn.Graph, _ group: Group) -> Result<core.Array<Assignment>,
+        l.Error> {
+        var out = core.buffer<Assignment>(capacity: 4)
+        let items = g.parameters.items()
+        for i in 0..<items.count {
+            let matches: Bool
+            switch self {
+                case .path(let path):
+                    matches = path.contains(items[i].key())
+                case .role(let role):
+                    matches = items[i].role == role
+                case .parameter(let ref):
+                    matches = g.value(ref)?.id == items[i].value.id
+            }
+            if matches {
+                out.append(Assignment(index: i, group: group))
+            }
+        }
+        if out.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        return .ok(core.freeze(consume out))
+    }
+}

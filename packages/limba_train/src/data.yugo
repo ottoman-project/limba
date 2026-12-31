@@ -1,0 +1,129 @@
+import core
+import limba as l
+
+public protocol Dataset {
+    associatedtype Sample
+    func count() -> Int
+    func get(_ index: Int) -> Result<Self.Sample, l.Error>
+}
+
+public struct EpochSampler {
+    let seed_: u64
+    var order_: core.Buffer<Int>
+    var position_: Int
+
+    public static func create(count: Int, seed: u64, position: Int = 0) -> Result<EpochSampler,
+        l.Error> {
+        if count < 1 || position < 0 {
+            return .err(.invalid_data)
+        }
+        guard let order = core.try_buffer_zeroed<Int>(
+            count: count,
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.exhausted)
+        }
+        var sampler = EpochSampler(seed_: seed, order_: consume order, position_: position)
+        sampler.shuffle()
+        return .ok(consume sampler)
+    }
+    public func position() -> Int {
+        return self.position_
+    }
+    mutating func shuffle() {
+        let n = self.order_.count()
+        var rng = l.Key(state: self.seed_ &+ (u64(self.position_ / n) &* 0xd1b54a32d192ed03))
+        for i in 0..<n {
+            self.order_[i] = i
+        }
+        var remaining = n
+        while remaining > 1 {
+            let bound = u64(remaining)
+            let threshold = (u64(0) &- bound) % bound
+            var draw = rng.next()
+            while draw < threshold {
+                draw = rng.next()
+            }
+            remaining -= 1
+            core.swap_at(self.order_.mutable_span(), remaining, Int(draw % bound))
+        }
+    }
+    public mutating func next(batch: Int) -> Result<core.Array<Int>, l.Error> {
+        if batch <= 0 {
+            return .err(.invalid_data)
+        }
+        let n = self.order_.count()
+        let first = self.position_ % n
+        let count = core.min(batch, n - first)
+        if count > Int.max_value - self.position_ {
+            return .err(.exhausted)
+        }
+        var selection = core.buffer<Int>(capacity: count)
+        for i in 0..<count {
+            selection.append(self.order_[first + i])
+        }
+        self.position_ += count
+        if first + count == n {
+            self.shuffle()
+        }
+        return .ok(core.freeze(consume selection))
+    }
+}
+
+public func batch<D: Dataset>(_ data: borrowing D, _ indices: ReadSpan<Int>)
+    -> Result<core.Array<D.Sample>, l.Error> {
+    var samples = core.buffer<D.Sample>(capacity: indices.count)
+    for index in indices {
+        if index < 0 || index >= data.count() {
+            return .err(.bounds)
+        }
+        samples.append(data.get(index)?)
+    }
+    return .ok(core.freeze(consume samples))
+}
+
+public struct WeightedMean {
+    public var count: Int = 0
+    public var total: f64 = 0
+    public mutating func record(_ x: f64, weight: Int) -> Result<(), l.Error> {
+        if weight < 1 || weight > Int.max_value - self.count || !core.is_finite(
+            self.total + x * f64(weight)
+        ) {
+            return .err(.invalid_data)
+        }
+        self.count += weight
+        self.total += x * f64(weight)
+        return .ok(())
+    }
+    public func value() -> Result<f64, l.Error> {
+        if self.count <= 0 {
+            return .err(.invalid_data)
+        }
+        return .ok(self.total / f64(self.count))
+    }
+}
+
+public func combined_loss(_ t: inout l.Tape, _ means: ReadSpan<l.Value>, weights: ReadSpan<Int>)
+    -> Result<l.Value, l.Error> {
+    if means.count == 0 || weights.count != means.count {
+        return .err(.shape)
+    }
+    var total = 0
+    var combined: Optional<l.Value> = .none
+    for i in 0..<means.count {
+        if weights[i] < 1 || weights[i] > Int.max_value - total || means[i].size.count() != 1 {
+            return .err(.invalid_data)
+        }
+        total += weights[i]
+        let term = t.affine(means[i], f32(weights[i]))?
+        if let prior = combined {
+            combined = .some(t.add(prior, term)?)
+        } else {
+            combined = .some(term)
+        }
+    }
+    guard let sum = combined else {
+        return .err(.invalid_data)
+    }
+    return t.affine(sum, 1.0 / f32(total))
+}

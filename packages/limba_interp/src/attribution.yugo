@@ -1,0 +1,157 @@
+import core
+import limba as l
+
+public struct Candidate {
+    public let site: Site
+    public let index: Int
+    public let position: Int
+    public let estimate: f64
+}
+
+public struct Ranking {
+    public let corrupt: f64
+    public let candidates: core.Array<Candidate>
+
+    public func top(_ k: Int) -> Result<core.Array<Candidate>, l.Error> {
+        if k < 1 {
+            return .err(.bounds)
+        }
+        let n = core.min(k, self.candidates.count())
+        var chosen = core.buffer<Candidate>(capacity: n)
+        for i in 0..<n {
+            chosen.append(self.candidates[i])
+        }
+        return .ok(core.freeze(consume chosen))
+    }
+}
+
+struct Target {
+    let site: Site
+    let original: l.Value
+    let gradient: l.Value
+}
+
+public struct AttributionPlan {
+    public let plan: l.Plan
+    let logits: l.Value
+    let seed: l.Value
+    let targets: core.Array<Target>
+
+    public func rank<S: l.Session>(
+        _ s: inout S,
+        source: ActivationCache,
+        positive: Int,
+        negative: Int
+    ) -> Result<Ranking, l.Error> {
+        let size = self.seed.size
+        if positive < 0 || negative < 0 || positive >= size.cols || negative >= size.cols ||
+            positive == negative {
+            return .err(.bounds)
+        }
+        var seed = core.buffer_repeating(f32(0), count: size.cols)
+        seed[positive] = 1
+        seed[negative] = -1
+        s.upload(self.seed, l.Matrix.from(size, consume seed)?)?
+        s.run(.replay)?
+        let score = logit_difference(
+            s.download(self.logits)?,
+            positive: positive,
+            negative: negative
+        )?
+        var ranked = core.buffer<Candidate>(
+            capacity: self.targets.count() * self.targets[0].original.size.rows
+        )
+        for i in 0..<self.targets.count() {
+            let target = self.targets[i]
+            let donor = source.get(target.site)?
+            if donor.size != target.original.size {
+                return .err(.shape)
+            }
+            let clean = donor.dense()
+            let corrupt = s.download(target.original)?.dense()
+            let gradient = s.download(target.gradient)?.dense()
+            for pos in 0..<donor.size.rows {
+                var estimate: f64 = 0
+                let start = pos * donor.size.cols
+                for j in start..<start + donor.size.cols {
+                    estimate += (f64(clean[j]) - f64(corrupt[j])) * f64(gradient[j])
+                }
+                if !core.is_finite(estimate) {
+                    return .err(.invalid_data)
+                }
+                ranked.append(
+                    Candidate(site: target.site, index: i, position: pos, estimate: estimate)
+                )
+            }
+        }
+        var before = { [] (a: borrowing Candidate, b: borrowing Candidate) -> Bool in
+            if core.abs(a.estimate) != core.abs(b.estimate) {
+                return core.abs(a.estimate) > core.abs(b.estimate)
+            }
+            if a.index != b.index {
+                return a.index < b.index
+            }
+            return a.position < b.position
+        }
+        core.sort(ranked.mutable_span(), &before)
+        return .ok(Ranking(corrupt: score, candidates: core.freeze(consume ranked)))
+    }
+}
+
+extension Patch {
+    // The gradient target is the output of select, so two consumers of a
+    // shared value have distinct derivatives even when all masks are off.
+    public func attribution(_ t: inout l.Tape, logits: l.Value) -> Result<AttributionPlan,
+        l.Error> {
+        if !self.differentiable || !self.capture.complete() {
+            return .err(.invalid_binding)
+        }
+        let mask = self.inputs[0].mask.size
+        if logits.size.rows != 1 || logits.dtype != .float32 || mask.dim(0)? != 1 {
+            return .err(.shape)
+        }
+        for input in self.inputs.span() {
+            if input.mask.size != mask {
+                return .err(.shape)
+            }
+        }
+        let seed = t.input(logits.size)?
+        let grad = t.vjp(logits, seed: seed)?
+        if let dest = self.capture.selector.receiver {
+            let receiver = self.inputs[self.senders().count].output
+            let pos = dest.row(mask.rows)?
+            let row = t.narrow(receiver, 1, start: pos, count: 1)?
+            let downstream = t.narrow(grad.get(receiver)?, 1, start: pos, count: 1)?
+            let routed = t.vjp(row, seed: downstream)?
+            return self.gradient_plan(t, logits, seed, routed)
+        }
+        return self.gradient_plan(t, logits, seed, grad)
+    }
+
+    func gradient_plan(
+        _ t: borrowing l.Tape,
+        _ logits: l.Value,
+        _ seed: l.Value,
+        _ grad: borrowing l.Gradients
+    ) -> Result<AttributionPlan, l.Error> {
+        let n = self.senders().count
+        var targets = core.buffer<Target>(capacity: n)
+        var outputs = core.buffer<l.Value>(capacity: 2 * n + 1)
+        outputs.append(logits)
+        for i in 0..<n {
+            let x = self.capture.values[i]
+            let dx = grad.get(self.inputs[i].output)?
+            outputs.append(x)
+            outputs.append(dx)
+            targets.append(Target(site: self.capture.sites[i], original: x, gradient: dx))
+        }
+        return .ok(
+            AttributionPlan(
+                plan: t.plan(outputs.span())?,
+                logits: logits,
+                seed: seed,
+                targets: core.freeze(consume targets)
+            )
+        )
+    }
+}

@@ -1,0 +1,49 @@
+import core
+import io
+import system
+import limba as l
+import limba_cpu as cpu
+
+func micros() -> Result<f64, l.Error> uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let t):
+            return .ok(f64(t.seconds) * 1e6 + f64(t.nanoseconds) * 0.001)
+        case .err(_):
+            return .err(.device)
+    }
+}
+
+func probe() -> Result<(), l.Error> uses system.Clock {
+    var tape = l.Tape.create()
+    let a = tape.input(l.matrix_shape(256, 192))?
+    let b = tape.input(l.matrix_shape(192, 768))?
+    let y = tape.mm(a, b)?
+    var session = cpu.Cpu().prepare(tape.plan(core.read_span([y]))?)?
+    session.upload(a, l.full(a.size, 0.5)?)?
+    session.upload(b, l.full(b.size, 0.25)?)?
+    for round in 0..<8 {
+        let begin = micros()?
+        for _ in 0..<16 {
+            session.run(.replay)?
+        }
+        let elapsed = micros()? - begin
+        let output = session.download(y)?
+        for v in output.dense() {
+            assert(v == 24)
+        }
+        if round > 0 {
+            print("us \(elapsed / 16)")
+        }
+    }
+    return .ok(())
+}
+
+func main() -> Int {
+    switch probe() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            print(error)
+            return 1
+    }
+}

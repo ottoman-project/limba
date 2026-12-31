@@ -1,0 +1,232 @@
+import core
+import system
+import limba as l
+import limba_io as codec
+import limba_models as models
+import limba_nn as nn
+import limba_train as train
+
+public func base_identity(_ bundle: borrowing Bundle, _ base: borrowing nn.Parameters) -> u64 {
+    var hash: u64 = 14695981039346656037
+    let c = bundle.config
+    for n in [
+        c.vocabulary,
+        c.width,
+        c.hidden,
+        c.layers,
+        c.heads,
+        c.kv_heads,
+        c.context,
+        c.bos,
+        c.eos
+    ] {
+        hash = (hash ^ u64(n)) &* 1099511628211
+    }
+    hash = (hash ^ core.bit_pattern(c.theta)) &* 1099511628211
+    hash = (hash ^ u64(core.bit_pattern32(c.epsilon))) &* 1099511628211
+    for byte in bundle.tokenizer.source {
+        hash = (hash ^ u64(byte)) &* 1099511628211
+    }
+    for p in base.items() {
+        for x in p.initial.dense() {
+            hash = (hash ^ u64(core.bit_pattern32(x))) &* 1099511628211
+        }
+    }
+    return hash
+}
+
+public func add_target(_ mask: Int, _ name: ReadSpan<u8>) -> Result<Int, l.Error> {
+    for target in models.lora_targets() {
+        if core.bytes_equal(name, core.string_bytes(target.name)) {
+            if (mask & target.bit) != 0 {
+                return .err(.duplicate)
+            }
+            return .ok(mask | target.bit)
+        }
+    }
+    return .err(.unsupported)
+}
+
+public func target_names(_ mask: Int) -> Result<core.Array<u8>, l.Error> {
+    var out = core.buffer<u8>(capacity: 96)
+    out.append(91)
+    for target in models.lora_targets() {
+        if (mask & target.bit) != 0 {
+            if out.count() > 1 {
+                out.append(44)
+            }
+            codec.quote(&out, codec.bytes(target.name))?
+        }
+    }
+    out.append(93)
+    return .ok(core.freeze(consume out))
+}
+
+public func adapter_config(_ dir: borrowing system.Directory) -> Result<models.LoRA, l.Error> {
+    let json = codec.Json.parse(codec.load(dir, "adapter_config.json", limit: 1048576)?)?
+    if !codec.same(json.str_field("peft_type")?, "LORA") {
+        return .err(.unsupported)
+    }
+    if var bias = json.optional_field("bias")? {
+        if !codec.same(bias.string()?, "none") {
+            return .err(.unsupported)
+        }
+    }
+    for key in ["fan_in_fan_out", "use_rslora", "use_dora", "use_qalora", "lora_bias"] {
+        if var value = json.optional_field(key)? {
+            value.literal("false")?
+        }
+    }
+    for key in [
+        "modules_to_save",
+        "layers_to_transform",
+        "exclude_modules",
+        "layer_replication",
+        "target_parameters",
+        "trainable_token_indices",
+        "alora_invocation_tokens",
+        "arrow_config"
+    ] {
+        if var value = json.optional_field(key)? {
+            value.literal("null")?
+        }
+    }
+    for key in ["rank_pattern", "alpha_pattern"] {
+        if var value = json.optional_field(key)? {
+            value.expect(123)?
+            value.expect(125)?
+        }
+    }
+    var targets = json.field("target_modules")?
+    targets.expect(91)?
+    var mask = 0
+    while targets.more(93, first: mask == 0)? {
+        let name = targets.string()?
+        mask = add_target(mask, name.span())?
+    }
+    var alpha = json.field("lora_alpha")?
+    let scale = alpha.real()?
+    if scale <= 0 || scale > 3.4e38 {
+        return .err(.invalid_data)
+    }
+    return .ok(models.LoRA(rank: json.int_field("r")?, alpha: f32(scale), targets: mask))
+}
+
+func adapter_key(_ layer: Int, _ name: StaticString) -> core.Array<u8> {
+    var s = core.buffer<u8>(capacity: 80)
+    codec.append(&s, "base_model.model.model.layers.")
+    codec.decimal(&s, layer)
+    s.append(46)
+    codec.append(&s, name)
+    return core.freeze(consume s)
+}
+
+func base_record(_ id: u64) -> Result<core.Array<u8>, l.Error> {
+    return train.formatted("{\"version\":1,\"base\":\"\(id)\"}\n")
+}
+
+public struct Adapter {
+    public let config: models.LoRA
+    public let weights: nn.StateDict
+    public let base: u64
+
+    public static func read(
+        _ dir: borrowing system.Directory,
+        _ plan: models.LoRA,
+        _ params: borrowing nn.Parameters,
+        base: u64
+    ) -> Result<Adapter, l.Error> {
+        let cfg = adapter_config(dir)?
+        if cfg.rank != plan.rank || cfg.targets != plan.targets || cfg.alpha != plan.alpha {
+            return .err(.invalid_binding)
+        }
+        if case .ok(_) = codec.open(dir, codec.bytes("limba_base.json")) {
+            if codec.load(dir, "limba_base.json")? != base_record(base)? {
+                return .err(.invalid_binding)
+            }
+        }
+        let state = codec.SafeTensors.file(dir, codec.bytes("adapter_model.safetensors"))?
+        if state.items.count() != params.items().count || state.items.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        var entries = core.buffer<nn.Parameter>(capacity: state.items.count())
+        for p in params.items() {
+            let info = state.find(adapter_key(p.layer, p.name))?
+            if info.size()? != p.value.size {
+                return .err(.shape)
+            }
+            let matrix = info.matrix(dir)?
+            for x in matrix.dense() {
+                if !core.is_finite(x) {
+                    return .err(.invalid_data)
+                }
+            }
+            entries.append(
+                nn.Parameter(layer: p.layer, name: p.name, value: p.value, initial: matrix)
+            )
+        }
+        return .ok(
+            Adapter(
+                config: cfg,
+                weights: nn.StateDict(entries: core.freeze(consume entries)),
+                base: base
+            )
+        )
+    }
+
+    public func save(_ dir: borrowing system.Directory) -> Result<(), l.Error> {
+        var header = codec.Header.start()
+        for item in self.weights.entries {
+            header.add(adapter_key(item.layer, item.name), item.initial.size)?
+        }
+        var file = codec.create(dir, codec.bytes("adapter_model.safetensors"))?
+        header.write_to(&file)?
+        for item in self.weights.entries {
+            let values = item.initial.dense()
+            codec.write_f32(&file, values.span())?
+        }
+        if case .err(_) = file.sync() {
+            return .err(.checkpoint)
+        }
+        codec.save(dir, "limba_base.json", base_record(self.base)?)?
+        var json = core.copy_to_buffer(
+            train.formatted(
+                "{\"peft_type\":\"LORA\",\"task_type\":\"CAUSAL_LM\",\"inference_mode\":true,\"bias\":\"none\",\"lora_dropout\":0.0,\"r\":\(self.config.rank),\"lora_alpha\":\(self.config.alpha),\"target_modules\":"
+            )?
+        )
+        let names = target_names(self.config.targets)?
+        codec.push(&json, names.span())
+        codec.append(&json, "}\n")
+        return codec.save(dir, "adapter_config.json", core.freeze(consume json))
+    }
+
+    func merged(_ layer: Int, _ name: StaticString, _ weight: l.Matrix) -> Result<l.Matrix,
+        l.Error> {
+        for target in models.lora_targets() {
+            if target.weight != name || (self.config.targets & target.bit) == 0 {
+                continue
+            }
+            let r = self.config.rank
+            let n = weight.size.cols
+            let m = weight.size.rows
+            let a = self.weights.weight(layer, target.a, l.matrix_shape(r, n))?.dense()
+            let b = self.weights.weight(layer, target.b, l.matrix_shape(m, r))?.dense()
+            var result = core.copy_to_buffer(weight.dense())
+            let scale = self.config.alpha / f32(r)
+            for i in 0..<m {
+                for j in 0..<n {
+                    var sum: f32 = 0
+                    for k in 0..<r {
+                        sum += b[i * r + k] * a[k * n + j]
+                    }
+                    result[i * n + j] += scale * sum
+                    if !core.is_finite(result[i * n + j]) {
+                        return .err(.invalid_data)
+                    }
+                }
+            }
+            return l.Matrix.from(weight.size, consume result)
+        }
+        return .ok(weight)
+    }
+}

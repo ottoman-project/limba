@@ -1,0 +1,106 @@
+import core
+import gpu
+import io
+
+@kernel
+func scan(
+    _ t: gpu.ThreadInfo,
+    _ src: ReadSpan<f32>,
+    _ dst: gpu.GridWrite<f32>,
+    _ rows: Int,
+    _ width: Int,
+    _ hoisted: Bool
+) {
+    let col = Int(t.group_position.x) * 32 + Int(t.local_index.value)
+    var j = Int(t.group_position.y)
+    assert(rows > 0 && width > 0 && rows * width == src.count && col < width)
+    var sum: f32 = 0
+    if hoisted {
+        while j < rows {
+            sum += src[j &* width &+ col]
+            j = j &+ 1
+        }
+    } else {
+        while j < rows {
+            sum += src[j * width + col]
+            j += 1
+        }
+    }
+    dst.write(t.global_index, sum)
+}
+
+func measure(
+    _ device: borrowing gpu.Device,
+    _ rows: Int,
+    _ width: Int,
+    _ repeats: Int,
+    _ pairs: Int
+) -> Result<Bool, gpu.Error> {
+    var src = device.buffer<f32>(count: rows * width)?
+    var dst = device.buffer<f32>(count: rows * width)?
+    let x = src.write()
+    for i in 0..<x.count {
+        x[i] = f32(i / width + i % width)
+    }
+    var timed = false
+    for pair in 0..<pairs {
+        for side in 0..<2 {
+            let hoisted = (pair + side) % 2 == 1
+            let work = device.submit { [
+                input = borrow src,
+                output = inout dst,
+                rows,
+                width,
+                repeats,
+                hoisted
+            ] batch in
+                for _ in 0..<repeats {
+                    batch.run(
+                        scan,
+                        grid: (width, rows, 1),
+                        group: (32, 1, 1),
+                        (input.pointee.read(), output.pointee.write(), rows, width, hoisted)
+                    )
+                }
+            }
+            let timing = gpu.wait_profiled(consume work)?
+            if let interval = timing {
+                timed = true
+                if pair >= 4 {
+                    let us = interval.elapsed_seconds() * 1e6 / f64(repeats)
+                    print("\(pair) \(hoisted) \(us)")
+                }
+            }
+            if pair == 0 || pair == pairs - 1 {
+                let y = dst.read()
+                for i in 0..<y.count {
+                    let row = i / width
+                    let col = i % width
+                    assert(y[i] == f32((rows - row) * (row + rows - 1 + 2 * col) / 2))
+                }
+            }
+        }
+    }
+    return .ok(timed)
+}
+
+func run() -> Result<(), gpu.Error> {
+    let device = gpu.Device.system()?
+    if measure(device, 4, 32, 1, 1)? {
+        let timed = measure(device, 64, 4096, 8, 24)?
+        assert(timed)
+    } else {
+        print("small scan passed, timing unavailable")
+    }
+    return .ok(())
+}
+
+func main() -> Int {
+    switch run() {
+        case .ok(_):
+            return 0
+        case .err(let e):
+            print(e)
+            return 1
+    }
+}

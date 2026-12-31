@@ -1,0 +1,10 @@
+{"id":"story-en","task":"text","language":"en","category":"fiction","text":"The sun rose over the river."}
+{"id":"story-fr","task":"text","language":"fr","category":"fiction","text":"La neige fond près de la rivière."}
+{"id":"note-ja","task":"text","language":"ja","category":"note","text":"今日は晴れです。"}
+{"id":"note-en","task":"text","language":"en","category":"note","text":"Please bring milk.\nThank you!"}
+{"id":"capital-fr","task":"continuation","language":"fr","category":"geography","prompt":"La capitale de la France est","continuation":" Paris."}
+{"id":"story-end","task":"continuation","language":"en","category":"fiction","prompt":"When the rain finally stopped and the morning clouds began to clear,","continuation":" a little bird flew out of the old tree and landed on the garden wall."}
+{"id":"capital-en","task":"multiple_choice","language":"en","category":"geography","prompt":"The capital of Japan is","choices":[" Tokyo"," Rome"," New York City"],"answer":0}
+{"id":"capital-es","task":"multiple_choice","language":"es","category":"geography","prompt":"La capital de Italia es","choices":[" Madrid"," Roma"," Buenos Aires"],"answer":1}
+{"id":"agreement-en","task":"minimal_pair","language":"en","category":"agreement","good":"The cats sleep.","bad":"The cats sleeps."}
+{"id":"agreement-fr","task":"minimal_pair","language":"fr","category":"agreement","prompt":"Les enfants","good":" jouent dehors.","bad":" joue dehors."}

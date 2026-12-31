@@ -1,0 +1,280 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_cpu as cpu
+import limba_io as codec
+import limba_data as data
+import limba_models as models
+import limba_nn as nn
+import limba_text as tokens
+import limba_train as train
+
+func use_cache(_ opt: ModelOptions, _ prompts: core.Array<core.Array<i32>>, _ sequence: Int)
+    -> Bool {
+    if opt.generate && opt.cache && opt.count > 1 && sequence >= 64 {
+        for prompt in prompts {
+            if prompt.count() < sequence {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func local_prompts(_ bpe: tokens.Bpe, _ texts: core.Array<core.Array<u8>>)
+    -> Result<core.Array<core.Array<i32>>, l.Error> {
+    let tokenizer = runtime.Tokenizer.local(bpe)
+    var prompts = core.buffer<core.Array<i32>>(capacity: texts.count())
+    for text in texts {
+        prompts.append(tokenizer.tokenize(text.span())?)
+    }
+    return .ok(core.freeze(consume prompts))
+}
+
+func decode_local<S: models.GenerativeModel>(
+    _ session: inout S,
+    _ prompts: core.Array<core.Array<i32>>,
+    _ opt: ModelOptions,
+    _ tokenizer: tokens.Bpe
+) -> Result<Generated, l.Error> uses system.Clock {
+    let sampling = models.Sampling(
+        temperature: opt.temperature,
+        top_k: opt.top_k,
+        top_p: opt.top_p
+    )
+    let decoder = CompletionTokenizer.local(tokenizer)
+    var output = Generated.create(prompts.count(), opt)
+    for rep in 0..<opt.repeat_count {
+        var pending = 0
+        var count = 0
+        var first: f64 = 0
+        let start = now()?
+        while pending < prompts.count() || session.active() > 0 {
+            while pending < prompts.count() && session.available() > 0 {
+                session.submit(
+                    models.GenerationRequest(
+                        id: pending,
+                        prompt: prompts[pending],
+                        max_new_tokens: opt.count,
+                        sampling: sampling,
+                        seed: u64(opt.seed),
+                        ignore_eos: opt.ignore_eos
+                    )
+                )?
+                output.reset(pending)
+                pending += 1
+            }
+            let events = session.step()?
+            for event in events {
+                output.record(event, opt, decoder, rep)?
+                count += 1
+                if opt.timings && count == 1 {
+                    first = elapsed(start, now()?)
+                }
+            }
+        }
+        if opt.timings {
+            opt.report(
+                "{\"event\":\"generation\",\"first_ms\":\(first),\"ms\":\(elapsed(start,now()?)),\"tokens\":\(count)}"
+            )
+        } else if opt.generate {
+            opt.report("generation \(rep) ms \(elapsed(start, now()?)) tokens \(count)")
+        }
+    }
+    return .ok(consume output)
+}
+
+struct LocalSource {
+    var run: core.Array<u8>
+    var corpus: core.Array<u8>
+    var checkpoint: core.Array<u8>
+    var batch: Int = 4
+    var seed: Int = 67
+    var best: Bool = false
+    var step: Int = 0
+
+    func managed<B: l.Backend>(_ backend: borrowing B, _ settings: Settings)
+        -> Result<runtime.LocalCheckpoint, l.Error> uses system.Files {
+        let dir = data.directory(self.run.span())?
+        let manager = train.CheckpointManager.open(dir, create: false)?
+        guard case .ok(let step) = manager.selected_step(best: self.best, step: self.step) else {
+            io.eprint_line(
+                "No committed checkpoint matches this selection. Check the retained steps and validation history."
+            )
+            return .err(.checkpoint)
+        }
+        let corpus = data.Corpus.open(settings.path)?
+        let net = Network.make(settings, corpus, backend.name())?
+        guard case .learned(let learned) = net.model else {
+            return .err(.unsupported)
+        }
+        return runtime.LocalCheckpoint.managed(
+            backend,
+            manager,
+            net.trainer,
+            net.parameters,
+            config: learned.decoder.config,
+            tokenizer: corpus.tokenizer,
+            step: step
+        )
+    }
+
+    func execute<B: l.WeightBackend>(
+        _ backend: B,
+        _ opt: ModelOptions,
+        _ texts: core.Array<core.Array<u8>>,
+        _ settings: Optional<Settings>,
+        _ bundle: Optional<data.LocalBundle>
+    ) -> Result<(), l.Error> uses system.Files, system.Clock, system.Entropy {
+        let batch = if opt.batch > 0 {
+            core.min(opt.batch, texts.count())
+        } else { texts.count() }
+        let graph: runtime.LocalPlan
+        let state: nn.StateDict
+        let tokenizer: tokens.Bpe
+        let cache: Bool
+        let prompts: core.Array<core.Array<i32>>
+        if let local = bundle {
+            tokenizer = local.tokenizer
+            prompts = local_prompts(tokenizer, texts)?
+            cache = use_cache(opt, prompts, local.config.sequence)
+            graph = runtime.LocalPlan.create(
+                local.config,
+                batch,
+                iterations: opt.iterations,
+                cache: cache
+            )?
+            let dir = data.directory(opt.path.span())?
+            let (weights, _) = local.load(dir, graph.params)?
+            state = weights
+        } else {
+            let source = if let saved = settings {
+                self.managed(backend, saved)?
+            } else {
+                runtime.LocalCheckpoint.read(
+                    backend,
+                    corpus_path: self.corpus,
+                    checkpoint: self.checkpoint,
+                    batch: self.batch,
+                    seed: self.seed
+                )?
+            }
+            if !opt.generate {
+                let dest = new_directory(opt.output)?
+                return data.LocalBundle.export(
+                    dest,
+                    source.config,
+                    source.tokenizer,
+                    source.state
+                )
+            }
+            tokenizer = source.tokenizer
+            prompts = local_prompts(tokenizer, texts)?
+            cache = use_cache(opt, prompts, source.config.sequence)
+            graph = runtime.LocalPlan.create(
+                source.config,
+                batch,
+                iterations: opt.iterations,
+                cache: cache
+            )?
+            state = source.state
+        }
+        if opt.top_k > tokenizer.vocabulary() + 1 {
+            io.eprint_line("--top-k exceeds the number of local tokens eligible for sampling.")
+            return .err(.invalid_data)
+        }
+        let weights = nn.FrozenWeights<B>.restore(consume backend, graph.params, state)?
+        let engine = weights.prepare(graph.plan)?
+        var session = models.DecoderGenerationSession<B.Engine>.create(
+            graph.model,
+            consume engine
+        )?
+        opt.report(
+            "batch \(batch) context \(graph.model.config.sequence) plan_bytes \(graph.plan.bytes) iterations \(graph.model.config.iterations) effective_depth \(graph.model.config.depth())"
+        )
+        if !opt.generate {
+            session.submit(
+                models.GenerationRequest(id: 0, prompt: prompts[0], max_new_tokens: 1)
+            )?
+            let scores = session.logits()?
+            print("next \(tokens.greedy(scores, row: 0)?)")
+            if opt.output.count() > 0 {
+                let path = data.Path.resolve(opt.output.span())?
+                var file = codec.create(path.parent, path.name)?
+                let values = scores.dense()
+                codec.write_f32(&file, values.span())?
+            }
+            return .ok(())
+        }
+        if cache {
+            let c = graph.model.config
+            let step = runtime.LocalPlan.create(c, batch, incremental: true)?
+            let decoder = weights.prepare_for(step.plan, step.params)?
+            var cached = models.CachedDecoderSession<B.Engine>.create(
+                consume session,
+                step.model,
+                consume decoder
+            )?
+            opt.report(
+                "cache_bytes \(batch*c.sequence*c.depth()*c.width*8) decode_plan_bytes \(step.plan.bytes)"
+            )
+            let output = decode_local(&cached, prompts, opt, tokenizer)?
+            return output.publish(opt, .local(tokenizer))
+        }
+        let output = decode_local(&session, prompts, opt, tokenizer)?
+        return output.publish(opt, .local(tokenizer))
+    }
+
+    func run_local(
+        _ opt: ModelOptions,
+        _ texts: core.Array<core.Array<u8>>,
+        _ bundle: Optional<data.LocalBundle>,
+        _ device_set: Bool,
+        _ workers_set: Bool
+    ) -> Result<(), l.Error> uses system.Files, system.Clock, system.Entropy {
+        if opt.adapter.count() > 0 || opt.reference || opt.workers < 1 || opt.workers > 64 ||
+            (!opt.generate && opt.path.count() == 0 && opt.output.count() == 0) {
+            return .err(.invalid_data)
+        }
+        if opt.count < 1 || opt.repeat_count < 1 || opt.top_p <= 0 || opt.top_p > 1 ||
+            !core.is_finite(opt.temperature) {
+            io.eprint_line(
+                "Use positive token and repeat counts, finite temperature and 0 < top-p <= 1."
+            )
+            return .err(.invalid_data)
+        }
+        if self.run.count() > 0 {
+            let dir = data.directory(self.run.span())?
+            var settings = read_settings(dir)?
+            if settings.model.count() > 0 {
+                io.eprint_line(
+                    "For imported models, generate from the exported model or adapter."
+                )
+                return .err(.unsupported)
+            }
+            if settings.limit == 0 {
+                settings.limit = Int.max_value
+            }
+            if device_set && opt.device != settings.device {
+                io.eprint_line(
+                    "Direct generation uses the training device. Export for a different device."
+                )
+                return .err(.invalid_data)
+            }
+            let workers = if workers_set { opt.workers } else { settings.workers }
+            if let gpu = settings.accelerator() {
+                return self.execute(gpu, opt, texts, .some(settings), .none)
+            }
+            return self.execute(cpu.Cpu(workers: workers), opt, texts, .some(settings), .none)
+        }
+        if same(opt.device, "cpu") {
+            return self.execute(cpu.Cpu(workers: opt.workers), opt, texts, .none, bundle)
+        }
+        if let gpu = metal_backend(opt.device) {
+            return self.execute(gpu, opt, texts, .none, bundle)
+        }
+        return .err(.unsupported)
+    }
+}

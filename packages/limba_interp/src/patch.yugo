@@ -1,0 +1,260 @@
+import core
+import limba as l
+
+public struct TraceScores {
+    public let sender: f64
+    public let receiver: f64
+}
+
+public struct PatchResult {
+    public let site: Site
+    public let position: Int
+    public let clean: f64
+    public let corrupt: f64
+    public let patched: f64
+    public let trace: Optional<TraceScores> = .none
+
+    public func delta() -> f64 {
+        return self.patched - self.corrupt
+    }
+
+    public func recovery() -> Optional<f64> {
+        let gap = self.clean - self.corrupt
+        let scale = core.maximum(
+            1.0,
+            core.maximum(core.abs(self.clean), core.abs(self.corrupt))
+        )
+        if core.abs(gap) <= 1e-6 * scale {
+            return .none
+        }
+        return .some(self.delta() / gap)
+    }
+}
+
+public func logit_difference(_ logits: l.Matrix, positive: Int, negative: Int) -> Result<f64,
+    l.Error> {
+    if logits.size.rows != 1 || positive == negative {
+        return .err(.invalid_data)
+    }
+    let score = f64(logits.get(0, positive)?) - f64(logits.get(0, negative)?)
+    if !core.is_finite(score) {
+        return .err(.invalid_data)
+    }
+    return .ok(score)
+}
+
+struct Replacement {
+    let value: l.Value
+    let mask: l.Value
+    let output: l.Value
+}
+
+public struct Patch: Hooks {
+    var capture: Capture
+    var inputs: core.Buffer<Replacement>
+    let differentiable: Bool
+
+    public static func create(
+        _ selector: SiteSelector,
+        limit: Int = default_capture_bytes,
+        differentiable: Bool = false
+    ) -> Result<Patch, l.Error> {
+        return .ok(
+            Patch(
+                capture: Capture.create(selector, limit: limit)?,
+                inputs: core.buffer<Replacement>(capacity: 8),
+                differentiable: differentiable
+            )
+        )
+    }
+
+    public func inspect_heads() -> Bool {
+        return self.capture.inspect_heads()
+    }
+
+    public func inspect_layer(_ layer: Int) -> Bool {
+        return self.capture.inspect_layer(layer)
+    }
+
+    public mutating func visit(_ t: inout l.Tape, _ site: Site, _ x: l.Value) -> Result<l.Value,
+        l.Error> {
+        if !self.capture.selector.matches(site) {
+            return .ok(x)
+        }
+        let original = self.capture.visit(&t, site, x)?
+        let size = l.shape([x.size.dim(0)?, x.size.dim(1)?, 1])?
+        let mask = t.input(size, dtype: .boolean)?
+        // Watching the replacement makes the selected output differentiable
+        // even when the original activation depends only on frozen weights.
+        let value = t.input(x.size, trainable: self.differentiable)?
+        let output = t.select(mask, value, original)?
+        self.inputs.append(Replacement(value: value, mask: mask, output: output))
+        return .ok(output)
+    }
+
+    public func plan(_ t: borrowing l.Tape, logits: l.Value) -> Result<l.Plan, l.Error> {
+        return self.capture.plan(t, logits: logits)
+    }
+
+    public func selected() -> ReadSpan<Site> from self {
+        return self.capture.selected()
+    }
+    public func senders() -> ReadSpan<Site> from self {
+        let all = self.capture.selected()
+        if let dest = self.capture.selector.receiver {
+            if all.count > 0 && all[all.count - 1] == dest.site {
+                return all[0..<all.count - 1]
+            }
+        }
+        return all
+    }
+    public func bytes() -> Int {
+        return self.capture.bytes()
+    }
+    public func download<S: l.Session>(_ s: borrowing S) -> Result<ActivationCache, l.Error> {
+        return self.capture.download(s)
+    }
+
+    public func bind<S: l.Session>(_ s: inout S, source: Optional<ActivationCache> = .none)
+        -> Result<(), l.Error> {
+        if !self.capture.complete() {
+            return .err(.invalid_binding)
+        }
+        if let cache = source {
+            for i in 0..<self.inputs.count() {
+                if cache.get(self.capture.sites[i])?.size != self.inputs[i].value.size {
+                    return .err(.shape)
+                }
+            }
+        }
+        for i in 0..<self.inputs.count() {
+            let input = self.inputs[i]
+            if let cache = source {
+                s.upload(input.value, cache.get(self.capture.sites[i])?)?
+            } else {
+                s.upload(input.value, l.full(input.value.size, 0)?)?
+            }
+            s.upload_mask(input.mask, uniform_mask(input.mask.size, false)?)?
+        }
+        return .ok(())
+    }
+
+    public func set<S: l.Session>(_ s: inout S, _ site: Site, mask: l.Mask) -> Result<(), l.Error> {
+        for i in 0..<self.inputs.count() {
+            if self.capture.sites[i] == site {
+                return s.upload_mask(self.inputs[i].mask, mask)
+            }
+        }
+        return .err(.invalid_binding)
+    }
+
+    public func sweep<S: l.Session>(
+        _ s: inout S,
+        logits: l.Value,
+        source: ActivationCache,
+        clean: f64,
+        positive: Int,
+        negative: Int,
+        shortlist: Optional<core.Array<Candidate>> = .none
+    ) -> Result<core.Array<PatchResult>, l.Error> {
+        if !self.capture.complete() || logits.size.rows != 1 || !core.is_finite(clean) {
+            return .err(.invalid_data)
+        }
+        let size = self.inputs[0].mask.size
+        if size.dim(0)? != 1 {
+            return .err(.shape)
+        }
+        for input in self.inputs.span() {
+            if input.mask.size != size {
+                return .err(.shape)
+            }
+        }
+        let n = self.senders().count
+        var count = n * size.rows
+        if let chosen = shortlist {
+            count = chosen.count()
+            if count == 0 {
+                return .err(.invalid_data)
+            }
+            for cell in chosen {
+                if cell.index < 0 || cell.index >= n || self.capture.sites[cell.index] !=
+                    cell.site || cell.position < 0 || cell.position >= size.rows {
+                    return .err(.invalid_binding)
+                }
+            }
+        }
+        var receive: Optional<l.Mask> = .none
+        if let dest = self.capture.selector.receiver {
+            receive = .some(position_mask(size, row: dest.row(size.rows)?)?)
+        }
+        self.bind(&s, source: .some(source))?
+        s.run(.replay)?
+        let corrupt = logit_difference(
+            s.download(logits)?,
+            positive: positive,
+            negative: negative
+        )?
+        let off = uniform_mask(size, false)?
+        var receiver_score = corrupt
+        if let on = receive {
+            s.upload_mask(self.inputs[n].mask, on)?
+            s.run(.replay)?
+            let control = s.download(logits)?
+            s.upload_mask(self.inputs[n].mask, off)?
+            receiver_score = logit_difference(control, positive: positive, negative: negative)?
+        }
+        var results = core.buffer<PatchResult>(capacity: count)
+        var active = -1
+        for j in 0..<count {
+            var i = j / size.rows
+            var position = j % size.rows
+            if let chosen = shortlist {
+                i = chosen[j].index
+                position = chosen[j].position
+            }
+            if active >= 0 && active != i {
+                s.upload_mask(self.inputs[active].mask, off)?
+            }
+            active = i
+            let mask = self.inputs[i].mask
+            s.upload_mask(mask, position_mask(size, row: position)?)?
+            s.run(.replay)?
+            var score = logit_difference(
+                s.download(logits)?,
+                positive: positive,
+                negative: negative
+            )?
+            var trace: Optional<TraceScores> = .none
+            if let on = receive {
+                let induced = s.download(self.capture.values[n])?
+                s.upload_mask(mask, off)?
+                active = -1
+                s.upload(self.inputs[n].value, induced)?
+                s.upload_mask(self.inputs[n].mask, on)?
+                s.run(.replay)?
+                let routed = s.download(logits)?
+                s.upload_mask(self.inputs[n].mask, off)?
+                trace = .some(TraceScores(sender: score, receiver: receiver_score))
+                score = logit_difference(routed, positive: positive, negative: negative)?
+            }
+            results.append(
+                PatchResult(
+                    site: self.capture.sites[i],
+                    position: position,
+                    clean: clean,
+                    corrupt: corrupt,
+                    patched: score,
+                    trace: trace
+                )
+            )
+        }
+        if active >= 0 {
+            s.upload_mask(self.inputs[active].mask, off)?
+        }
+        return .ok(core.freeze(consume results))
+    }
+}
+
+func uniform_mask(_ size: l.Shape, _ on: Bool) -> Result<l.Mask, l.Error> {
+    return l.Mask.from(size, core.buffer_repeating(on, count: size.count()))
+}

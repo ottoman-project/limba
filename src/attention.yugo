@@ -1,0 +1,100 @@
+import core
+
+extension Tape {
+    public mutating func split_heads(_ x: Value, head: Int) -> Result<Value, Error> {
+        if x.size.rank != 3 || head < 1 || x.size.cols % head != 0 {
+            return .err(.shape)
+        }
+        let v = self.reshape(
+            x,
+            shape([x.size.extent(0), x.size.extent(1), x.size.cols / head, head])?
+        )?
+        return self.transpose(v, 1, 2)
+    }
+    public mutating func merge_heads(_ x: Value) -> Result<Value, Error> {
+        if x.size.rank != 4 {
+            return .err(.shape)
+        }
+        let y = self.transpose(x, 1, 2)?
+        return self.flatten(y, from: 2)
+    }
+    public mutating func grouped_attention(_ q: Value, _ k: Value, _ v: Value, starts: Value)
+        -> Result<Value, Error> {
+        if q.size.rank != 4 || k.size.rank != 4 || k.size != v.size || q.size.cols != k.size.cols ||
+            q.size.extent(0) != k.size.extent(0) || q.size.extent(2) != k.size.extent(2) ||
+            q.size.extent(1) % k.size.extent(1) != 0 {
+            return .err(.shape)
+        }
+        let queries = self.merge_heads(q)?
+        let keys = self.merge_heads(k)?
+        let values = self.merge_heads(v)?
+        let y = self.projected_attention(queries, keys, values, starts: starts, head: q.size.cols)
+        return self.split_heads(y?, head: q.size.cols)
+    }
+    mutating func padded_time(_ x: Value, _ batch: Int, _ seq: Int, _ rounded: Int) -> Result<Value,
+        Error> {
+        if seq == rounded {
+            return .ok(x)
+        }
+        let width = x.size.cols
+        let flat = self.reshape(x, matrix_shape(batch, seq * width))?
+        let padded = self.pad(flat, start: 0, width: rounded * width)?
+        return self.view(padded, shape([batch, rounded, width])?)
+    }
+    mutating func attention_vjp(
+        _ node: Node,
+        _ x: Value,
+        _ y: Value,
+        _ z: Value,
+        _ g: Value,
+        _ grads: inout Gradients
+    ) -> Result<(), Error> {
+        let seq = node.sequence
+        let batch = x.size.rows / seq
+        let rows = (seq + 31) / 32 * 32
+        let q = self.padded_time(x, batch, seq, rows)?
+        let k = self.padded_time(y, batch, seq, rows)?
+        let v = self.padded_time(z, batch, seq, rows)?
+        let seed = self.padded_time(g, batch, seq, rows)?
+        let dy = self.contiguous(seed)?
+        let starts = self.nodes_[node.d].value
+        let origins = if rows == seq { starts } else { self.pad(starts, start: 0, width: rows)? }
+        let layout = matrix_shape(batch * (x.size.cols / 64), 3 * rows * 64)
+        let blocks = self.multi(
+            op_group_vjp,
+            q,
+            k,
+            v,
+            origins,
+            layout,
+            arg: node.arg,
+            factor: node.factor,
+            seed: dy.id,
+            sequence: rows
+        )?
+        for part in 0..<3 {
+            let target = if part == 0 { x } else if part == 1 { y } else { z }
+            if !target.watched_ {
+                continue
+            }
+            let size = if part == 0 { q.size } else { k.size }
+            let replicas: f32 = if part == 0 { 1 } else { node.factor }
+            var grad = self.raw(
+                op_group_reduce,
+                blocks,
+                blocks,
+                size,
+                arg: part,
+                factor: replicas,
+                sequence: rows
+            )?
+            if rows != seq {
+                let flat = self.view(grad, matrix_shape(batch, rows * size.cols))?
+                let cropped = self.slice(flat, start: 0, width: seq * size.cols)?
+                grad = self.view(cropped, target.size)?
+            }
+            grads.accumulate(&self, target, grad)?
+        }
+        return .ok(())
+    }
+}

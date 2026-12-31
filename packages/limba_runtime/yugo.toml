@@ -1,0 +1,18 @@
+[package]
+name = "limba_runtime"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+limba_eval = { path = "../limba_eval" }
+limba_hf = { path = "../limba_hf" }
+limba_io = { path = "../limba_io" }
+limba_data = { path = "../limba_data" }
+limba = { path = "../.." }
+limba_nn = { path = "../limba_nn" }
+limba_train = { path = "../limba_train" }
+limba_models = { path = "../limba_models" }
+limba_interp = { path = "../limba_interp" }
+limba_text = { path = "../limba_text" }

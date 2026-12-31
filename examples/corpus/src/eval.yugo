@@ -1,0 +1,401 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_eval as evaluation
+import limba_cpu as cpu
+import limba_data as data
+import limba_train as train
+import limba_io as codec
+import limba_nn as nn
+
+struct EvalJob {
+    var model: ModelOptions
+    var run: core.Array<u8>
+    var input: core.Array<u8>
+    var sequence: Int = 0
+    var stride: Int = 0
+    var step: Int = 0
+    var all: Bool = false
+    var best: Bool = false
+    var separate: Bool = false
+    var tokens: Bool = false
+
+    func config() -> evaluation.ScoringConfig {
+        return evaluation.ScoringConfig(
+            separate: self.separate,
+            tokens: self.tokens,
+            stride: self.stride
+        )
+    }
+
+    func selected(_ manager: borrowing train.CheckpointManager) -> Result<core.Array<Int>,
+        l.Error> {
+        if self.all {
+            return .ok(manager.retained_steps())
+        }
+        let step = manager.selected_step(best: self.best, step: self.step)?
+        return .ok(core.array_from<Int, 1>([step]))
+    }
+
+    func publish(
+        _ dest: borrowing system.Directory,
+        _ scorer: evaluation.Scorer,
+        _ steps: core.Array<Int>,
+        _ dataset: u64,
+        _ tokenizer: u64,
+        _ bos: Int,
+        _ backend: StaticString,
+        _ identity: u64,
+        _ base: u64,
+        _ adapter: core.Array<u8>,
+        _ archives: ReadSpan<train.Snapshot>
+    ) -> Result<(), l.Error> uses system.Entropy {
+        var iterations = 1
+        var depth = 0
+        switch scorer.model {
+            case .learned(let m):
+                iterations = m.decoder.config.iterations
+                depth = m.decoder.config.depth()
+            case .rotary(let m):
+                depth = m.decoder.config.layers
+        }
+        let stride = self.config().step(scorer.sequence)?
+        var out = core.buffer<u8>(capacity: 512)
+        append_json(
+            &out,
+            "{\"version\":1,\"dataset\":\"\(dataset)\",\"tokenizer\":\"\(tokenizer)\",\"model\":\"\(identity)\",\"base\":\"\(base)\",\"adapter_id\":"
+        )?
+        codec.json_text(&out, adapter)
+        append_json(
+            &out,
+            ",\"managed\":\(self.run.count() > 0),\"yugo\":\"\(toolchain)\",\"backend\":\"\(backend)\",\"workers\":\(self.model.workers),\"batch\":\(scorer.batch),\"sequence\":\(scorer.sequence),\"stride\":\(stride),\"iterations\":\(iterations),\"effective_depth\":\(depth),\"bos\":\(bos),\"add_eos\":false,\"tokens\":\(self.tokens),\"boundary\":\""
+        )?
+        codec.append(&out, if self.separate { "separate" } else { "strict" })
+        codec.append(&out, "\",\"primary\":\"sum\",\"steps\":[")
+        for i in 0..<steps.count() {
+            if i > 0 {
+                out.append(44)
+            }
+            codec.decimal(&out, steps[i])
+        }
+        codec.append(&out, "],\"archives\":[")
+        for i in 0..<archives.count {
+            let snap = archives[i]
+            if i > 0 {
+                out.append(44)
+            }
+            append_json(
+                &out,
+                "{\"step\":\(snap.state.step),\"checksum\":\"\(snap.checksum)\",\"training_tokens\":\(snap.state.tokens)}"
+            )?
+        }
+        codec.append(&out, "]}\n")
+        return train.save(dest, name: core.string_bytes("manifest.json"), bytes: out.span())
+    }
+
+    func standalone<B: l.WeightBackend>(_ backend: B, _ bundle: borrowing runtime.Bundle)
+        -> Result<(), l.Error> uses system.Files, system.Entropy {
+        let name = backend.name()
+        let encoder = bundle.tokenizer.encoder()
+        let hash = evaluation.DatasetReader.validate(self.input, encoder, separate: self.separate)?
+        var adapter: Optional<runtime.Adapter> = .none
+        if self.model.adapter.count() > 0 {
+            adapter = .some(runtime.Adapter.open(self.model.adapter)?)
+        }
+        var run = bundle.prepare_score(
+            consume backend,
+            sequence: self.sequence,
+            batch: self.model.batch,
+            adapter: adapter
+        )?
+        var id = literal("")
+        if let a = run.adapter {
+            id = sae_adapter_id(
+                train.formatted(adapter_hash(a))?,
+                a.config.rank,
+                a.config.targets,
+                a.config.alpha
+            )?
+        }
+        return self.write_single(
+            &run.session,
+            run.scorer,
+            encoder,
+            hash,
+            bundle.tokenizer.identity(),
+            name,
+            run.identity,
+            id
+        )
+    }
+
+    func write_single<S: l.Session>(
+        _ session: inout S,
+        _ scorer: evaluation.Scorer,
+        _ tokenizer: evaluation.Encoder,
+        _ hash: u64,
+        _ token_hash: u64,
+        _ backend: StaticString,
+        _ base: u64,
+        _ id: core.Array<u8>
+    ) -> Result<(), l.Error> uses system.Files, system.Entropy {
+        let dest = new_directory(self.model.output)?
+        var writer = evaluation.ResultWriter.create(dest, tokens: self.tokens)?
+        writer.evaluate(
+            scorer,
+            &session,
+            self.input,
+            tokenizer,
+            self.config(),
+            fingerprint: hash,
+            step: 0
+        )?
+        writer.finish()?
+        let steps = core.array_from<Int, 1>([0])
+        let archives = core.buffer<train.Snapshot>(capacity: 0)
+        return self.publish(
+            dest,
+            scorer,
+            steps,
+            hash,
+            token_hash,
+            tokenizer.bos(),
+            backend,
+            base,
+            base,
+            id,
+            archives.span()
+        )
+    }
+
+    func sweep<B: l.WeightBackend>(
+        _ backend: B,
+        _ opt: Settings,
+        _ manager: borrowing train.CheckpointManager
+    ) -> Result<(), l.Error> uses system.Files, system.Entropy {
+        let steps = self.selected(manager)?
+        let corpus = data.Corpus.open(opt.path)?
+        let tokenizer = if let tok = corpus.external {
+            evaluation.Encoder.external(tok)
+        } else { evaluation.Encoder.local(corpus.tokenizer) }
+        let _ = self.config().step(corpus.sequence)?
+        let hash = evaluation.DatasetReader.validate(
+            self.input,
+            tokenizer,
+            separate: self.separate
+        )?
+        if opt.model.count() > 0 && self.model.iterations > 0 {
+            return .err(.unsupported)
+        }
+        let net = Network.make(
+            opt,
+            corpus,
+            backend.name(),
+            scoring: true,
+            iterations: self.model.iterations
+        )?
+        guard let scorer = net.scorer else {
+            return .err(.invalid_binding)
+        }
+        let weights = nn.FrozenWeights<B>.create(consume backend, net.base)?
+        var session = weights.prepare(scorer.plan)?
+        let dest = new_directory(self.model.output)?
+        var writer = evaluation.ResultWriter.create(dest, tokens: self.tokens)?
+        var archives = core.buffer<train.Snapshot>(capacity: steps.count())
+        for step in steps {
+            archives.append(net.trainer.restore_weights_at(&session, manager, step: step)?)
+            writer.evaluate(
+                scorer,
+                &session,
+                self.input,
+                tokenizer,
+                self.config(),
+                fingerprint: hash,
+                step: step
+            )?
+            print("evaluated step \(step)")
+        }
+        writer.finish()?
+        let adapter = if opt.rank > 0 {
+            train.formatted(net.trainer.identity)?
+        } else { literal("") }
+        return self.publish(
+            dest,
+            scorer,
+            steps,
+            hash,
+            tokenizer_hash(corpus),
+            tokenizer.bos(),
+            weights.name(),
+            net.trainer.identity,
+            net.base_id,
+            adapter,
+            archives.span()
+        )
+    }
+}
+
+func eval_command(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Entropy {
+    let empty = literal("")
+    var job = EvalJob(
+        model: ModelOptions(
+            path: empty,
+            output: empty,
+            device: literal("cpu"),
+            batch: 1,
+            adapter: empty
+        ),
+        run: empty,
+        input: empty
+    )
+    var seen = core.hash_set<core.Array<u8>>(capacity: 12)
+    var local = false
+    var selection = false
+    var validation_data = empty
+    var i = 2
+    while i < args.count() {
+        let k = args[i]
+        i += 1
+        if !seen.insert(k) {
+            return .err(.duplicate)
+        }
+        if same(k, "--tokens") {
+            job.tokens = true
+            continue
+        }
+        if same(k, "--best") || same(k, "--step") || same(k, "--all-checkpoints") {
+            if selection {
+                return .err(.invalid_data)
+            }
+            selection = true
+            job.best = same(k, "--best")
+            job.all = same(k, "--all-checkpoints")
+            if job.best || job.all {
+                continue
+            }
+        }
+        if i == args.count() {
+            return .err(.invalid_data)
+        }
+        let value = args[i]
+        i += 1
+        if value.count() == 0 {
+            return .err(.invalid_data)
+        }
+        if same(k, "--validate-data") {
+            validation_data = value
+        } else if same(k, "--input") {
+            job.input = value
+        } else if same(k, "--output") {
+            job.model.output = value
+        } else if same(k, "--run-dir") {
+            job.run = value
+        } else if same(k, "--boundary") {
+            job.separate = same(value, "separate")
+            if !job.separate && !same(value, "strict") {
+                return .err(.invalid_data)
+            }
+        } else if same(k, "--step") {
+            job.step = integer(value)?
+            if job.step == 0 {
+                return .err(.bounds)
+            }
+        } else if same(k, "--iterations") {
+            job.model.iterations = integer(value)?
+            if job.model.iterations < 1 {
+                return .err(.bounds)
+            }
+        } else if same(k, "--stride") {
+            job.stride = integer(value)?
+            if job.stride == 0 {
+                return .err(.bounds)
+            }
+        } else {
+            local = true
+            if same(k, "--model") {
+                job.model.path = value
+            } else if same(k, "--adapter") {
+                job.model.adapter = value
+            } else if same(k, "--device") {
+                job.model.device = value
+            } else if same(k, "--workers") {
+                job.model.workers = integer(value)?
+            } else if same(k, "--batch") {
+                job.model.batch = integer(value)?
+            } else if same(k, "--sequence") {
+                job.sequence = integer(value)?
+                if job.sequence == 0 {
+                    return .err(.bounds)
+                }
+            } else {
+                return .err(.invalid_data)
+            }
+        }
+    }
+    if validation_data.count() > 0 {
+        if local || selection || job.input.count() == 0 || job.run.count() > 0 ||
+            job.model.output.count() > 0 || job.model.iterations > 0 {
+            return .err(.invalid_data)
+        }
+        let corpus = data.Corpus.open(validation_data)?
+        let tokenizer = if let tok = corpus.external {
+            evaluation.Encoder.external(tok)
+        } else { evaluation.Encoder.local(corpus.tokenizer) }
+        let stride = job.config().step(corpus.sequence)?
+        let hash = evaluation.DatasetReader.validate(job.input, tokenizer, separate: job.separate)?
+        print("{\"event\":\"suite\",\"dataset\":\"\(hash)\",\"stride\":\(stride)}")
+        return .ok(())
+    }
+    if job.input.count() == 0 || job.model.output.count() == 0 {
+        io.eprint_line("Provide --input SUITE.jsonl and --output NEW_DIR.")
+        return .err(.invalid_data)
+    }
+    if job.run.count() > 0 {
+        if local {
+            io.eprint_line(
+                "Managed evaluation uses the model, device and shapes saved by the run."
+            )
+            return .err(.invalid_data)
+        }
+        let dir = data.directory(job.run.span())?
+        let manager = train.CheckpointManager.open(dir, create: false)?
+        var opt = read_settings(dir)?
+        if opt.limit == 0 {
+            opt.limit = Int.max_value
+        }
+        job.model.workers = opt.workers
+        if let gpu = opt.accelerator() {
+            return job.sweep(gpu, opt, manager)
+        }
+        return job.sweep(cpu.Cpu(workers: opt.workers), opt, manager)
+    }
+    if selection || job.model.path.count() == 0 || job.model.workers < 1 ||
+        job.model.workers > 64 || job.model.batch < 1 {
+        return .err(.invalid_data)
+    }
+    let bundle = runtime.load(job.model.path.span(), iterations: job.model.iterations)?
+    if case .local(_) = bundle.tokenizer {
+        if job.model.adapter.count() > 0 || (
+            job.sequence != 0 && job.sequence != bundle.config.context
+        ) {
+            io.eprint_line(
+                "Local models use their trained context length and do not accept adapters."
+            )
+            return .err(.invalid_data)
+        }
+        job.sequence = bundle.config.context
+    } else if job.sequence == 0 {
+        job.sequence = core.min(128, bundle.config.context)
+    }
+    let _ = job.config().step(job.sequence)?
+    if same(job.model.device, "cpu") {
+        return job.standalone(cpu.Cpu(workers: job.model.workers), bundle)
+    }
+    if let gpu = metal_backend(job.model.device, windows: job.model.batch > 1) {
+        return job.standalone(gpu, bundle)
+    }
+    return .err(.unsupported)
+}

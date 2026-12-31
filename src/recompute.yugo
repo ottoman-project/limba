@@ -1,0 +1,100 @@
+import core
+
+// Only the new backward nodes read the replay. Gradients still accumulate under
+// the original value IDs.
+struct Replay {
+    let start: Int
+    let copies: core.Array<Int>
+    let reverse: Int
+    func translate(_ index: Int) -> Int {
+        if index >= self.start && index - self.start < self.copies.count() {
+            return self.copies[index - self.start]
+        }
+        return index
+    }
+}
+extension Tape {
+    public mutating func recompute(_ output: Value, after input: Value) -> Result<(), Error> {
+        if !self.owns(input) || !self.owns(output) {
+            return .err(.foreign_value)
+        }
+        if output.id <= input.id {
+            return .err(.invalid_data)
+        }
+        for i in input.id + 1..<output.id + 1 {
+            if self.nodes_[i].op == op_cache || self.nodes_[i].checkpoint_ >= 0 {
+                return .err(.unsupported)
+            }
+        }
+        self.nodes_[output.id].checkpoint_ = input.id + 1
+        return .ok(())
+    }
+    mutating func replay_region(_ first: Int, _ last: Int) -> Result<Replay, Error> {
+        var ids = core.buffer<Int>(capacity: last - first + 1)
+        for i in first..<last + 1 {
+            let n = self.nodes_[i]
+            if n.op == op_input {
+                ids.append(i)
+                continue
+            }
+            let a = if n.a < first { n.a } else { ids[n.a - first] }
+            let b = if n.b < first { n.b } else { ids[n.b - first] }
+            let c = if n.c < first { n.c } else { ids[n.c - first] }
+            let d = if n.d < first { n.d } else { ids[n.d - first] }
+            let seed = if n.seed < first { n.seed } else { ids[n.seed - first] }
+            let old = n.value
+            let v = Value(
+                id: self.nodes_.count(),
+                size: old.size,
+                graph_: self.graph_,
+                watched_: old.watched_,
+                dtype: old.dtype,
+                strides_: old.strides_,
+                offset_: old.offset_
+            )
+            self.nodes_.append(
+                Node(
+                    value: v,
+                    op: n.op,
+                    a: a,
+                    b: b,
+                    c: c,
+                    d: d,
+                    seed: seed,
+                    arg: n.arg,
+                    factor: n.factor,
+                    bias: n.bias,
+                    sequence: n.sequence,
+                    info: n.info
+                )
+            )
+            ids.append(v.id)
+        }
+        return .ok(
+            Replay(
+                start: first,
+                copies: core.freeze(consume ids),
+                reverse: self.nodes_.count()
+            )
+        )
+    }
+    mutating func redirect(_ region: Replay) {
+        for i in region.reverse..<self.nodes_.count() {
+            let n = self.nodes_[i]
+            self.nodes_[i] = Node(
+                value: n.value,
+                op: n.op,
+                a: region.translate(n.a),
+                b: region.translate(n.b),
+                c: region.translate(n.c),
+                d: region.translate(n.d),
+                seed: region.translate(n.seed),
+                arg: n.arg,
+                factor: n.factor,
+                bias: n.bias,
+                sequence: n.sequence,
+                info: n.info
+            )
+        }
+    }
+}

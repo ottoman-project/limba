@@ -1,0 +1,42 @@
+version = 1
+name = "stories"
+seeds = [1, 2, 3, 4, 5]
+
+[datasets.stories]
+path = "../../build/stories"
+
+[training]
+dataset = "stories"
+device = "cpu"
+max_tokens = 107
+batch = 2
+accumulate = 2
+width = 16
+heads = 2
+layers = 1
+dropout = 0.1
+eval_every = 2
+save_every = 1
+
+[variants.baseline]
+architecture = "transformer"
+baseline = true
+
+[variants.looped]
+architecture = "looped-transformer"
+iterations = 3
+
+[evaluation]
+primary = "validation.loss"
+
+[evaluation.suites.mixed]
+input = "../corpus/fixtures/eval.jsonl"
+boundary = "strict"
+
+[benchmark]
+batch = 1
+warmup = 5
+repetitions = 20
+generation = true
+prompt = "A fox"
+max_new_tokens = 4

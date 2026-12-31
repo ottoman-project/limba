@@ -1,0 +1,290 @@
+import core
+import system
+import limba as l
+import limba_io as codec
+import limba_hf as hf
+import limba_data as data
+import limba_models as models
+import limba_nn as nn
+import limba_text as tokens
+import limba_interp as inspect
+
+public enum Tokenizer {
+    case local(tokens.Bpe)
+    case external(tokens.HfTokenizer)
+    public func tokenize(_ text: ReadSpan<u8>) -> Result<core.Array<i32>, l.Error> {
+        switch self {
+            case .external(let tok):
+                return tok.tokenize(text)
+            case .local(let tok):
+                let tokens = tok.tokenize(text)?
+                var ids = core.buffer<i32>(capacity: tokens.count() + 1)
+                ids.append(i32(tok.vocabulary()))
+                for id in tokens {
+                    ids.append(id)
+                }
+                return .ok(core.freeze(consume ids))
+        }
+    }
+    public func decode_ids(_ ids: ReadSpan<i32>) -> Result<core.Array<u8>, l.Error> {
+        switch self {
+            case .external(let tok):
+                return tok.decode_ids(ids)
+            case .local(let tok):
+                var bytes = core.buffer<u8>(capacity: ids.count)
+                for id in ids {
+                    if Int(id) == tok.vocabulary() {
+                        codec.append(&bytes, "<bos>")
+                    } else if Int(id) == tok.vocabulary() + 1 {
+                        codec.append(&bytes, "<eos>")
+                    } else {
+                        let piece = tok.decode_ids(core.read_span([id]))?
+                        codec.push(&bytes, piece.span())
+                    }
+                }
+                return .ok(core.freeze(consume bytes))
+        }
+    }
+}
+
+public struct Metadata {
+    public let vocabulary: Int
+    public let context: Int
+    public let width: Int
+    public let heads: Int
+    public let kv_heads: Int
+    public let layers: Int
+    public let blocks: Int
+    public let eos: Int
+    public let epsilon: f32
+}
+public struct Weights {
+    public let state: nn.StateDict
+    public let identity: u64
+}
+public enum LocalSource {
+    case portable(data.LocalBundle, system.Directory)
+    case memory(LocalCheckpoint)
+    public func config() -> models.Config {
+        switch borrow self {
+            case .portable(let local, _):
+                return (*local).config
+            case .memory(let model):
+                return (*model).config
+        }
+    }
+    public func load(_ params: borrowing nn.Parameters) -> Result<(nn.StateDict, u64), l.Error> {
+        switch borrow self {
+            case .portable(let local, let dir):
+                return (*local).load(*dir, params)
+            case .memory(let snapshot):
+                let model = *snapshot
+                return .ok(
+                    (
+                        model.state,
+                        data.model_identity(model.config, model.tokenizer, model.state)
+                    )
+                )
+        }
+    }
+}
+public enum Source {
+    case local(LocalSource)
+    case external(hf.Bundle)
+}
+public struct Bundle {
+    public let source: Source
+    public let config: Metadata
+    public let tokenizer: Tokenizer
+
+    public static func open(_ dir: system.Directory, iterations: Int = 0) -> Result<Bundle,
+        l.Error> {
+        if let local = data.LocalBundle.detect(dir)? {
+            return Bundle.local(.portable(local, consume dir), local.tokenizer, iterations)
+        }
+        if iterations != 0 {
+            return .err(.unsupported)
+        }
+        let bundle = hf.Bundle.open(consume dir)?
+        let c = bundle.config
+        let tok = bundle.tokenizer
+        let info = Metadata(
+            vocabulary: c.vocabulary,
+            context: c.context,
+            width: c.width,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            layers: c.layers,
+            blocks: c.layers,
+            eos: c.eos,
+            epsilon: c.epsilon
+        )
+        return .ok(
+            Bundle(source: .external(consume bundle), config: info, tokenizer: .external(tok))
+        )
+    }
+
+    public static func from_checkpoint(_ snapshot: LocalCheckpoint, iterations: Int = 0)
+        -> Result<Bundle, l.Error> {
+        if snapshot.config.vocabulary != snapshot.tokenizer.vocabulary() + 2 {
+            return .err(.shape)
+        }
+        return Bundle.local(.memory(snapshot), snapshot.tokenizer, iterations)
+    }
+    static func local(_ source: LocalSource, _ tokenizer: tokens.Bpe, _ iterations: Int)
+        -> Result<Bundle, l.Error> {
+        let c = source.config().inference(batch: 1, iterations: iterations)?
+        let info = Metadata(
+            vocabulary: c.vocabulary,
+            context: c.sequence,
+            width: c.width,
+            heads: c.heads,
+            kv_heads: c.heads,
+            layers: c.depth(),
+            blocks: c.layers,
+            eos: c.vocabulary - 1,
+            epsilon: 0.00001
+        )
+        return .ok(
+            Bundle(source: .local(consume source), config: info, tokenizer: .local(tokenizer))
+        )
+    }
+    public func iterations() -> Int {
+        let depth = self.config.layers / self.config.blocks
+        switch borrow self.source {
+            case .external(_):
+                return 0
+            case .local(let local):
+                return if depth == (*local).config().iterations { 0 } else { depth }
+        }
+    }
+    public func forward<H: inspect.Hooks>(
+        _ t: inout l.Tape,
+        _ params: inout nn.Parameters,
+        _ factors: inout nn.Parameters,
+        _ hooks: inout H,
+        rows: Int,
+        adapter: Optional<models.LoRA> = .none,
+        reuse: Optional<Weights> = .none
+    ) -> Result<Forward, l.Error> {
+        if rows < 1 || rows > self.config.context {
+            return .err(.bounds)
+        }
+        switch borrow self.source {
+            case .local(let local):
+                if let _ = adapter {
+                    return .err(.unsupported)
+                }
+                let depth = self.config.layers / self.config.blocks
+                let changed = depth != (*local).config().iterations
+                let c = (*local).config().inference(
+                    batch: 1,
+                    iterations: if changed { depth } else { 0 }
+                )?
+                let model = models.build_decoder(
+                    &t,
+                    &params,
+                    c,
+                    &hooks,
+                    true,
+                    last_only: true,
+                    rows: rows
+                )?
+                var identity: u64 = 0
+                if let saved = reuse {
+                    params.initialize(saved.state.named())?
+                    identity = saved.identity
+                } else {
+                    let (state, hash) = (*local).load(params)?
+                    params.initialize(state.named())?
+                    identity = if changed { (hash ^ u64(depth)) &* 1099511628211 } else { hash }
+                }
+                return .ok(
+                    Forward(body: .learned(model), logits: model.logits, identity: identity)
+                )
+            case .external(let bundle):
+                var spec: Optional<models.LoRAPlan> = .none
+                if let cfg = adapter {
+                    spec = .some(cfg.plan(&t, &factors, (*bundle).config)?)
+                }
+                let model: models.Llama
+                var identity: u64 = 0
+                if let saved = reuse {
+                    identity = saved.identity
+                    model = models.llama(
+                        &t,
+                        &params,
+                        saved.state,
+                        (*bundle).config,
+                        &hooks,
+                        rows: rows,
+                        last_only: true,
+                        frozen: true,
+                        adapter: spec
+                    )?
+                } else {
+                    model = models.llama(
+                        &t,
+                        &params,
+                        *bundle,
+                        (*bundle).config,
+                        &hooks,
+                        rows: rows,
+                        last_only: true,
+                        frozen: true,
+                        adapter: spec
+                    )?
+                    identity = hf.base_identity(*bundle, params)
+                }
+                return .ok(
+                    Forward(body: .rotary(model), logits: model.logits, identity: identity)
+                )
+        }
+    }
+}
+
+public func load(_ path: ReadSpan<u8>, iterations: Int = 0) -> Result<Bundle, l.Error>
+    uses system.Files {
+    return Bundle.open(data.directory(path)?, iterations: iterations)
+}
+
+enum Body {
+    case learned(models.Decoder)
+    case rotary(models.Llama)
+}
+public struct Forward: nn.Model, models.LensModel {
+    public typealias Input = core.Array<i32>
+    public typealias Output = l.Matrix
+    let body: Body
+    public let logits: l.Value
+    public let identity: u64
+    public func plan(_ t: borrowing l.Tape) -> Result<l.Plan, l.Error> {
+        return t.plan(core.read_span([self.logits]))
+    }
+    public func outputs() -> core.Array<l.Value> {
+        return nn.single(self.logits)
+    }
+    public func read<S: l.Session>(_ s: borrowing S) -> Result<l.Matrix, l.Error> {
+        return s.download(self.logits)
+    }
+    public func feed<S: l.Session>(_ s: inout S, _ ids: borrowing core.Array<i32>) -> Result<(),
+        l.Error> {
+        return self.bind(&s, ids.span())
+    }
+    public func bind<S: l.Session>(_ s: inout S, _ ids: ReadSpan<i32>) -> Result<(), l.Error> {
+        switch self.body {
+            case .learned(let model):
+                return model.prompt(&s, ids)
+            case .rotary(let model):
+                return model.bind(&s, ids)
+        }
+    }
+    public func lens(_ t: inout l.Tape, layer: Int, position: Int) -> Result<l.Value, l.Error> {
+        switch self.body {
+            case .learned(let model):
+                return model.lens(&t, layer: layer, position: position)
+            case .rotary(let model):
+                return model.lens(&t, layer: layer, position: position)
+        }
+    }
+}

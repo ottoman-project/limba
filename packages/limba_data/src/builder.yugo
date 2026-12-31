@@ -1,0 +1,297 @@
+import core
+import io
+import text
+import system
+import limba as l
+import limba_train as train
+import limba_text as tokens
+
+struct Writer {
+    let dir: system.Directory
+    let sequence: Int
+    let budget: Int
+    let width: Int
+    var stats: Statistics = Statistics()
+    var shards: core.Buffer<Shard>
+    var bytes: core.Buffer<u8>
+    var windows: Int = 0
+    var window: core.Buffer<u8>
+    var filled: Int = 0
+
+    static func create(
+        _ root: borrowing system.Directory,
+        _ name: StaticString,
+        _ config: CorpusBuilder,
+        _ width: Int
+    ) -> Result<Writer, l.Error> {
+        let dir = child(root, core.string_bytes(name), create: true)?
+        return .ok(
+            Writer(
+                dir: consume dir,
+                sequence: config.sequence,
+                budget: config.shard_bytes,
+                width: width,
+                shards: core.buffer<Shard>(capacity: 16),
+                bytes: core.buffer<u8>(capacity: core.min(65536, config.shard_bytes)),
+                window: core.buffer<u8>(capacity: config.sequence * 4)
+            )
+        )
+    }
+    mutating func flush() -> Result<(), l.Error> uses system.Entropy {
+        if self.windows == 0 {
+            return .ok(())
+        }
+        let name = shard_name(self.shards.count())
+        train.save(self.dir, name: name.span(), bytes: self.bytes.span())?
+        self.shards.append(
+            Shard(
+                windows: self.windows,
+                hash: fingerprint(self.bytes.span()),
+                bytes: self.bytes.count()
+            )
+        )
+        self.bytes.clear()
+        self.windows = 0
+        return .ok(())
+    }
+    mutating func finish_window() -> Result<(), l.Error> uses system.Entropy {
+        if self.filled == 0 {
+            return .ok(())
+        }
+        if self.bytes.count() + 4 + self.window.count() > self.budget {
+            self.flush()?
+        }
+        if self.windows == 0 {
+            put(&self.bytes, if self.width == 4 { shard_v2 } else { shard_v1 })
+            put(&self.bytes, u64(self.sequence))
+            for _ in 0..<5 {
+                put(&self.bytes, 0)
+            }
+        }
+        put(&self.bytes, u64(self.window.count()), width: 4)
+        for b in self.window.span() {
+            self.bytes.append(b)
+        }
+        self.windows += 1
+        self.stats.windows += 1
+        self.window.clear()
+        self.filled = 0
+        return .ok(())
+    }
+    mutating func append(_ ids: ReadSpan<u32>, prompt: Int) -> Result<(), l.Error>
+        uses system.Entropy {
+        let pairs = ids.count - 1
+        self.stats.documents += 1
+        self.stats.tokens += pairs
+        self.stats.supervised += pairs - prompt
+        var start = 0
+        while start < pairs {
+            let n = core.min(pairs - start, self.sequence)
+            if self.filled + n > self.sequence {
+                self.finish_window()?
+            }
+            put(&self.window, u64(n), width: 2)
+            put(&self.window, u64(prompt), width: 2)
+            for i in start..<start + n + 1 {
+                put(&self.window, u64(ids[i]), width: self.width)
+            }
+            self.filled += n
+            start += n
+        }
+        return .ok(())
+    }
+}
+
+func diagnostic(_ path: core.Array<u8>, _ line: Int, _ message: StaticString) {
+    if case .ok(let name) = text.validate(path.span()) {
+        print("\(name) line \(line) \(message)")
+    }
+}
+
+public struct CorpusBuilder {
+    public let inputs: core.Array<core.Array<u8>>
+    public let validation: core.Array<core.Array<u8>>
+    public let separator: core.Array<u8>
+    public let json: Optional<JsonlSource> = .none
+    public let split: Split = Split()
+    public let sequence: Int = 256
+    public let vocabulary: Int = 512
+    public let rules: Optional<tokens.Rules> = .none
+    public let special: Optional<tokens.SpecialPolicy> = .none
+    public let specials: Optional<core.Array<core.Array<u8>>> = .none
+    public let sampling: Optional<SamplingPlan> = .none
+    public let sample_bytes: Int = 1048576
+    public let shard_bytes: Int = 16777216
+
+    func source(_ path: core.Array<u8>) -> Result<TextSource, l.Error> uses system.Files {
+        switch TextSource.open(path.span(), separator: self.separator, json: self.json) {
+            case .ok(let reader):
+                return .ok(consume reader)
+            case .err(let e):
+                diagnostic(path, 1, "cannot open input or invalid field settings")
+                return .err(e)
+        }
+    }
+    func read(_ file: inout TextSource, _ path: core.Array<u8>) -> Result<Optional<Record>,
+        l.Error> {
+        switch file.next() {
+            case .ok(let item):
+                return .ok(item)
+            case .err(let e):
+                diagnostic(
+                    path,
+                    file.location(),
+                    "expected UTF-8 and required nonempty string fields, maximum 8 MiB per record"
+                )
+                return .err(e)
+        }
+    }
+    public func fit() -> Result<tokens.Bpe, l.Error> uses system.Files {
+        if self.vocabulary < 258 || self.vocabulary > 131074 {
+            return .err(.invalid_data)
+        }
+        let rules = if let config = self.rules { config } else { tokens.Rules.raw() }
+        let extra = if let items = self.specials { items.count() } else { 0 }
+        if self.vocabulary == 258 + extra {
+            let empty = core.buffer<i32>(capacity: 0)
+            return tokens.Bpe.build(empty.span(), rules: rules, specials: self.specials)
+        }
+        var sample = tokens.BpeSample.create(limit: self.sample_bytes)?
+        if let plan = self.sampling {
+            self.reservoir(&sample, plan, rules)?
+        } else {
+            for path in self.inputs {
+                var file = self.source(path)?
+                while !sample.full() {
+                    guard let item = self.read(&file, path)? else {
+                        break
+                    }
+                    if !self.split.held_out(item) {
+                        sample.append_text(item.prompt.span(), rules: rules)?
+                        sample.append_text(item.body.span(), rules: rules)?
+                    }
+                }
+                if sample.full() {
+                    break
+                }
+            }
+        }
+        return sample.fit(vocabulary: self.vocabulary - 2, rules: rules, specials: self.specials)
+    }
+
+    public func prepare(
+        _ output: ReadSpan<u8>,
+        tokenizer: Optional<tokens.Bpe> = .none,
+        external: Optional<tokens.HfTokenizer> = .none
+    ) -> Result<(), l.Error> uses system.Files, system.Entropy {
+        if self.inputs.count() == 0 || self.sequence < 1 || self.sequence > 8192 ||
+            self.shard_bytes < 64 || self.shard_bytes > 268435456 ||
+            self.split.validation_per_mille < 0 || self.split.validation_per_mille >= 1000 ||
+            (self.validation.count() > 0 && self.split.validation_per_mille > 0) {
+            return .err(.invalid_data)
+        }
+        var width = 2
+        let empty = core.buffer<i32>(capacity: 0)
+        var bpe = tokens.Bpe.from_merges(empty.span())?
+        if let _ = external {
+            width = 4
+        } else {
+            bpe = if let supplied = tokenizer { supplied } else { self.fit()? }
+            if bpe.vocabulary() + 2 > 65536 {
+                width = 4
+            }
+        }
+        let model: tokens.TokenizerModel = if let tok = external {
+            .imported(tok)
+        } else { .local(bpe) }
+        let policy: tokens.SpecialPolicy = if let value = self.special {
+            value
+        } else if let _ = external { .allow } else { .literal }
+        let dest = Path.resolve(output)?
+        let root = child(dest.parent, dest.name.span(), create: true)?
+        var digest: u64 = 0
+        if let tok = external {
+            digest = fingerprint(tok.source.span())
+            train.save(root, name: core.string_bytes("tokenizer"), bytes: tok.source.span())?
+        } else {
+            digest = save_tokenizer(root, bpe)?
+        }
+        var training = Writer.create(root, "train", self, width)?
+        var valid = Writer.create(root, "validation", self, width)?
+        var manifest = core.buffer<u8>(capacity: 256)
+        put(
+            &manifest,
+            if let _ = external { corpus_v2 } else if width == 4 { corpus_v3 } else { corpus_v1 }
+        )
+        put(&manifest, u64(width * 8))
+        put(&manifest, u64(self.sequence))
+        let sft = if let fields = self.json { fields.prompt.count() > 0 } else { false }
+        put(&manifest, if sft { 1 } else { 0 })
+        put(&manifest, digest)
+        put(&manifest, self.split.seed)
+        put(&manifest, u64(self.split.validation_per_mille))
+        var ids = core.buffer<u32>(capacity: self.sequence + 1)
+        for part in 0..<2 {
+            let paths = if part == 0 { self.inputs } else { self.validation }
+            var hash: u64 = 14695981039346656037
+            for path in paths {
+                var file = self.source(path)?
+                while let item = self.read(&file, path)? {
+                    hash = fingerprint(item.prompt.span(), hash ^ u64(item.prompt.count()))
+                    hash = fingerprint(item.body.span(), hash ^ u64(item.body.count()))
+                    ids.clear()
+                    if let tok = external {
+                        ids.append(u32(tok.bos))
+                    } else {
+                        ids.append(u32(bpe.vocabulary()))
+                    }
+                    if sft {
+                        for id in model.tokenize(item.prompt.span(), special: policy)? {
+                            ids.append(u32(id))
+                        }
+                    }
+                    let skip = ids.count() - 1
+                    for id in model.tokenize(item.body.span(), special: policy)? {
+                        ids.append(u32(id))
+                    }
+                    if let tok = external {
+                        ids.append(u32(tok.eos))
+                    } else {
+                        ids.append(u32(bpe.vocabulary() + 1))
+                    }
+                    if sft && ids.count() - 1 > self.sequence {
+                        diagnostic(path, item.line, "SFT pair exceeds sequence length")
+                        print("required \(ids.count()-1) configured \(self.sequence)")
+                        return .err(.shape)
+                    }
+                    if part == 1 || self.split.held_out(item) {
+                        valid.append(ids.span(), prompt: skip)?
+                    } else {
+                        training.append(ids.span(), prompt: skip)?
+                    }
+                }
+            }
+            put(&manifest, hash)
+        }
+        if training.stats.documents == 0 || (
+            (self.validation.count() > 0 || self.split.validation_per_mille > 0) &&
+                valid.stats.documents == 0
+        ) {
+            print("empty requested dataset split")
+            return .err(.invalid_data)
+        }
+        training.finish_window()?
+        training.flush()?
+        valid.finish_window()?
+        valid.flush()?
+        if let tok = external {
+            put(&manifest, u64(tok.bos))
+            put(&manifest, u64(tok.eos))
+        }
+        describe(&manifest, training.stats, training.shards.span())
+        describe(&manifest, valid.stats, valid.shards.span())
+        let hash = fingerprint(manifest.span())
+        put(&manifest, hash)
+        return train.save(root, name: core.string_bytes("manifest"), bytes: manifest.span())
+    }
+}

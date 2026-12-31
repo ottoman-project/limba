@@ -1,0 +1,144 @@
+import core
+import io
+import math
+import text
+import system
+import limba as l
+
+public func formatted<F: ?Owned & core.Format>(_ value: F) -> Result<core.Array<u8>, l.Error> {
+    guard case .ok(var message) = text.mutable_string(capacity: 512) else {
+        return .err(.exhausted)
+    }
+    if case .err(_) = message.append_format(consume value) {
+        return .err(.exhausted)
+    }
+    guard let out = core.try_copy_span_to_buffer(
+        text.bytes(message.view()),
+        allocator: core.system_allocator()
+    ) else {
+        return .err(.exhausted)
+    }
+    return .ok(core.freeze(consume out))
+}
+
+func phase_name(_ p: Phase) -> StaticString {
+    if p == .start {
+        return "start"
+    }
+    if p == .update {
+        return "update"
+    }
+    if p == .validation {
+        return "validation"
+    }
+    if p == .sampling {
+        return "sampling"
+    }
+    if p == .checkpoint {
+        return "checkpoint"
+    }
+    if p == .failure {
+        return "failure"
+    }
+    return "stop"
+}
+
+public func summary(_ s: TrainState) -> Result<core.Array<u8>, l.Error> {
+    return formatted(
+        "{\"step\":\(s.step),\"microbatches\":\(s.microbatches),\"epochs\":\(s.epochs),\"position\":\(s.position),\"examples\":\(s.sample),\"input_tokens\":\(s.inputs),\"supervised_tokens\":\(s.tokens),\"clipped_updates\":\(s.clipped),\"best_step\":\(s.best_step),\"best_loss\":\(s.best_loss),\"stale\":\(s.stale)}\n"
+    )
+}
+
+public struct JsonLogger: Callback {
+    var file: system.File
+    let every: Int
+    let language: Bool
+    public static func open(
+        _ root: borrowing system.Directory,
+        every: Int = 1,
+        language: Bool = false
+    ) -> Result<JsonLogger, l.Error> {
+        if every < 1 {
+            return .err(.invalid_data)
+        }
+        let options = system.OpenOptions(
+            access: .write,
+            creation: .create,
+            append: true,
+            no_follow: true
+        )
+        let file = switch root.open(
+            core.string_bytes("metrics.jsonl"),
+            options: options,
+            allocator: core.system_allocator()
+        ) { case .ok(let value): consume value case .err(_): return .err(.checkpoint) }
+        return .ok(JsonLogger(file: consume file, every: every, language: language))
+    }
+    public mutating func notify(_ event: Event) -> Result<Request, l.Error> {
+        let s = event.state
+        let m = event.metrics
+        if event.phase == .update && s.step % self.every != 0 {
+            return .ok(Request())
+        }
+        let hz = if m.step_ms > 0 { 1000.0 / m.step_ms } else { 0.0 }
+        let frequency = f64(s.clipped) / f64(core.max(s.step, 1))
+        var ppl = formatted("null")?
+        if self.language && (event.phase == .validation || event.phase == .update) {
+            let value = math.exp(m.loss)
+            if core.is_finite(value) {
+                ppl = formatted(value)?
+            }
+        }
+        guard case .ok(let perplexity) = text.validate(ppl.span()) else {
+            return .err(.invalid_data)
+        }
+        let name = phase_name(event.phase)
+        let line = formatted(
+            "{\"event\":\"\(name)\",\"step\":\(s.step),\"epoch\":\(s.epochs),\"microbatches\":\(s.microbatches),\"examples\":\(s.sample),\"input_tokens\":\(s.inputs),\"tokens\":\(s.tokens),\"loss\":\(m.loss),\"perplexity\":\(perplexity),\"lr\":\(m.rate),\"gradient_norm\":\(m.norm),\"clipped\":\(m.clipped),\"clip_fraction\":\(frequency),\"effective_batch\":\(m.examples),\"weight\":\(m.weight),\"duration_ms\":\(event.duration_ms),\"loader_ms\":\(m.load_ms),\"step_ms\":\(m.step_ms),\"input_tokens_s\":\(f64(m.inputs)*hz),\"supervised_tokens_s\":\(f64(m.tokens)*hz),\"best\":\(event.best)}\n"
+        )?
+        let bytes = line.span()
+        var offset = 0
+        while offset < bytes.count {
+            guard case .ok(let written) = self.file.write(bytes[offset..<bytes.count]) else {
+                return .err(.checkpoint)
+            }
+            if written < 1 {
+                return .err(.checkpoint)
+            }
+            offset += written
+        }
+        if event.phase == .stop || event.phase == .checkpoint {
+            if case .err(_) = self.file.sync() {
+                return .err(.checkpoint)
+            }
+        }
+        return .ok(Request())
+    }
+}
+
+public struct RunLogger: Callback {
+    public mutating func snapshot<S: l.Session>(
+        _ trainer: borrowing Trainer,
+        _ session: borrowing S,
+        best: Bool
+    ) -> Result<(), l.Error> uses system.Entropy {
+        return self.checkpoints.stream(trainer, session)
+    }
+    public var checkpoints: CheckpointManager
+    public var metrics: JsonLogger
+    public var console: Console
+    public func profile(_ update: Int) -> Optional<l.Mode> {
+        return self.console.profile(update)
+    }
+    public func managed() -> Bool {
+        return true
+    }
+    public mutating func notify(_ event: Event) -> Result<Request, l.Error> {
+        let _ = self.metrics.notify(event)?
+        return self.console.notify(event)
+    }
+    public mutating func publish(_ state: TrainState, _ bytes: core.Array<u8>, best: Bool)
+        -> Result<(), l.Error> uses system.Entropy {
+        return self.checkpoints.store(state, bytes)
+    }
+}

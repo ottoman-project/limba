@@ -1,0 +1,208 @@
+import core
+import limba as l
+import limba_cpu as cpu
+import limba_nn as nn
+import limba_models as models
+import limba_interp as inspect
+import limba_train as train
+import limba_text as tokens
+import limba_data as data
+import limba_eval as eval
+
+struct Experiment: models.InspectableModel {
+    typealias Body = ExperimentGraph
+    let word: nn.Embedding
+    let position: nn.LearnedPositionEmbedding
+    let block: models.TransformerBlock
+    let skip: nn.GatedResidual
+    let head: nn.Linear
+    static func create(_ p: inout nn.Registry) -> Result<Experiment, l.Error> {
+        let word = nn.Embedding.create(&p, nn.Path.root("tokens"), 8, 4)?
+        let pos = nn.Embedding.create(&p, nn.Path.root("position"), 3, 4)?
+        let config = models.BlockConfig(
+            width: 4,
+            heads: 2,
+            hidden: 6,
+            kv_heads: 1,
+            rms: true,
+            swiglu: true,
+            layout: .parallel,
+            dropout: 0.1
+        )
+        let block = models.TransformerBlock.create(&p, nn.Path.root("shared"), config)?
+        let skip = nn.GatedResidual.create(&p, nn.Path.root("skip"), width: 4)?
+        let head = nn.Linear.tied(&p, nn.Path.root("head"), word)?
+        return .ok(Experiment(word: word, position: pos, block: block, skip: skip, head: head))
+    }
+    func build(_ g: inout nn.Graph) -> Result<ExperimentGraph, l.Error> {
+        var pass = inspect.Pass()
+        return self.observed(&g, &pass)
+    }
+    func observed<H: inspect.Hooks>(_ g: inout nn.Graph, _ hooks: inout H)
+        -> Result<ExperimentGraph, l.Error> {
+        let size = l.matrix_shape(1, 3)
+        let ids = g.tape.input(size, dtype: .int32)?
+        let positions = g.tape.input(size, dtype: .int32)?
+        let starts = g.tape.input(size, dtype: .int32)?
+        let word = self.word.forward(&g, ids)?
+        let offset = self.position.forward(&g, positions)?
+        let x = g.tape.add(word, offset)?
+        var h = x
+        for call in 0..<2 {
+            let next = self.block.forward(&g, h, .packed(starts))?
+            h = hooks.observe(
+                &g.tape,
+                inspect.Address.named("shared", "output", invocation: call),
+                next
+            )?
+        }
+        let hidden = self.skip.forward(&g, x, h)?
+        let logits = self.head.forward(&g, hidden)?
+        let labels = g.tape.input(size, dtype: .int32)?
+        let inverse = g.tape.input(l.scalar())?
+        let losses = g.tape.indexed_loss(logits, labels)?
+        let scores = g.tape.affine(losses, -1)?
+        let loss = nn.weighted_scores(&g.tape, scores, inverse)?
+        return .ok(
+            ExperimentGraph(
+                ids: ids,
+                positions: positions,
+                starts: starts,
+                labels: labels,
+                inverse: inverse,
+                logits: logits,
+                losses: losses,
+                loss: loss
+            )
+        )
+    }
+}
+
+struct ExperimentGraph: data.LanguageModel {
+    func feed<S: l.Session>(_ s: inout S, _ batch: borrowing tokens.PackedBatch) -> Result<(),
+        l.Error> {
+        return self.bind(&s, batch)
+    }
+    typealias Input = tokens.PackedBatch
+    typealias Output = l.Matrix
+    func outputs() -> core.Array<l.Value> {
+        return nn.single(self.losses)
+    }
+    func read<S: l.Session>(_ session: borrowing S) -> Result<l.Matrix, l.Error> {
+        return session.download(self.losses)
+    }
+    let ids: l.Value
+    let positions: l.Value
+    let starts: l.Value
+    let labels: l.Value
+    let inverse: l.Value
+    let logits: l.Value
+    let losses: l.Value
+    let loss: l.Value
+    func vocabulary() -> Int {
+        return 8
+    }
+    func token_losses() -> l.Value {
+        return self.losses
+    }
+    func objective() -> l.Value {
+        return self.loss
+    }
+    func bind<S: l.Session>(_ session: inout S, _ batch: borrowing tokens.PackedBatch)
+        -> Result<(), l.Error> {
+        return batch.bind(
+            &session,
+            vocabulary: self.vocabulary(),
+            input: self.ids,
+            positions: self.positions,
+            mask: self.starts,
+            targets: self.labels,
+            inverse: self.inverse
+        )
+    }
+}
+
+struct TinyTask: train.TrainTask {
+    let model: ExperimentGraph
+    let batch: tokens.PackedBatch
+    mutating func next(key: inout u64) -> Result<train.BatchInfo, l.Error> {
+        return .ok(train.BatchInfo(examples: 1, weight: self.batch.valid(), end_epoch: true))
+    }
+    func bind<S: l.Session>(_ session: inout S) -> Result<(), l.Error> {
+        return self.model.bind(&session, self.batch)
+    }
+}
+
+struct Window<S: l.Session>: models.NextTokenModel {
+    let graph: ExperimentGraph
+    var engine: S
+    mutating func next(_ prefix: ReadSpan<i32>, reset: Bool) -> Result<l.Matrix, l.Error> {
+        let n = core.min(3, prefix.count)
+        var ids = core.buffer_zeroed<i32>(count: 3)
+        for j in 0..<n {
+            ids[j] = prefix[prefix.count - n + j]
+        }
+        let size = self.graph.ids.size
+        self.engine.upload_indices(self.graph.ids, l.Indices.from(size, consume ids)?)?
+        self.engine.upload_indices(self.graph.positions, l.Indices.of(size, [0, 1, 2])?)?
+        self.engine.upload_indices(self.graph.starts, l.Indices.of(size, [0, 0, 0])?)?
+        self.engine.run(.replay)?
+        let scores = self.engine.download(self.graph.logits)?
+        var row = core.buffer<f32>(capacity: 8)
+        for j in 0..<8 {
+            row.append(scores.get(n - 1, j)?)
+        }
+        return l.Matrix.from(l.matrix_shape(1, 8), consume row)
+    }
+}
+
+@test func custom_model() -> Result<(), l.Error> {
+    var p = nn.Registry.create(seed: 42)
+    let model = Experiment.create(&p)?
+    let definition = nn.build(model, p, mode: .training)?
+    let net = definition.model
+    let config = train.TrainConfig(limit: 2, optimizer: train.AdamWConfig())
+    var run = train.prepare(consume definition, cpu.Cpu(), config: config, identity: 20261221)?
+    var batch = tokens.PackedBatch.create(sequence: 3, batch: 1)?
+    batch.segment(core.read_span([u16(1), 2, 3, 4]))?
+    var task = TinyTask(model: net, batch: consume batch)
+    let first = run.step(&task)?
+    let saved = run.save()?
+    let second = run.step(&task)?
+    let final = run.save()?
+    run.resume(saved.span())?
+    let repeated = run.step(&task)?
+    assert(second.loss == repeated.loss && run.save()? == final)
+    var valid = cpu.Cpu().prepare(run.trainer.forward)?
+    let mean = run.trainer.evaluate(run.session, &valid, &task)?.value()?
+    let snapshot = run.snapshot()?
+
+    var inference = nn.Graph.create(p, mode: .inference)?
+    var hook = inspect.NamedSelection(
+        target: inspect.Address.named("shared", "output", invocation: 1),
+        limit: 48
+    )
+    let graph = model.observed(&inference, &hook)?
+    assert(hook.output()?.size == l.shape([1, 3, 4])?)
+    let scorer = eval.ModelScorer<ExperimentGraph>.create(inference.tape, graph)?
+    var eval_session = cpu.Cpu().prepare(scorer.plan)?
+    inference.parameters.load_named(&eval_session, snapshot)?
+    let ids = core.array_from<u32, 4>([1, 2, 3, 4])
+    let item = eval.Sequence(ids: ids, prompt: 0, bytes: 3)
+    let result = scorer.score(&eval_session, core.read_span([item]))?
+    let delta = result.candidates[0].mean() + mean
+    assert(delta < 0.00001 && delta > -0.00001)
+    var engine = cpu.Cpu().prepare(inference.tape.plan(core.read_span([graph.logits]))?)?
+    inference.parameters.load_named(&engine, snapshot)?
+    let window = Window<cpu.CpuSession>(graph: graph, engine: consume engine)
+    let request = models.GenerationRequest(
+        id: 0,
+        prompt: core.array_from<i32, 2>([1, 2]),
+        max_new_tokens: 3
+    )
+    var generator = models.Autoregressive<Window<cpu.CpuSession>>.create(consume window, eos: 7)
+    let generated = models.generate(&generator, request)?
+    assert(models.generate(&generator, request)? == generated)
+    print("custom training loss \(first.loss) validation \(mean) tokens \(generated)")
+    return .ok(())
+}

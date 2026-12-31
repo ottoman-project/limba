@@ -1,0 +1,678 @@
+import core
+import math
+import limba as l
+import limba_nn as nn
+import limba_text as tokens
+import limba_models as models
+import limba_cpu as cpu
+import limba_interp as inspect
+
+struct Fixture: nn.WeightSource {
+    func weight(_ layer: Int, _ name: StaticString, _ size: l.Shape) -> Result<l.Matrix, l.Error> {
+        if size.rows == 1 {
+            return l.full(size, 1)
+        }
+        var seed = u64(layer + 4)
+        for c in core.string_bytes(name) {
+            seed = (seed ^ u64(c)) &* 1099511628211
+        }
+        var key = l.Key(state: seed)
+        return key.matrix(size, scale: 0.32)
+    }
+}
+func tiny(_ tied: Bool) -> models.LlamaConfig {
+    return models.LlamaConfig(
+        vocabulary: 13,
+        width: 8,
+        hidden: 12,
+        layers: 2,
+        heads: 2,
+        kv_heads: 1,
+        context: 16,
+        epsilon: 1e-5,
+        theta: 100000,
+        tied: tied,
+        bos: 0,
+        eos: 0
+    )
+}
+func verify_close(_ a: l.Matrix, _ b: l.Matrix) -> Result<(), l.Error> {
+    assert(a.size == b.size)
+    let x = a.dense()
+    let y = b.dense()
+    for i in 0..<x.count() {
+        assert(core.abs(x[i] - y[i]) < 0.00002 * (1 + core.abs(x[i])))
+    }
+    return .ok(())
+}
+func exercise(_ tied: Bool, _ reference: Bool, _ replay: Bool) -> Result<core.Array<l.Matrix>,
+    l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var hooks = inspect.Pass()
+    let m = models.llama(
+        &t,
+        &p,
+        Fixture(),
+        tiny(tied),
+        &hooks,
+        rows: 5,
+        reference: reference,
+        recompute: replay
+    )?
+    let task = models.supervised(&t, m)?
+    let gradients = t.backward(task.loss)?
+    var outputs = core.buffer<l.Value>(capacity: 24)
+    outputs.append(m.logits)
+    outputs.append(task.loss)
+    for item in p.items() {
+        outputs.append(gradients.get(item.value)?)
+    }
+    var s = cpu.Cpu().prepare(t.plan(outputs.span())?)?
+    p.bind(&s)?
+    var batch = tokens.PackedBatch.create(sequence: 5, batch: 1)?
+    let a = core.array_from<u16, 3>([0, 1, 0])
+    let b = core.array_from<u16, 3>([0, 2, 0])
+    batch.segment(a.span(), prompt: 1)?
+    batch.segment(b.span())?
+    batch.pad(to: 1)?
+    task.bind(&s, batch)?
+    s.run(.replay)?
+    var values = core.buffer<l.Matrix>(capacity: outputs.count())
+    for value in outputs.span() {
+        values.append(s.download(value)?)
+    }
+    return .ok(core.freeze(consume values))
+}
+@test func gqa_backward_and_recomputation() -> Result<(), l.Error> {
+    for tied in [true, false] {
+        let explicit = exercise(tied, true, false)?
+        let fused = exercise(tied, false, false)?
+        let replay = exercise(tied, false, true)?
+        assert(explicit.count() == (if tied { 22 } else { 23 }))
+        for i in 0..<explicit.count() {
+            verify_close(explicit[i], fused[i])?
+            verify_close(replay[i], fused[i])?
+        }
+    }
+    return .ok(())
+}
+@test func kv_prefill_reset_and_inspection() -> Result<(), l.Error> {
+    let backend = cpu.Cpu()
+    let c = tiny(true)
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var h = inspect.Pass()
+    let pre = models.llama(&t, &p, Fixture(), c, &h, rows: 2, last_only: true, frozen: true)?
+    let weights = nn.FrozenWeights<cpu.Cpu>.create(backend, p)?
+    let prefill = pre.plan(t, retain_kv: true)?
+    var s = weights.prepare(prefill)?
+    assert(weights.storage(prefill)?.shared_bytes == p.count() * 4)
+    assert(s.storage().shared_bytes == p.count() * 4)
+    var u = l.Tape.create()
+    var params = nn.Parameters.create(l.Key(state: 0))
+    let state = p.state_dict()
+    let one = models.llama(&u, &params, state, c, &h, rows: 1, capacity: 3, frozen: true)?
+    let decode = one.plan(u)?
+    var conversions = 0
+    for d in decode.calls {
+        if d.op == l.op_index_values {
+            conversions += 1
+        }
+    }
+    assert(conversions == 0)
+    let engine = weights.prepare_for(decode, params)?
+    assert(engine.storage().shared_bytes == p.count() * 4)
+    let independent = weights.prepare_for(decode, params)?
+    var sibling = models.GenerationSession<cpu.CpuSession>.create(one, consume independent)?
+    var cached = models.GenerationSession<cpu.CpuSession>.create(one, consume engine)?
+    let prefix = core.array_from<i32, 2>([0, 4])
+    let first = cached.prefill(pre, &s, prefix.span())?
+    let _ = sibling.step(2)?
+    let _ = sibling.step(1)?
+    let last = cached.step(7)?
+    sibling.reset()
+    verify_close(first, sibling.prefill(pre, &s, prefix.span())?)?
+    verify_close(last, sibling.step(7)?)?
+    if case .ok(_) = cached.step(0) {
+        return .err(.bounds)
+    }
+    cached.reset()
+    let _ = cached.step(0)?
+    verify_close(first, cached.step(4)?)?
+    verify_close(last, cached.step(7)?)?
+    var y = l.Tape.create()
+    var other = nn.Parameters.create(l.Key(state: 0))
+    var capture = inspect.Selection(
+        target: inspect.Site(layer: 0, kind: .pattern, head: 1),
+        limit: 128
+    )
+    let full = models.llama(&y, &other, state, c, &capture, rows: 3)?
+    let pattern = capture.output()?
+    var test = backend.prepare(y.plan(core.read_span([full.logits, pattern]))?)?
+    other.bind(&test)?
+    let ids = core.array_from<i32, 3>([0, 4, 7])
+    full.bind(&test, ids.span())?
+    test.run(.replay)?
+    let attention = test.download(pattern)?
+    assert(attention.get(0, 1)? == 0 && attention.get(0, 0)? == 1)
+    let output = test.download(full.logits)?
+    verify_close(last, output.narrow(1, start: 2, count: 1)?)?
+    let sampling = models.Sampling(temperature: 0.6, top_k: 4, top_p: 0.9)
+    var key = l.Key(state: 9)
+    var second = l.Key(state: 9)
+    assert(sampling.select(last, key: &key)? == sampling.select(last, key: &second)?)
+    return .ok(())
+}
+
+func scalar_loss(_ delta: f64, _ index: Int) -> f64 {
+    var a = core.buffer_from<f64, 4>([0.1, -0.4, 0.8, 0.6])
+    var gain = core.buffer_from<f64, 4>([1, 0.7, 1.3, 1])
+    var up = core.buffer_from<f64, 4>([0.25, 0.4, -0.75, 0.5])
+    if index < 4 {
+        a[index] += delta
+    } else if index < 8 {
+        gain[index - 4] += delta
+    } else {
+        up[index - 8] += delta
+    }
+    var z: f64 = 0
+    for i in 0..<4 {
+        z += a[i] * a[i]
+    }
+    let scale = 1.0 / core.sqrt(z / 4.0 + 1e-5)
+    for i in 0..<4 {
+        a[i] *= scale * gain[i]
+    }
+    var sum: f64 = 0
+    var target: f64 = 0
+    for i in 0..<4 {
+        let sin: f64 = if i % 2 == 0 { 0.6 } else { -0.8 }
+        let cos: f64 = if i % 2 == 0 { 0.8 } else { 0.6 }
+        let x = cos * a[i] + sin * (if i < 2 { -a[i + 2] } else { a[i - 2] })
+        let y = x * up[i] / (1.0 + math.exp(-x))
+        sum += math.exp(y)
+        if i == 2 {
+            target = y
+        }
+    }
+    return math.log(sum) - target
+}
+@test func rotary_gate_rms_indexed_derivatives() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let size = l.matrix_shape(1, 4)
+    let x = t.input(size, trainable: true)?
+    let gain = t.input(size, trainable: true)?
+    let up = t.input(size, trainable: true)?
+    let table = t.input(size)?
+    let label = t.input(l.matrix_shape(1, 1))?
+    let norm = t.rms_norm(x, gain, epsilon: 1e-5)?
+    let rot = t.rotary(norm, table)?
+    let gate = t.swiglu(rot, up)?
+    let loss = t.indexed_loss(gate, label)?
+    let grad = t.backward(loss)?
+    let outputs = core.array_from<l.Value,
+        4>([loss, grad.get(x)?, grad.get(gain)?, grad.get(up)?])
+    var s = cpu.Cpu().prepare(t.plan(outputs.span())?)?
+    s.upload(x, l.Matrix.of(size, [0.1, -0.4, 0.8, 0.6])?)?
+    s.upload(gain, l.Matrix.of(size, [1, 0.7, 1.3, 1])?)?
+    s.upload(up, l.Matrix.of(size, [0.25, 0.4, -0.75, 0.5])?)?
+    s.upload(table, l.Matrix.of(size, [0.8, 0.6, 0.6, -0.8])?)?
+    s.upload(label, l.full(label.size, 2)?)?
+    s.run(.replay)?
+    assert(core.abs(f64(s.download(loss)?.get(0, 0)?) - scalar_loss(0, 0)) < 1e-6)
+    for i in 0..<12 {
+        let estimate = (scalar_loss(1e-5, i) - scalar_loss(-1e-5, i)) / 0.00002
+        let actual = s.download(outputs[1 + i / 4])?.get(0, i % 4)?
+        assert(core.abs(estimate - f64(actual)) < 1e-5)
+    }
+    return .ok(())
+}
+
+func identical(_ a: l.Matrix, _ b: l.Matrix) -> Bool {
+    if a.size != b.size {
+        return false
+    }
+    let x = a.dense()
+    let y = b.dense()
+    for i in 0..<x.count() {
+        if core.bit_pattern32(x[i]) != core.bit_pattern32(y[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+@test func lora_initialization_gradients_and_switching() -> Result<(), l.Error> {
+    let c = tiny(true)
+    let cfg = models.LoRA(rank: 2, alpha: 3, targets: models.lora_all)
+    for invalid in [
+        models.LoRA(rank: 0, alpha: 1),
+        models.LoRA(rank: 5, alpha: 1),
+        models.LoRA(rank: 1, alpha: 0),
+        models.LoRA(rank: 1, alpha: 1, targets: 0),
+        models.LoRA(rank: 1, alpha: 1, targets: 128)
+    ] {
+        if case .ok(_) = invalid.validate(c) {
+            return .err(.invalid_data)
+        }
+    }
+    var tape = l.Tape.create()
+    var base = nn.Parameters.create(l.Key(state: 0))
+    var adapters = nn.Parameters.create(l.Key(state: 67))
+    let plan = cfg.plan(&tape, &adapters, c)?
+    assert(adapters.items().count == 28)
+    var hooks = inspect.Pass()
+    let m = models.llama(&tape, &base, Fixture(), c, &hooks, rows: 3, adapter: .some(plan))?
+    let loss = tape.sum(m.logits)?
+    let grads = tape.backward(loss)?
+    for item in base.items() {
+        if case .ok(_) = grads.get(item.value) {
+            return .err(.invalid_binding)
+        }
+    }
+    var outputs = core.buffer<l.Value>(capacity: 32)
+    outputs.append(m.logits)
+    outputs.append(loss)
+    for item in adapters.items() {
+        outputs.append(grads.get(item.value)?)
+    }
+    var s = cpu.Cpu().prepare(tape.plan(outputs.span())?)?
+    base.bind(&s)?
+    adapters.bind(&s)?
+    let ids = core.array_from<i32, 3>([0, 3, 1])
+    m.bind(&s, ids.span())?
+    s.run(.replay)?
+    let initial = s.download(m.logits)?
+    var ref_tape = l.Tape.create()
+    var params = nn.Parameters.create(l.Key(state: 0))
+    let plain = models.llama(&ref_tape, &params, Fixture(), c, &hooks, rows: 3)?
+    var reference = cpu.Cpu().prepare(plain.plan(ref_tape)?)?
+    params.bind(&reference)?
+    plain.bind(&reference, ids.span())?
+    reference.run(.replay)?
+    assert(identical(initial, reference.download(plain.logits)?))
+    var active = false
+    for i in 0..<adapters.items().count {
+        let gradient = s.download(outputs[i + 2])?
+        for x in gradient.dense() {
+            if i % 2 == 0 {
+                assert(x == 0)
+            } else if core.abs(x) > 1e-5 {
+                active = true
+            }
+        }
+    }
+    assert(active)
+    let b = adapters.items()[1].value
+    s.upload(b, l.full(b.size, 0.2)?)?
+    let saved = adapters.snapshot(s)?
+    s.run(.replay)?
+    let modified = s.download(m.logits)?
+    assert(!identical(modified, initial))
+    let da = s.download(outputs[2])?
+    let db = s.download(outputs[3])?
+    for i in 0..<2 {
+        let item = saved.entries[i]
+        var values = core.copy_to_buffer(item.initial.dense())
+        var plus = core.copy_to_buffer(item.initial.dense())
+        values[0] -= 0.001
+        plus[0] += 0.001
+        s.upload(item.value, l.Matrix.from(item.value.size, consume values)?)?
+        s.run(.replay)?
+        let lower = s.download(loss)?.get(0, 0)?
+        s.upload(item.value, l.Matrix.from(item.value.size, consume plus)?)?
+        s.run(.replay)?
+        let upper = s.download(loss)?.get(0, 0)?
+        let actual = if i == 0 { da.get(0, 0)? } else { db.get(0, 0)? }
+        assert(core.abs((upper - lower) / 0.002 - actual) < 0.003)
+        s.upload(item.value, item.initial)?
+    }
+    adapters.bind(&s)?
+    s.run(.replay)?
+    assert(identical(s.download(m.logits)?, initial))
+    adapters.load_state(&s, saved)?
+    s.run(.replay)?
+    assert(identical(s.download(m.logits)?, modified))
+    for item in base.items() {
+        assert(identical(s.download(item.value)?, item.initial))
+    }
+    return .ok(())
+}
+
+@test func frozen_names_are_independent_of_order() -> Result<(), l.Error> {
+    let size = l.scalar()
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    let _ = p.insert(&t, 0, "gain", l.full(size, 2)?, trainable: false)?
+    let _ = p.insert(&t, 1, "gain", l.full(size, 3)?, trainable: false)?
+    let weights = nn.FrozenWeights<cpu.Cpu>.create(cpu.Cpu(), p)?
+    for name in ["gain", "wrong"] {
+        var u = l.Tape.create()
+        var q = nn.Parameters.create(l.Key(state: 0))
+        let b = q.insert(&u, 1, name, l.full(size, 0)?, trainable: false)?
+        let a = q.insert(&u, 0, "gain", l.full(size, 0)?, trainable: false)?
+        let out = u.add(u.affine(a, 10)?, b)?
+        let plan = u.plan(core.read_span([out]))?
+        if name == "wrong" {
+            if case .ok(_) = weights.prepare_for(plan, q) {
+                return .err(.invalid_binding)
+            }
+            continue
+        }
+        var session = weights.prepare_for(plan, q)?
+        session.run(.replay)?
+        assert(session.download(out)?.get(0, 0)? == 23)
+    }
+    return .ok(())
+}
+
+@test func uneven_prompts_pause_resume_and_reset() -> Result<(), l.Error> {
+    let cfg = tiny(false)
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var h = inspect.Pass()
+    let pre = models.llama(
+        &t,
+        &p,
+        Fixture(),
+        cfg,
+        &h,
+        rows: 3,
+        batch: 3,
+        last_only: true,
+        dynamic_last: true,
+        frozen: true
+    )?
+    let weights = nn.FrozenWeights<cpu.Cpu>.create(cpu.Cpu(), p)?
+    var source = weights.prepare(pre.plan(t, retain_kv: true)?)?
+    var u = l.Tape.create()
+    var q = nn.Parameters.create(l.Key(state: 0))
+    let many = models.llama(
+        &u,
+        &q,
+        weights.state,
+        cfg,
+        &h,
+        rows: 1,
+        batch: 3,
+        capacity: 5,
+        frozen: true
+    )?
+    var batch = models.GenerationSession<cpu.CpuSession>.create(
+        many,
+        weights.prepare_for(many.plan(u)?, q)?
+    )?
+    var v = l.Tape.create()
+    var r = nn.Parameters.create(l.Key(state: 0))
+    let one = models.llama(&v, &r, weights.state, cfg, &h, rows: 1, capacity: 5, frozen: true)?
+    var single = models.GenerationSession<cpu.CpuSession>.create(
+        one,
+        weights.prepare_for(one.plan(v)?, r)?
+    )?
+    let ids = core.array_from<i32, 9>([2, 3, 4, 1, 12, 11, 3, 5, 10])
+    let lengths = core.array_from<Int, 3>([3, 1, 2])
+    let first = batch.prefill_batch(pre, &source, ids.span(), lengths: lengths.span())?
+    if case .ok(_) = batch.step_batch(core.read_span([i32(1), 2, 13])) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = batch.prefill_batch(
+        pre,
+        &source,
+        ids.span(),
+        lengths: core.read_span([1, 0, 3])
+    ) {
+        return .err(.invalid_data)
+    }
+    let a = batch.step_batch(core.read_span([i32(5), -1, 6]))?
+    assert(batch.positions()[0] == 4 && batch.positions()[1] == 1 && batch.positions()[2] == 3)
+    let b = batch.step_batch(core.read_span([i32(6), 7, 8]))?
+    if case .ok(_) = batch.step_batch(core.read_span([i32(7), 4, 6])) {
+        return .err(.invalid_data)
+    }
+    let c = batch.step_batch(core.read_span([i32(-1), 4, 6]))?
+    assert(batch.positions()[0] == 5 && batch.positions()[1] == 3 && batch.positions()[2] == 5)
+    for i in 0..<3 {
+        single.reset()
+        for j in 0..<lengths[i] {
+            let expected = single.step(ids[i * 3 + j])?
+            if j + 1 == lengths[i] {
+                verify_close(first.narrow(0, start: i, count: 1)?, expected)?
+            }
+        }
+        if i != 1 {
+            verify_close(
+                a.narrow(0, start: i, count: 1)?,
+                single.step(if i == 0 { 5 } else { 6 })?
+            )?
+        }
+        verify_close(b.narrow(0, start: i, count: 1)?, single.step(i32(6 + i))?)?
+        if i != 0 {
+            verify_close(
+                c.narrow(0, start: i, count: 1)?,
+                single.step(if i == 1 { 4 } else { 6 })?
+            )?
+        }
+    }
+    batch.reset()
+    assert(batch.positions()[0] == 0 && batch.positions()[1] == 0 && batch.positions()[2] == 0)
+    verify_close(
+        first,
+        batch.prefill_batch(pre, &source, ids.span(), lengths: lengths.span())?
+    )?
+    verify_close(a, batch.step_batch(core.read_span([i32(5), -1, 6]))?)?
+    return .ok(())
+}
+
+func test_decoder(_ batch: Int) -> Result<models.GenerationSession<cpu.CpuSession>, l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var h = inspect.Pass()
+    let m = models.llama(
+        &t,
+        &p,
+        Fixture(),
+        tiny(false),
+        &h,
+        rows: 1,
+        batch: batch,
+        capacity: 6,
+        frozen: true
+    )?
+    var engine = cpu.Cpu().prepare(m.plan(t)?)?
+    p.bind(&engine)?
+    return models.GenerationSession<cpu.CpuSession>.create(m, consume engine)
+}
+
+func independent(_ request: models.GenerationRequest) -> Result<core.Array<i32>, l.Error> {
+    var single = test_decoder(1)?
+    var key = l.Key(state: request.seed)
+    var scores = single.step(request.prompt[0])?
+    for i in 1..<request.prompt.count() {
+        scores = single.step(request.prompt[i])?
+    }
+    var ids = core.buffer<i32>(capacity: request.max_new_tokens)
+    for i in 0..<request.max_new_tokens {
+        let token = request.sampling.select(scores, key: &key)?
+        ids.append(token)
+        if i + 1 < request.max_new_tokens {
+            scores = single.step(token)?
+        }
+    }
+    return .ok(core.freeze(consume ids))
+}
+
+@test func continuous_replacement_preserves_live_streams() -> Result<(), l.Error> {
+    var queue = models.ContinuousBatch<cpu.CpuSession>.create(test_decoder(2)?)
+    let sample = models.Sampling(temperature: 0.8, top_k: 7, top_p: 0.9)
+    let a = models.GenerationRequest(
+        id: 12,
+        prompt: core.array_from<i32,
+            1>([7]),
+        max_new_tokens: 1,
+        sampling: sample,
+        seed: 11,
+        ignore_eos: true
+    )
+    let b = models.GenerationRequest(
+        id: 34,
+        prompt: core.array_from<i32,
+            2>([5, 9]),
+        max_new_tokens: 5,
+        sampling: sample,
+        seed: 22,
+        ignore_eos: true
+    )
+    let c = models.GenerationRequest(
+        id: 56,
+        prompt: core.array_from<i32,
+            3>([4, 2, 8]),
+        max_new_tokens: 2,
+        sampling: sample,
+        seed: 33,
+        ignore_eos: true
+    )
+    let x = independent(a)?
+    let y = independent(b)?
+    let z = independent(c)?
+    queue.submit(a)?
+    queue.submit(b)?
+    if case .ok(_) = queue.submit(c) {
+        return .err(.invalid_data)
+    }
+    let first = queue.step()?
+    assert(
+        first.count() == 1 && first[0].id == 12 && first[0].finished && first[0].token == x[0]
+    )
+    assert(queue.active() == 1 && queue.available() == 1)
+    queue.submit(c)?
+    for i in 0..<5 {
+        if i == 4 {
+            queue.submit(a)?
+        }
+        let events = queue.step()?
+        let j = events.count() - 1
+        assert(events[j].id == 34 && events[j].token == y[i] && events[j].finished == (i == 4))
+        if i < 2 {
+            assert(j == 0)
+        } else if i < 4 {
+            assert(j == 1 && events[0].id == 56 && events[0].token == z[i - 2])
+            assert(events[0].finished == (i == 3))
+        } else {
+            assert(j == 1 && events[0].id == 12 && events[0].token == x[0] && events[0].finished)
+        }
+    }
+    assert(queue.active() == 0 && queue.available() == 2)
+    return .ok(())
+}
+
+@test func continuous_admission_and_cancellation() -> Result<(), l.Error> {
+    var queue = models.ContinuousBatch<cpu.CpuSession>.create(test_decoder(2)?)
+    let ids = core.array_from<i32, 2>([0, 4])
+    let request = models.GenerationRequest(
+        id: 7,
+        prompt: ids,
+        max_new_tokens: 2,
+        ignore_eos: true
+    )
+    if case .ok(_) = queue.step() {
+        return .err(.invalid_data)
+    }
+    queue.submit(request)?
+    let reading = queue.step()?
+    assert(reading.count() == 0)
+    if case .ok(_) = queue.submit(request) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = queue.submit(
+        models.GenerationRequest(id: 8, prompt: ids, max_new_tokens: 6)
+    ) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = queue.submit(
+        models.GenerationRequest(
+            id: 8,
+            prompt: ids,
+            max_new_tokens: 1,
+            sampling: models.Sampling(top_k: 14)
+        )
+    ) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = queue.submit(
+        models.GenerationRequest(
+            id: 8,
+            prompt: core.array_from<i32, 1>([13]),
+            max_new_tokens: 1
+        )
+    ) {
+        return .err(.invalid_data)
+    }
+    assert(queue.active() == 1)
+    let expected = independent(request)?
+    let first = queue.step()?
+    assert(first.count() == 1 && first[0].token == expected[0])
+    queue.cancel(7)?
+    if case .ok(_) = queue.cancel(7) {
+        return .err(.invalid_data)
+    }
+    queue.submit(request)?
+    assert(queue.step()?.count() == 0)
+    for i in 0..<2 {
+        let events = queue.step()?
+        assert(
+            events.count() == 1 && events[0].token == expected[i] && events[0].finished == (
+                i == 1
+            )
+        )
+    }
+    assert(queue.active() == 0)
+    return .ok(())
+}
+
+@test func continuous_prefill_requires_fresh_requests() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var h = inspect.Pass()
+    let pre = models.llama(
+        &t,
+        &p,
+        Fixture(),
+        tiny(false),
+        &h,
+        rows: 3,
+        batch: 2,
+        last_only: true,
+        dynamic_last: true,
+        frozen: true
+    )?
+    var source = cpu.Cpu().prepare(pre.plan(t, retain_kv: true)?)?
+    p.bind(&source)?
+    var queue = models.ContinuousBatch<cpu.CpuSession>.create(test_decoder(2)?)
+    let a = models.GenerationRequest(
+        id: 0,
+        prompt: core.array_from<i32, 2>([1, 2]),
+        max_new_tokens: 3,
+        ignore_eos: true
+    )
+    let b = models.GenerationRequest(
+        id: 1,
+        prompt: core.array_from<i32, 1>([7]),
+        max_new_tokens: 1,
+        ignore_eos: true
+    )
+    let expected = independent(a)?
+    queue.submit(a)?
+    let first = queue.prefill(pre, &source)?
+    assert(first.count() == 1 && first[0].token == expected[0])
+    queue.submit(b)?
+    if case .ok(_) = queue.prefill(pre, &source) {
+        return .err(.invalid_data)
+    }
+    let next = queue.step()?
+    assert(next.count() == 2 && next[0].token == expected[1])
+    assert(next[1].id == 1 && next[1].finished && next[1].token == independent(b)?[0])
+    let last = queue.step()?
+    assert(last.count() == 1 && last[0].token == expected[2] && last[0].finished)
+    return .ok(())
+}

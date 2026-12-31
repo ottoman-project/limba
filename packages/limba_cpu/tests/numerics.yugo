@@ -1,0 +1,378 @@
+import core
+import math
+import limba as l
+import limba_cpu as cpu
+
+func oracle(_ values: [f64; 4]) -> f64 {
+    var x: [f64; 4] = [0.0; 4]
+    var mean: f64 = 0
+    for i in 0..<4 {
+        let z = values[i]
+        x[i] = 0.5 * z * (
+            1.0 + math.tanh(core.sqrt(2.0 / 3.141592653589793) * (z + 0.044715 * z * z * z))
+        )
+        mean += x[i] / 4
+    }
+    var variance: f64 = 0
+    for i in 0..<4 {
+        variance += (x[i] - mean) * (x[i] - mean) / 4
+    }
+    var denom: f64 = 0
+    for i in 0..<4 {
+        x[i] = (x[i] - mean) / core.sqrt(variance + 0.00001)
+        denom += math.exp(x[i])
+    }
+    return x[2] - math.log(denom)
+}
+
+@test func vjp_matches_finite_differences() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(1, 4), trainable: true)?
+    let seed = t.input(x.size)?
+    let activation = t.unary(l.op_gelu, x)?
+    let z = t.unary(l.op_norm, activation)?
+    let output = t.unary(l.op_log_probs, z)?
+    let g = t.vjp(output, seed: seed)?
+    let dx = g.get(x)?
+    let dz = g.get(z)?
+    var s = cpu.Cpu().prepare(t.plan(core.read_span([output, dx, dz]))?)?
+    s.upload(x, l.Matrix.of(x.size, [-0.75, 1.5, 0.25, -1.0])?)?
+    s.upload(seed, l.Matrix.of(seed.size, [0, 0, 1, 0])?)?
+    s.run(.replay)?
+    let actual = s.download(dx)?
+    let score = s.download(output)?
+    let zgrad = s.download(dz)?
+    let input: [f64; 4] = [-0.75, 1.5, 0.25, -1.0]
+    assert(core.abs(f64(score.get(0, 2)?) - oracle(input)) < 0.00001)
+    var sum: f32 = 0
+    for i in 0..<4 {
+        var plus = input
+        var minus = input
+        plus[i] += 0.00001
+        minus[i] -= 0.00001
+        let expected = (oracle(plus) - oracle(minus)) / 0.00002
+        assert(core.abs(f64(actual.get(0, i)?) - expected) < 0.00002)
+        sum += zgrad.get(0, i)?
+    }
+    assert(core.abs(sum) < 0.000001)
+    return .ok(())
+}
+
+@test func split_views_and_indexing() -> Result<(), l.Error> {
+    let m = l.Matrix.of(l.matrix_shape(2, 4), [1, 2, 3, 4, 5, 6, 7, 8])?
+    let view = m.reshape(l.shape([2, 2, 2])?)?
+    let transposed = view.permute(core.read_span([2, 0, 1]))?
+    let narrow = transposed.narrow(0, start: 1, count: 1)?
+    let matrix = narrow.reshape(l.matrix_shape(2, 2))?
+    assert(matrix.get(1, 0)? == 6 && matrix.get(1, 1)? == 8)
+    assert(transposed.at(core.read_span([1, 0, 1]))? == 4)
+    if case .ok(_) = view.permute(core.read_span([1, 1, 0])) {
+        return .err(.bounds)
+    }
+    if case .ok(_) = m.window(1, 0, l.matrix_shape(2, 1)) {
+        return .err(.bounds)
+    }
+    let ids = l.Indices.of(l.matrix_shape(2, 1), [1, 0])?
+    let reverse = l.gather_rows(matrix, ids)?
+    let mask = l.Mask.of(matrix.size, [true, false, true, false])?
+    let masked = l.select(mask, reverse, matrix)?
+    assert(masked.get(0, 0)? == 6 && masked.get(0, 1)? == 4)
+    let slice = m.window(0, 1, l.matrix_shape(2, 2))?
+    let sum = l.eager(
+        cpu.Cpu(),
+        l.op_add,
+        slice.transposed(),
+        rhs: .some(l.full(l.matrix_shape(1, 1), 1)?)
+    )?
+    assert(sum.get(0, 1)? == 7 && sum.get(1, 0)? == 4)
+    let a = cpu.Reference.of(l.matrix_shape(1, 3), [1, 2, 3])?
+    let b = cpu.reference_mm(a, a.transposed())?
+    assert(b.get(0, 0)? == 14)
+    let refs = cpu.reference_log_softmax(a)?
+    assert(core.abs(refs.get(0, 0)? + 2.40760596444438) < 1e-10)
+    return .ok(())
+}
+
+@test func tape_safety_and_reuse() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var other = l.Tape.create()
+    let n = l.matrix_shape(2, 3)
+    let a = t.input(n, trainable: true)?
+    let foreign = other.input(n)?
+    if case .ok(_) = t.mul(a, foreign) {
+        return .err(.foreign_value)
+    }
+    if case .ok(_) = t.input(l.matrix_shape(Int.max_value, 2)) {
+        return .err(.shape)
+    }
+    let frozen = t.unary(l.op_detach, a)?
+    let scalar = t.sum(frozen)?
+    if case .ok(_) = t.backward(scalar) {
+        return .err(.missing_gradient)
+    }
+    var x = a
+    for _ in 0..<20 {
+        x = t.affine(x, 1, 1)?
+    }
+    let p = t.plan(core.read_span([x]))?
+    assert(p.slots.count() == 3 && p.calls.count() == 20)
+    var s = cpu.Cpu().prepare(p)?
+    s.upload(a, l.full(n, 3)?)?
+    s.run(.replay)?
+    let old = s.download(x)?
+    s.upload(a, l.full(n, 67)?)?
+    if case .ok(_) = s.download(x) {
+        return .err(.invalid_binding)
+    }
+    s.run(.replay)?
+    let new = s.download(x)?
+    assert(old.get(0, 0)? == 23 && new.get(0, 0)? == 87)
+    if case .ok(_) = s.download(frozen) {
+        return .err(.invalid_binding)
+    }
+    return .ok(())
+}
+
+@test func causal_blocks_and_broadcast_gradient() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(4, 4))?
+    let bias = t.input(l.matrix_shape(1, 4), trainable: true)?
+    let scores = t.add(x, bias)?
+    let pattern = t.causal(scores, sequence: 2)?
+    let slice = t.slice(pattern, start: 1, width: 1)?
+    let loss = t.sum(slice)?
+    let gradients = t.backward(loss)?
+    let db = gradients.get(bias)?
+    var s = cpu.Cpu().prepare(t.plan(core.read_span([pattern, db]))?)?
+    s.upload(x, l.full(x.size, 0)?)?
+    s.upload(bias, l.full(bias.size, 0)?)?
+    s.run(.replay)?
+    let probs = s.download(pattern)?
+    let gradient = s.download(db)?
+    assert(probs.get(0, 1)? == 0 && probs.get(2, 2)? == 1 && probs.get(3, 0)? == 0)
+    assert(gradient.get(0, 0)? == -0.25 && gradient.get(0, 1)? == 0.25)
+    assert(gradient.get(0, 2)? == 0 && gradient.get(0, 3)? == 0)
+    return .ok(())
+}
+
+@test func blocked_gemm_tail() -> Result<(), l.Error> {
+    var key = l.Key(state: 67)
+    let a = key.matrix(l.matrix_shape(35, 31), scale: 0.25)?
+    let b = key.matrix(l.matrix_shape(31, 67), scale: 0.25)?
+    let output = l.eager(cpu.Cpu(workers: 4), l.op_mm, a, rhs: .some(b))?
+    let serial = l.eager(cpu.Cpu(), l.op_mm, a, rhs: .some(b))?
+    for r in 0..<35 {
+        for col in 0..<67 {
+            assert(serial.get(r, col)? == output.get(r, col)?)
+            var expected: f64 = 0
+            for k in 0..<31 {
+                expected += f64(a.get(r, k)?) * f64(b.get(k, col)?)
+            }
+            assert(core.abs(f64(output.get(r, col)?) - expected) < 1e-6)
+        }
+    }
+    return .ok(())
+}
+
+@test func parallel_rows() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(130, 130), trainable: true)?
+    let z = t.unary(l.op_norm, x)?
+    let h = t.unary(l.op_gelu, z)?
+    let a = t.causal(h, sequence: 65)?
+    let tr = t.matrix_transpose(a)?
+    let loss = t.sum(t.mul(tr, tr)?)?
+    let dx = t.grad(loss, wrt: x)?
+    let outputs = [z, h, a, tr, dx]
+    let p = t.plan(core.read_span(outputs))?
+    var one = cpu.Cpu().prepare(p)?
+    var many = cpu.Cpu(workers: 3).prepare(p)?
+    var rng = l.Key(state: 67)
+    let input = rng.matrix(x.size, scale: 0.5)?
+    one.upload(x, input)?
+    many.upload(x, input)?
+    one.run(.replay)?
+    many.run(.replay)?
+    for item in outputs {
+        let first = one.download(item)?
+        let second = many.download(item)?
+        let u = first.dense()
+        let v = second.dense()
+        for i in 0..<u.count() {
+            assert(u[i] == v[i])
+        }
+    }
+    let mask = many.download(a)?
+    assert(mask.get(65, 65)? == 1 && mask.get(65, 64)? == 0)
+    return .ok(())
+}
+
+// Rounding the product before the addition would cancel it to zero.
+@test func product_rounds_once() -> Result<(), l.Error> {
+    let step: f32 = 1.0 / 8192.0
+    var a: [f32; 10] = [-1; 10]
+    var b: [f32; 54] = [1; 54]
+    for r in 0..<5 {
+        a[2 * r + 1] = 1 + step
+    }
+    for j in 0..<27 {
+        b[27 + j] = 1 - step
+    }
+    let x = l.Matrix.of(l.matrix_shape(5, 2), a)?
+    let w = l.Matrix.of(l.matrix_shape(2, 27), b)?
+    let y = l.eager(cpu.Cpu(), l.op_mm, x, rhs: .some(w))?
+    let expected = (1.0 + f64(step)) * (1.0 - f64(step)) - 1.0
+    for v in y.dense() {
+        assert(f64(v) == expected)
+    }
+    return .ok(())
+}
+
+@test func vector_activations() -> Result<(), l.Error> {
+    let values: [f32; 17] = [
+        -2.5,
+        -1,
+        0,
+        1.5,
+        -86,
+        -80,
+        -44,
+        -3,
+        -104,
+        -99,
+        -87,
+        0.25,
+        5,
+        1,
+        2,
+        3,
+        0.75
+    ]
+    let size = l.matrix_shape(1, 17)
+    var tape = l.Tape.create()
+    let x = tape.input(size, trainable: true)?
+    let activation = tape.unary(l.op_gelu, x)?
+    let seed = tape.input(size)?
+    let dx = tape.vjp(activation, seed: seed)?.get(x)?
+    let probabilities = tape.unary(l.op_softmax, x)?
+    let logs = tape.unary(l.op_log_probs, x)?
+    let grad = tape.vjp(logs, seed: seed)?.get(x)?
+    let outputs = [activation, dx, probabilities, logs, grad]
+    var s = cpu.Cpu().prepare(tape.plan(core.read_span(outputs))?)?
+    var key = l.Key(state: 31)
+    let g = key.matrix(size, scale: 0.5)?
+    let upstream = g.dense()
+    s.upload(x, l.Matrix.of(size, values)?)?
+    s.upload(seed, g)?
+    s.run(.replay)?
+    let y = s.download(activation)?.dense()
+    let dy = s.download(dx)?.dense()
+    let probs = s.download(probabilities)?.dense()
+    let log_probs = s.download(logs)?.dense()
+    let gradient = s.download(grad)?.dense()
+    var total: f64 = 0
+    var weight: f64 = 0
+    for j in 0..<size.cols {
+        total += math.exp(f64(values[j]))
+        weight += f64(upstream[j])
+    }
+    for j in 0..<size.cols {
+        let z = f64(values[j])
+        let p = math.exp(z) / total
+        assert(core.abs(f64(probs[j]) - p) < 1e-6)
+        assert(core.abs(f64(log_probs[j]) - (z - math.log(total))) < 1e-5)
+        assert(core.abs(f64(gradient[j]) - (f64(upstream[j]) - weight * p)) < 1e-6)
+        let expected = 0.5 * z * (
+            1.0 + math.tanh(core.sqrt(2.0 / 3.141592653589793) * (z + 0.044715 * z * z * z))
+        )
+        assert(core.abs(f64(y[j]) - expected) < 1e-6)
+        let input = core.read_span(values)
+        assert(y[j] == l.point(l.op_gelu, j, input, upstream.span(), 17, 17, 0, 1, 0))
+        assert(dy[j] == l.point(l.op_gelu_grad, j, input, upstream.span(), 17, 17, 0, 1, 0))
+    }
+    return .ok(())
+}
+
+@test func odd_row_sums() -> Result<(), l.Error> {
+    let size = l.matrix_shape(7, 11)
+    var key = l.Key(state: 15)
+    let x = key.matrix(size, scale: 0.25)?
+    var tape = l.Tape.create()
+    let input = tape.input(size)?
+    let sums = tape.sum_cols(input)?
+    var s = cpu.Cpu().prepare(tape.plan(core.read_span([sums]))?)?
+    s.upload(input, x)?
+    s.run(.replay)?
+    let y = s.download(sums)?
+    for r in 0..<size.rows {
+        var expected: f64 = 0
+        var ordered: f32 = 0
+        for j in 0..<size.cols {
+            let v = x.get(r, j)?
+            expected += f64(v)
+            ordered += v
+        }
+        assert(y.get(r, 0)? == ordered)
+        assert(core.abs(f64(ordered) - expected) < 1e-6)
+    }
+    return .ok(())
+}
+
+func weighted_probability(_ x: [f64; 7], _ weights: [f64; 7]) -> f64 {
+    var mean: f64 = 0
+    for v in x {
+        mean += v / 7
+    }
+    var variance: f64 = 0
+    for v in x {
+        variance += (v - mean) * (v - mean) / 7
+    }
+    let scale = core.sqrt(variance + 0.00001)
+    var numerator: f64 = 0
+    var denominator: f64 = 0
+    for j in 0..<7 {
+        let e = math.exp((x[j] - mean) / scale)
+        numerator += e * weights[j]
+        denominator += e
+    }
+    return numerator / denominator
+}
+
+@test func four_row_vjp() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let x = tape.input(l.matrix_shape(5, 7), trainable: true)?
+    let seed = tape.input(x.size)?
+    let norm = tape.unary(l.op_norm, x)?
+    let y = tape.unary(l.op_softmax, norm)?
+    let grads = tape.vjp(y, seed: seed)?
+    let dx = grads.get(x)?
+    var session = cpu.Cpu().prepare(tape.plan(core.read_span([y, dx]))?)?
+    var key = l.Key(state: 577)
+    let inputs = key.matrix(x.size, scale: 0.5)?
+    let weights = key.matrix(x.size, scale: 1)?
+    session.upload(x, inputs)?
+    session.upload(seed, weights)?
+    session.run(.replay)?
+    let probabilities = session.download(y)?
+    let gradient = session.download(dx)?
+    for i in 0..<5 {
+        var values: [f64; 7] = [0; 7]
+        var w: [f64; 7] = [0; 7]
+        var score: f64 = 0
+        for j in 0..<7 {
+            values[j] = f64(inputs.get(i, j)?)
+            w[j] = f64(weights.get(i, j)?)
+            score += f64(probabilities.get(i, j)?) * w[j]
+        }
+        assert(core.abs(score - weighted_probability(values, w)) < 1e-6)
+        for j in 0..<7 {
+            var plus = values
+            var minus = values
+            plus[j] += 1e-5
+            minus[j] -= 1e-5
+            let derivative = (weighted_probability(plus, w) - weighted_probability(minus, w)) / 2e-5
+            assert(core.abs(f64(gradient.get(i, j)?) - derivative) < 2e-5)
+        }
+    }
+    return .ok(())
+}

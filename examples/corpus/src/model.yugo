@@ -1,0 +1,510 @@
+import core
+import limba_runtime as runtime
+import io
+import text
+import system
+import limba as l
+import limba_data as data
+import limba_text as tokens
+import limba_io as codec
+import limba_hf as hf
+import limba_models as models
+import limba_nn as nn
+import limba_interp as inspect
+import limba_cpu as cpu
+
+struct ModelOptions {
+    var path: core.Array<u8>
+    var output: core.Array<u8>
+    var device: core.Array<u8>
+    var iterations: Int = 0
+    var count: Int = 16
+    var batch: Int = 0
+    var workers: Int = 1
+    var reference: Bool = false
+    var shard: Int = 1073741824
+    var repeat_count: Int = 1
+    var cache: Bool = true
+    var timings: Bool = false
+    var stream: Bool = false
+    var ignore_eos: Bool = false
+    var temperature: f32 = 0
+    var top_k: Int = 0
+    var top_p: f32 = 1
+    var seed: Int = 67
+    var generate: Bool = false
+    var adapter: core.Array<u8>
+    var config: Optional<models.LoRA> = .none
+
+    func report<F: ?Owned & core.Format>(_ line: F) {
+        if self.stream {
+            io.eprint_line(consume line)
+        } else {
+            io.print_line(consume line)
+        }
+    }
+
+    func plan(_ t: inout l.Tape, _ params: inout nn.Parameters, _ c: models.LlamaConfig)
+        -> Result<Optional<models.LoRAPlan>, l.Error> {
+        if let cfg = self.config {
+            return .ok(.some(cfg.plan(&t, &params, c)?))
+        }
+        return .ok(.none)
+    }
+
+    func load(
+        _ bundle: borrowing hf.Bundle,
+        _ base: borrowing nn.Parameters,
+        _ params: borrowing nn.Parameters
+    ) -> Result<Optional<hf.Adapter>, l.Error> uses system.Files {
+        if case .none = self.config {
+            return .ok(.none)
+        }
+        return self.load_adapter(hf.base_identity(bundle, base), params)
+    }
+
+    func load_adapter(_ id: u64, _ params: borrowing nn.Parameters) -> Result<Optional<hf.Adapter>,
+        l.Error> uses system.Files {
+        guard let cfg = self.config else {
+            return .ok(.none)
+        }
+        let adapter = runtime.Adapter(path: self.adapter, config: cfg)
+        return .ok(.some(adapter.read(id, params)?))
+    }
+}
+func new_directory(_ path: core.Array<u8>) -> Result<system.Directory, l.Error> uses system.Files {
+    let dest = data.Path.resolve(path.span())?
+    return data.child(dest.parent, dest.name.span(), create: true)
+}
+func probe<B: l.WeightBackend>(
+    _ backend: B,
+    _ opt: ModelOptions,
+    _ bundle: borrowing hf.Bundle,
+    _ requests: core.Array<core.Array<i32>>,
+    exporting: Bool
+) -> Result<(), l.Error> uses system.Clock, system.Files {
+    if opt.generate {
+        return generate(consume backend, opt, bundle, requests)
+    }
+    let ids = requests[0]
+    if ids.count() < 1 || ids.count() > bundle.config.context || opt.repeat_count < 1 {
+        return .err(.invalid_data)
+    }
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var hooks = inspect.Pass()
+    var factors = nn.Parameters.create(l.Key(state: 0))
+    let plan_adapter = opt.plan(&t, &factors, bundle.config)?
+    let start = now()?
+    let model = models.llama(
+        &t,
+        &p,
+        bundle,
+        bundle.config,
+        &hooks,
+        rows: ids.count(),
+        reference: opt.reference,
+        adapter: plan_adapter
+    )?
+    let adapter = opt.load(bundle, p, factors)?
+    let plan = model.plan(t)?
+    print("parameters \(p.count()) plan_bytes \(plan.bytes) calls \(plan.calls.count())")
+    var session = backend.prepare(plan)?
+    p.bind(&session)?
+    model.bind(&session, ids.span())?
+    print("prepare_ms \(elapsed(start,now()?))")
+    if exporting {
+        let dir = new_directory(opt.output)?
+        return bundle.export(dir, p, session, shard_bytes: opt.shard, adapter: adapter)
+    }
+    if let loaded = adapter {
+        factors.load_state(&session, loaded.weights)?
+    }
+    for step in 0..<opt.repeat_count {
+        let before = now()?
+        session.run(.replay)?
+        print("forward \(step) ms \(elapsed(before,now()?))")
+    }
+    let logits = session.download(model.logits)?
+    let id = tokens.greedy(logits, row: ids.count() - 1)?
+    print("next \(id)")
+    if opt.output.count() > 0 {
+        let path = data.Path.resolve(opt.output.span())?
+        var file = codec.create(path.parent, path.name)?
+        let values = logits.dense()
+        codec.write_f32(&file, values.span())?
+    }
+    return .ok(())
+}
+func model_command(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Entropy, system.Clock {
+    var opt = ModelOptions(
+        path: literal(""),
+        output: literal(""),
+        device: literal("cpu"),
+        adapter: literal("")
+    )
+    var prompts = core.buffer<core.Array<u8>>(capacity: 1)
+    let exporting = same(args[1], "export")
+    opt.generate = same(args[1], "generate")
+    var local = LocalSource(run: literal(""), corpus: literal(""), checkpoint: literal(""))
+    var format = literal("")
+    var seen = core.hash_set<core.Array<u8>>(capacity: 12)
+    var i = 2
+    while i < args.count() {
+        let k = args[i]
+        i += 1
+        if !same(k, "--prompt") && !seen.insert(k) {
+            return .err(.duplicate)
+        }
+        if same(k, "--best") {
+            local.best = true
+            continue
+        }
+        if same(k, "--stream") && same(args[1], "generate") {
+            opt.stream = true
+            continue
+        }
+        if same(k, "--timings") && same(args[1], "generate") {
+            opt.timings = true
+            continue
+        }
+        if same(k, "--no-cache") {
+            opt.cache = false
+            continue
+        }
+        if same(k, "--ignore-eos") {
+            opt.ignore_eos = true
+            continue
+        }
+        if same(k, "--reference") {
+            opt.reference = true
+            continue
+        }
+        if i >= args.count() {
+            return .err(.invalid_data)
+        }
+        let v = args[i]
+        i += 1
+        if v.count() == 0 && !same(k, "--prompt") {
+            return .err(.invalid_data)
+        }
+        if same(k, "--run-dir") {
+            local.run = v
+        } else if same(k, "--step") {
+            local.step = integer(v)?
+            if local.step == 0 {
+                return .err(.bounds)
+            }
+        } else if same(k, "--checkpoint") {
+            local.checkpoint = v
+        } else if same(k, "--data") {
+            local.corpus = v
+        } else if same(k, "--checkpoint-batch") {
+            local.batch = integer(v)?
+        } else if same(k, "--checkpoint-seed") {
+            local.seed = integer(v)?
+        } else if same(k, "--model") {
+            opt.path = v
+        } else if same(k, "--format") && exporting {
+            format = v
+        } else if same(k, "--adapter") {
+            if opt.adapter.count() > 0 || v.count() == 0 {
+                return .err(.invalid_data)
+            }
+            opt.adapter = v
+        } else if same(k, "--prompt") {
+            prompts.append(v)
+        } else if same(k, "--device") {
+            opt.device = v
+        } else if same(k, "--output") {
+            opt.output = v
+        } else if same(k, "--max-new-tokens") {
+            opt.count = integer(v)?
+        } else if same(k, "--batch") && same(args[1], "generate") {
+            opt.batch = integer(v)?
+            if opt.batch == 0 {
+                return .err(.invalid_data)
+            }
+        } else if same(k, "--top-k") {
+            opt.top_k = integer(v)?
+        } else if same(k, "--temperature") {
+            opt.temperature = f32(real(v)?)
+        } else if same(k, "--iterations") && (opt.generate || same(args[1], "logits")) {
+            opt.iterations = integer(v)?
+            if opt.iterations < 1 {
+                return .err(.invalid_data)
+            }
+        } else if same(k, "--seed") {
+            opt.seed = integer(v)?
+        } else if same(k, "--top-p") {
+            opt.top_p = f32(real(v)?)
+        } else if same(k, "--workers") {
+            opt.workers = integer(v)?
+        } else if same(k, "--shard-bytes") {
+            opt.shard = integer(v)?
+        } else if same(k, "--repeat") {
+            opt.repeat_count = integer(v)?
+        } else {
+            return .err(.invalid_data)
+        }
+    }
+    let managed = local.run.count() > 0
+    let file = local.checkpoint.count() > 0
+    if (managed && file) || ((managed || file) == (opt.path.count() > 0)) || (
+        file != (local.corpus.count() > 0)
+    ) || (local.step > 0 && local.best) || (!managed && (local.best || local.step > 0)) ||
+        (
+            !file && (
+                seen.contains(literal("--checkpoint-seed")) ||
+                    seen.contains(literal("--checkpoint-batch"))
+            )
+        ) {
+        io.eprint_line(
+            "Choose --model DIR, --run-dir DIR [--best | --step N], or --data DIR --checkpoint FILE."
+        )
+        return .err(.invalid_data)
+    }
+    if prompts.count() == 0 {
+        prompts.append(literal(""))
+    }
+    if opt.timings && (
+        prompts.count() != 1 || opt.batch > 0 || !opt.cache || !opt.ignore_eos || opt.stream
+    ) {
+        return .err(.invalid_data)
+    }
+    let local_options = (format.count() == 0 || same(format, "limba")) &&
+        !seen.contains(literal("--shard-bytes"))
+    if managed || file {
+        if (!exporting && !opt.generate) || !local_options {
+            return .err(.unsupported)
+        }
+        return local.run_local(
+            opt,
+            core.freeze(consume prompts),
+            .none,
+            seen.contains(literal("--device")),
+            seen.contains(literal("--workers"))
+        )
+    }
+    let loaded = runtime.load(opt.path.span(), iterations: opt.iterations)?
+    switch borrow loaded.source {
+        case .local(let src):
+            guard case .portable(let portable, _) = borrow *src else {
+                return .err(.invalid_binding)
+            }
+            if !local_options || exporting {
+                return .err(.unsupported)
+            }
+            if same(args[1], "inspect") {
+                if opt.adapter.count() > 0 || prompts.count() != 1 {
+                    return .err(.invalid_data)
+                }
+                print(
+                    "vocabulary \(loaded.config.vocabulary) context \(loaded.config.context) blocks \(loaded.config.blocks) effective_depth \(loaded.config.layers)"
+                )
+                for id in loaded.tokenizer.tokenize(prompts[0].span())? {
+                    print("token \(id)")
+                }
+                return .ok(())
+            }
+            if !opt.generate && !(same(args[1], "logits") && prompts.count() == 1) {
+                return .err(.unsupported)
+            }
+            return local.run_local(
+                opt,
+                core.freeze(consume prompts),
+                .some(*portable),
+                seen.contains(literal("--device")),
+                seen.contains(literal("--workers"))
+            )
+        case .external(let bundle):
+            if (opt.batch > 0 && !opt.cache) || (
+                format.count() > 0 && !same(format, "huggingface")
+            ) {
+                return .err(.invalid_data)
+            }
+            return imported_command(
+                opt,
+                *bundle,
+                core.freeze(consume prompts),
+                exporting,
+                same(args[1], "inspect")
+            )
+    }
+}
+
+func imported_command(
+    _ options: ModelOptions,
+    _ bundle: borrowing hf.Bundle,
+    _ prompts: core.Array<core.Array<u8>>,
+    _ exporting: Bool,
+    _ inspecting: Bool
+) -> Result<(), l.Error> uses system.Files, system.Clock {
+    var opt = options
+    if opt.adapter.count() > 0 {
+        if inspecting {
+            return .err(.unsupported)
+        }
+        let folder = data.directory(opt.adapter.span())?
+        opt.config = .some(hf.adapter_config(folder)?)
+    }
+    let tok = bundle.tokenizer
+    opt.report(
+        "tensors \(bundle.tensors.items.count()) vocabulary \(tok.vocabulary()) parameters \(bundle.parameters)"
+    )
+    if prompts.count() > 1 && !opt.generate {
+        return .err(.invalid_data)
+    }
+    var requests = core.buffer<core.Array<i32>>(capacity: prompts.count())
+    for prompt in prompts.span() {
+        var ids = tok.tokenize(prompt.span())?
+        if inspecting {
+            for id in ids {
+                print("token \(id)")
+            }
+            return .ok(())
+        }
+        if ids.count() == 0 {
+            ids = core.array_from<i32, 1>([i32(bundle.config.bos)])
+        }
+        requests.append(ids)
+    }
+    let batch = core.freeze(consume requests)
+    if same(opt.device, "cpu") {
+        return probe(cpu.Cpu(workers: opt.workers), opt, bundle, batch, exporting: exporting)
+    }
+    if let gpu = metal_backend(opt.device) {
+        return probe(gpu, opt, bundle, batch, exporting: exporting)
+    }
+    return .err(.unsupported)
+}
+
+func generate<B: l.WeightBackend>(
+    _ backend: B,
+    _ opt: ModelOptions,
+    _ bundle: borrowing hf.Bundle,
+    _ prompts: core.Array<core.Array<i32>>
+) -> Result<(), l.Error> uses system.Clock, system.Files {
+    var batch = prompts.count()
+    if opt.batch > 0 {
+        batch = core.min(opt.batch, batch)
+    }
+    var longest = 0
+    for ids in prompts {
+        longest = core.max(longest, ids.count())
+    }
+    if opt.count < 1 || opt.count > bundle.config.context - longest || opt.repeat_count < 1 ||
+        batch < 1 || longest + opt.count > 16777216 / batch {
+        return .err(.invalid_data)
+    }
+    let capacity = longest + opt.count
+    let rows = if opt.cache { longest } else { capacity }
+    let prompt = runtime.ImportedPlan.create(
+        bundle,
+        bundle.config,
+        rows: rows,
+        batch: batch,
+        retain_kv: opt.cache,
+        dynamic_last: !opt.cache || batch > 1 ||
+            opt.batch > 0,
+        reference: opt.reference,
+        adapter: opt.config
+    )?
+    let pre = prompt.model
+    let adapter = opt.load(bundle, prompt.params, prompt.factors)?
+    let weights = nn.FrozenWeights<B>.create(consume backend, prompt.params)?
+    var source = weights.prepare(prompt.plan)?
+    if let loaded = adapter {
+        prompt.factors.load_state(&source, loaded.weights)?
+    }
+    let sampling = models.Sampling(
+        temperature: opt.temperature,
+        top_k: opt.top_k,
+        top_p: opt.top_p
+    )
+    if batch > 1 || opt.batch > 0 {
+        opt.report("batch \(batch) prompt_rows \(longest)")
+    }
+    if opt.cache {
+        if opt.reference {
+            return .err(.unsupported)
+        }
+        let step = runtime.ImportedPlan.create(
+            weights.state,
+            bundle.config,
+            rows: 1,
+            batch: batch,
+            capacity: capacity,
+            adapter: opt.config
+        )?
+        let plan = step.plan
+        var engine = weights.prepare_for(plan, step.params)?
+        opt.report("shared_weight_bytes \(prompt.params.count()*4)")
+        if let loaded = adapter {
+            step.factors.load_state(&engine, loaded.weights)?
+        }
+        var decoder = models.GenerationSession<B.Engine>.create(step.model, consume engine)?
+        opt.report(
+            "cache_bytes \(batch*capacity*bundle.config.layers*bundle.config.kv()*8) decode_plan_bytes \(plan.bytes)"
+        )
+        if opt.batch > 0 {
+            return continuous(consume decoder, pre, &source, prompts, sampling, opt, bundle)
+        }
+        var results = Completions.create(prompts, rows, opt)
+        for rep in 0..<opt.repeat_count {
+            results.reset(prompts, opt.seed)
+            let before = now()?
+            var scores = decoder.prefill_batch(
+                pre,
+                &source,
+                results.input.span(),
+                lengths: results.lengths.span()
+            )?
+            if !opt.timings {
+                opt.report("prefill \(rep) ms \(elapsed(before,now()?))")
+            }
+            var first: f64 = 0
+            for i in 0..<opt.count {
+                let more = results.sample(scores, sampling, opt, bundle, rep)?
+                if opt.timings && i == 0 {
+                    first = elapsed(before, now()?)
+                }
+                if !more {
+                    break
+                }
+                let start = now()?
+                scores = decoder.step_batch(results.next.span())?
+                if !opt.timings {
+                    opt.report("decode \(i) ms \(elapsed(start,now()?))")
+                }
+            }
+            if opt.timings {
+                opt.report(
+                    "{\"event\":\"generation\",\"first_ms\":\(first),\"ms\":\(elapsed(before,now()?)),\"tokens\":\(opt.count)}"
+                )
+            }
+        }
+        return results.output.publish(opt, .imported(bundle.tokenizer))
+    }
+    var results = Completions.create(prompts, rows, opt)
+    for rep in 0..<opt.repeat_count {
+        results.reset(prompts, opt.seed)
+        for i in 0..<opt.count {
+            let start = now()?
+            pre.bind_prompts(&source, results.input.span(), lengths: results.lengths.span())?
+            source.run(.replay)?
+            let scores = source.download(pre.logits)?
+            let ms = elapsed(start, now()?)
+            if i == 0 {
+                opt.report("prefill \(rep) ms \(ms)")
+            } else {
+                opt.report("decode \(i-1) ms \(ms)")
+            }
+            if !results.sample(scores, sampling, opt, bundle, rep)? {
+                break
+            }
+        }
+    }
+    return results.output.publish(opt, .imported(bundle.tokenizer))
+}

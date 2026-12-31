@@ -1,0 +1,80 @@
+import core
+import system
+import limba as l
+import limba_interp as inspect
+
+extension SweepGraph {
+    func discover<S: l.Session>(
+        _ forward: inout S,
+        _ reverse: inout S,
+        _ attribution: inspect.AttributionPlan,
+        _ pair: PromptPair,
+        _ job: Study,
+        _ file: inout system.File,
+        _ group: inout GroupStats
+    ) -> Result<(), l.Error> uses system.Clock {
+        for rep in 0..<job.model.repeat_count {
+            let start = now()?
+            let (clean, cache) = self.capture(&forward, pair)?
+            let captured = now()?
+            self.model.bind(&reverse, pair.corrupt.span())?
+            let ranking = attribution.rank(
+                &reverse,
+                source: cache,
+                positive: pair.positive,
+                negative: pair.negative
+            )?
+            let chosen = ranking.top(job.top_k)?
+            let ranked = now()?
+            self.model.bind(&forward, pair.corrupt.span())?
+            let exact = self.patch.sweep(
+                &forward,
+                logits: self.model.logits,
+                source: cache,
+                clean: clean,
+                positive: pair.positive,
+                negative: pair.negative,
+                shortlist: .some(chosen)
+            )?
+            let finish = now()?
+            if ranking.corrupt != exact[0].corrupt {
+                return .err(.invalid_binding)
+            }
+            let ms = elapsed(start, finish)
+            let gradient = elapsed(captured, ranked)
+            let sweep = elapsed(ranked, finish)
+            print(
+                "pair \(pair.index) repeat \(rep) capture_ms \(elapsed(start,captured)) candidates \(ranking.candidates.count()) rank_ms \(gradient) interventions \(exact.count()) sweep_ms \(sweep) total_ms \(ms)"
+            )
+            if rep + 1 == job.model.repeat_count {
+                group.rank_ms += gradient
+                group.record(pair, exact, &file, ms, sweep, ranking: .some(ranking))?
+            }
+        }
+        return .ok(())
+    }
+}
+
+struct VerifiedScore {
+    let index: Int
+    let magnitude: f64
+}
+
+func verified_ranks(_ results: core.Array<inspect.PatchResult>) -> core.Array<Int> {
+    var order = core.buffer<VerifiedScore>(capacity: results.count())
+    for i in 0..<results.count() {
+        order.append(VerifiedScore(index: i, magnitude: core.abs(results[i].delta())))
+    }
+    var before = { [] (a: borrowing VerifiedScore, b: borrowing VerifiedScore) -> Bool in
+        if a.magnitude == b.magnitude {
+            return a.index < b.index
+        }
+        return a.magnitude > b.magnitude
+    }
+    core.sort(order.mutable_span(), &before)
+    var ranks = core.buffer_repeating(0, count: results.count())
+    for i in 0..<order.count() {
+        ranks[order[i].index] = i + 1
+    }
+    return core.freeze(consume ranks)
+}

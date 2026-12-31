@@ -1,0 +1,16 @@
+The capital of France is
+The capital of Canada is
+The capital of Italy is
+The capital of Germany is
+The capital of Spain is
+The capital of China is
+The capital of India is
+The capital of Mexico is
+The language of France is
+The language of Germany is
+The currency of Canada is
+The currency of China is
+The country of Spain has its capital in
+The country of Italy has its capital in
+The country of France has its capital in
+The country of Canada has its capital in

@@ -1,0 +1,53 @@
+import core
+import limba as l
+import limba_metal as backend
+
+@test func ordered_indexed_embedding_gradient() -> Result<(), l.Error> {
+    let n = 129
+    let width = 65
+    for rows in [64, 137] {
+        var t = l.Tape.create()
+        let w = t.input(l.matrix_shape(rows, width), trainable: true)?
+        let ids = t.input(l.matrix_shape(1, n), dtype: .int32)?
+        let y = t.lookup(w, ids)?
+        let seed = t.input(y.size)?
+        let grad = t.vjp(y, seed: seed)?
+        let dw = grad.get(w)?
+        let plan = t.plan(core.read_span([dw]))?
+        var session = backend.Metal().prepare(plan)?
+        assert(session.storage().workspace_bytes == plan.metadata.count() * 8 + n * 4)
+        var values = core.buffer<f32>(capacity: n * width)
+        for i in 0..<(n * width) {
+            values.append(f32(i % 19 - 9) * 0.125)
+        }
+        values[0] = 16777216
+        values[width] = 1
+        values[2 * width] = -16777216
+        let dy = l.Matrix.from(seed.size, consume values)?
+        session.upload(seed, dy)?
+        for pass in 0..<3 {
+            var indices = core.buffer<i32>(capacity: n)
+            var expected = core.buffer_zeroed<f32>(count: rows * width)
+            let data = dy.dense()
+            for i in 0..<n {
+                let row = if pass == 0 {
+                    i % rows
+                } else if pass == 1 { rows - 1 } else { (i * 11) % 23 - 1 }
+                let id = if pass == 2 && i == n - 1 { rows } else { row }
+                indices.append(i32(id))
+                if id >= 0 && id < rows {
+                    for j in 0..<width {
+                        expected[id * width + j] += data[i * width + j]
+                    }
+                }
+            }
+            session.upload_indices(ids, l.Indices.from(ids.size, consume indices)?)?
+            session.run(if pass == 0 { .eager } else { .replay })?
+            let result = session.download(dw)?.dense()
+            for i in 0..<expected.count() {
+                assert(result[i] == expected[i])
+            }
+        }
+    }
+    return .ok(())
+}

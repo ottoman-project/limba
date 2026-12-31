@@ -1,0 +1,273 @@
+import core
+import system
+import io
+
+public struct Allocation {
+    public let bytes: Int
+    public let shared: Bool = false
+    public let persistent: Bool
+    public let assignments: Int
+}
+
+public struct MemoryProfile {
+    public let slots: core.Array<Allocation>
+    public let logical_bytes: Int
+    public let eliminated_bytes: Int
+    public let folded_values: Int
+    public let plan_bytes: Int
+    public let shared_bytes: Int = 0
+    public let workspace_bytes: Int
+    public let persistent_bytes: Int
+    public let reused: Int
+    public let peak_live_bytes: Int
+    public let live_bytes: core.Array<Int>
+    public func reserved_bytes() -> Int {
+        return self.plan_bytes + self.workspace_bytes
+    }
+}
+
+extension Plan {
+    func memory_profile(_ count: Int, _ workspace: Int) -> MemoryProfile {
+        let n = self.slots.count()
+        var keep = core.buffer_repeating(false, count: n)
+        var live = core.buffer_repeating(false, count: n)
+        var writers = core.buffer_repeating(0, count: n)
+        for x in self.inputs {
+            let slot = self.storage[x.id]
+            keep[slot] = true
+            live[slot] = true
+            writers[slot] = 1
+        }
+        for i in 0..<self.calls.count() {
+            let d = self.calls[i]
+            if d.out < 0 {
+                continue
+            }
+            writers[d.out] += 1
+            if d.retained || d.op == op_cache {
+                keep[d.out] = true
+                if i < count || d.op == op_cache {
+                    live[d.out] = true
+                }
+            }
+        }
+        var allocations = core.buffer<Allocation>(capacity: n)
+        var pinned = 0
+        var bytes = 0
+        for slot in 0..<n {
+            let size = self.slots[slot].count() * self.types[slot].bytes()
+            allocations.append(
+                Allocation(
+                    bytes: size,
+                    shared: self.weight_index(slot) >=
+                        0,
+                    persistent: keep[slot],
+                    assignments: writers[slot]
+                )
+            )
+            if keep[slot] {
+                pinned += size
+            }
+            if live[slot] {
+                bytes += size
+            }
+        }
+        var peak = bytes
+        var usage = core.buffer_repeating(0, count: count)
+        var i = count
+        while i > 0 {
+            i -= 1
+            let d = self.calls[i]
+            if d.out < 0 {
+                usage[i] = if i + 1 < count { usage[i + 1] } else { bytes }
+                continue
+            }
+            // A fused update needs all three outputs live at once, even though a
+            // prefix can stop at either moment.
+            if self.fused_updates_ && i >= 2 && d.op == op_adam_weight &&
+                can_fuse_adam(self.calls[i - 2], self.calls[i - 1], d) {
+                let m = self.calls[i - 2]
+                let v = self.calls[i - 1]
+                for slot in [m.a, m.b, m.c, v.a, d.a, d.d, m.out, v.out, d.out] {
+                    if !live[slot] {
+                        live[slot] = true
+                        bytes += allocations[slot].bytes
+                    }
+                }
+                peak = core.max(peak, bytes)
+                for j in i - 2..<i + 1 {
+                    usage[j] = bytes
+                }
+                for slot in [m.out, v.out, d.out] {
+                    if slot != m.b {
+                        live[slot] = false
+                        bytes -= allocations[slot].bytes
+                    }
+                }
+                i -= 2
+                continue
+            }
+            for slot in [d.out, d.a, d.b, d.c, d.d, d.seed] {
+                if slot >= 0 && !live[slot] {
+                    live[slot] = true
+                    bytes += allocations[slot].bytes
+                }
+            }
+            peak = core.max(peak, bytes)
+            usage[i] = bytes
+            if d.op != op_cache {
+                live[d.out] = false
+                bytes -= allocations[d.out].bytes
+            }
+        }
+        return MemoryProfile(
+            slots: core.freeze(consume allocations),
+            logical_bytes: self.logical_bytes,
+            eliminated_bytes: self.logical_bytes -
+                self.bytes,
+            folded_values: self.folded_values,
+            plan_bytes: self.bytes,
+            shared_bytes: self.shared_bytes(),
+            workspace_bytes: workspace,
+            persistent_bytes: pinned,
+            reused: self.inputs.count() + self.calls.count() - self.folded_values -
+                n,
+            peak_live_bytes: peak,
+            live_bytes: core.freeze(consume usage)
+        )
+    }
+}
+
+public struct Sample {
+    public let index: Int
+    public let op: Int
+    public let kernel: StaticString
+    public let folded: Int
+    public let slot: Int
+    public let rows: Int
+    public let cols: Int
+    public let inner: Int
+    public let start_us: f64
+    public let host_us: f64
+    public let device_us: Optional<f64> = .none
+}
+public struct Profile {
+    public let backend: StaticString
+    public let mode: Mode
+    public let start: system.Time
+    public let host_us: f64
+    public let calls: Int
+    public let dispatches: Int
+    public let samples: core.Array<Sample>
+    public let memory: MemoryProfile
+    public func device_us() -> Optional<f64> {
+        if self.samples.count() == 0 {
+            return .none
+        }
+        var total: f64 = 0
+        for s in self.samples {
+            guard let us = s.device_us else {
+                return .none
+            }
+            total += us
+        }
+        return .some(total)
+    }
+}
+
+public func profile_clock() -> Result<system.Time, Error> uses system.Clock {
+    guard case .ok(let time) = system.Clock.monotonic() else {
+        return .err(.device)
+    }
+    return .ok(time)
+}
+func micros(_ a: system.Time, _ b: system.Time) -> f64 {
+    return f64(b.seconds - a.seconds) * 1000000.0 + f64(b.nanoseconds - a.nanoseconds) / 1000.0
+}
+
+public struct ProfileLayout {
+    public let plan: Plan
+    public let backend: StaticString
+    public let dispatches: Int
+    public let workspace_bytes: Int = 0
+}
+
+public struct Recorder {
+    let start: system.Time
+    var samples: core.Buffer<Sample>
+    public static func begin(capacity: Int) -> Result<Recorder, Error> uses system.Clock {
+        let samples = core.buffer<Sample>(capacity: capacity)
+        return .ok(Recorder(start: profile_clock()?, samples: consume samples))
+    }
+    public mutating func record(
+        _ d: Dispatch,
+        index: Int,
+        kernel: StaticString,
+        folded: Int,
+            from before: system.Time,
+        to after: system.Time,
+        device_us: Optional<f64> = .none
+    ) {
+        self.samples.append(
+            Sample(
+                index: index,
+                op: d.op,
+                kernel: kernel,
+                folded: folded,
+                slot: d.out,
+                rows: d.size.rows,
+                cols: d.size.cols,
+                inner: if d.op == op_mm || d.op ==
+                    op_bmm { d.source.cols } else { 0 },
+                start_us: micros(self.start, before),
+                host_us: micros(before, after),
+                device_us: device_us
+            )
+        )
+    }
+    public mutating func batch(
+        _ name: StaticString,
+            from before: system.Time,
+        to after: system.Time,
+        device_us: Optional<f64> = .none
+    ) {
+        self.samples.append(
+            Sample(
+                index: -1,
+                op: -1,
+                kernel: name,
+                folded: 0,
+                slot: -1,
+                rows: 0,
+                cols: 0,
+                inner: 0,
+                start_us: micros(self.start, before),
+                host_us: micros(before, after),
+                device_us: device_us
+            )
+        )
+    }
+
+    public mutating func finish(
+        _ plan: Plan,
+        _ backend: StaticString,
+        _ mode: Mode,
+        calls: Int,
+        dispatches: Int,
+        workspace: Int,
+        end: system.Time
+    ) -> Profile {
+        return Profile(
+            backend: backend,
+            mode: mode,
+            start: self.start,
+            host_us: micros(self.start, end),
+            calls: calls,
+            dispatches: dispatches,
+            samples: core.freeze(
+                core.replace(&self.samples, core.buffer<Sample>(capacity: 0))
+            ),
+            memory: plan.memory_profile(calls, workspace)
+        )
+    }
+}

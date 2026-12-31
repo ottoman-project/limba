@@ -1,0 +1,169 @@
+import core
+import system
+import limba as l
+import limba_interp as inspect
+import limba_io as codec
+import limba_sae as sae
+
+func feature_manifest(
+    _ dest: borrowing system.Directory,
+    _ job: SaeOptions,
+    _ origin: Origin,
+    _ hash: core.Array<u8>,
+    _ cases: core.Array<FeaturePair>,
+    _ k: Int
+) -> Result<(), l.Error> {
+    var out = origin.header()?
+    codec.append(&out, ",\"weights\":")
+    codec.quote(&out, hash)?
+    codec.append(&out, ",\"backend\":")
+    codec.quote(&out, job.model.device)?
+    append_json(
+        &out,
+        ",\"top_k\":\(k),\"repeat\":\(job.model.repeat_count),\"method\":\"coefficient_transfer\",\"metric\":\"positive_minus_negative\",\"pairs\":["
+    )?
+    for item in cases {
+        let p = item.pair
+        if p.index > 0 {
+            out.append(44)
+        }
+        codec.append(&out, "{\"split\":\"")
+        codec.append(&out, item.name())
+        append_json(
+            &out,
+            "\",\"index\":\(p.index),\"line\":\(p.line),\"position\":\(item.position),\"positive\":\(p.positive),\"negative\":\(p.negative),\"clean_text\":"
+        )?
+        codec.quote(&out, item.input.clean)?
+        codec.append(&out, ",\"corrupt_text\":")
+        codec.quote(&out, item.input.corrupt)?
+        codec.append(&out, ",\"clean\":")
+        token_list(&out, p.clean)
+        codec.append(&out, ",\"corrupt\":")
+        token_list(&out, p.corrupt)
+        out.append(125)
+    }
+    codec.append(&out, "]}\n")
+    return codec.save(dest, "manifest.json", core.freeze(consume out))
+}
+
+func feature_result(
+    _ file: inout system.File,
+    _ item: FeaturePair,
+    _ feature: Int,
+    _ a: f32,
+    _ b: f32,
+    _ r: inspect.PatchResult,
+    _ whole: f64
+) -> Result<(), l.Error> {
+    var out = core.buffer<u8>(capacity: 512)
+    codec.append(&out, "{\"split\":\"")
+    codec.append(&out, item.name())
+    append_json(
+        &out,
+        "\",\"index\":\(item.pair.index),\"position\":\(item.position),\"feature\":\(feature),\"clean_activation\":\(a),\"corrupt_activation\":\(b),\"clean\":\(r.clean),\"corrupt\":\(r.corrupt),\"patched\":\(r.patched),\"delta\":\(r.delta()),\"full_delta\":\(whole-r.corrupt),\"recovery\":"
+    )?
+    if let ratio = r.recovery() {
+        append_json(&out, ratio)?
+    } else {
+        codec.append(&out, "null")
+    }
+    codec.append(&out, "}\n")
+    return codec.write(&file, out.span())
+}
+
+func feature_peak(_ out: inout core.Buffer<u8>, _ peak: sae.ActivationPeak, _ n: Int) -> Result<(),
+    l.Error> {
+    append_json(&out, "{\"fires\":\(peak.fires),\"mean\":\(peak.sum/f64(n)),\"peak\":")?
+    if peak.index < 0 {
+        codec.append(&out, "null")
+    } else {
+        append_json(&out, "{\"index\":\(peak.index),\"activation\":\(peak.activation)}")?
+    }
+    out.append(125)
+    return .ok(())
+}
+
+func feature_means(_ out: inout core.Buffer<u8>, _ effects: sae.FeatureEffects) -> Result<(),
+    l.Error> {
+    if effects.count == 0 {
+        codec.append(&out, "null")
+        return .ok(())
+    }
+    let n = f64(effects.count)
+    append_json(
+        &out,
+        "{\"pairs\":\(effects.count),\"mean_abs_gap\":\(effects.gap/n),\"mean_delta\":\(effects.delta/n),\"mean_abs_delta\":\(effects.magnitude()),\"positive\":\(effects.positive),\"negative\":\(effects.negative),\"valid_recoveries\":\(effects.valid),\"mean_recovery\":"
+    )?
+    if effects.valid > 0 {
+        append_json(&out, effects.recovery / f64(effects.valid))?
+    } else {
+        codec.append(&out, "null")
+    }
+    out.append(125)
+    return .ok(())
+}
+
+extension FeatureStudy {
+    func write_selection(_ dest: borrowing system.Directory) -> Result<(), l.Error> {
+        var file = codec.create(dest, literal("selection.jsonl"))?
+        for i in 0..<self.order.count() {
+            let score = self.order[i]
+            let c = self.search.contrast(score.feature)?
+            var line = core.buffer<u8>(capacity: 384)
+            append_json(
+                &line,
+                "{\"rank\":\(i+1),\"feature\":\(score.feature),\"mean_abs_gap\":\(score.score),\"clean\":"
+            )?
+            feature_peak(&line, c.clean, self.search.pairs)?
+            codec.append(&line, ",\"corrupt\":")
+            feature_peak(&line, c.corrupt, self.search.pairs)?
+            codec.append(&line, "}\n")
+            codec.write(&file, line.span())?
+        }
+        return .ok(())
+    }
+
+    func write_summary(_ dest: borrowing system.Directory) -> Result<(), l.Error> {
+        var candidates = core.buffer<sae.FeatureScore>(capacity: self.k)
+        var ranks = core.buffer_repeating(0, count: self.order.count())
+        for i in 0..<self.k {
+            let j = self.order[i].feature
+            ranks[j] = i + 1
+            candidates.append(
+                sae.FeatureScore(feature: j, score: self.evaluation[j].magnitude())
+            )
+        }
+        let order = sae.ranked(consume candidates)
+        let first = order[0].feature
+        print(
+            "selected \(self.k) of \(self.order.count()) strongest feature \(first) mean_abs_delta \(order[0].score)"
+        )
+        var out = core.buffer<u8>(capacity: 1024)
+        append_json(
+            &out,
+            "{\"selection_pairs\":\(self.search.pairs),\"eval_pairs\":\(self.evaluation[first].count),\"control_pairs\":\(self.controls[first].count),\"identity_verified\":true,\"ranking\":["
+        )?
+        for i in 0..<self.k {
+            if i > 0 {
+                out.append(44)
+            }
+            let j = order[i].feature
+            append_json(
+                &out,
+                "{\"rank\":\(i+1),\"feature\":\(j),\"selection_rank\":\(ranks[j]),\"eval\":"
+            )?
+            feature_means(&out, self.evaluation[j])?
+            codec.append(&out, ",\"controls\":")
+            feature_means(&out, self.controls[j])?
+            codec.append(&out, ",\"specificity\":")
+            if let diff = self.evaluation[j].specificity(self.controls[j]) {
+                append_json(&out, diff)?
+            } else {
+                codec.append(&out, "null")
+            }
+            out.append(125)
+        }
+        codec.append(&out, "]}\n")
+        return codec.save(dest, "summary.json", core.freeze(consume out))
+    }
+}

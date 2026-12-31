@@ -1,0 +1,215 @@
+import core
+import io
+import system
+import limba as l
+import limba_cpu as cpu
+import limba_nn as nn
+import limba_train as train
+import limba_models as models
+import limba_text as tokens
+import limba_interp as inspect
+import limba_sae as sae
+
+struct FullBatch: train.TrainTask {
+    let rows: Int
+    mutating func next(key: inout u64) -> Result<train.BatchInfo, l.Error> {
+        return .ok(train.BatchInfo(examples: self.rows, weight: self.rows, end_epoch: true))
+    }
+    func bind<S: l.Session>(_ session: inout S) -> Result<(), l.Error> {
+        return .ok(())
+    }
+}
+
+typealias Perceptron = nn.Sequential<nn.Sequential<nn.Linear, nn.Activation>, nn.Linear>
+
+@test func xor_mlp() -> Result<(), l.Error> {
+    var registry = nn.Registry.create(seed: 67)
+    let first_layer = nn.Linear.create(
+        &registry,
+        nn.Path.layer(0),
+        2,
+        12,
+        initializer: .uniform(core.sqrt(f32(1.5)))
+    )?
+    let last_layer = nn.Linear.create(
+        &registry,
+        nn.Path.layer(1),
+        12,
+        1,
+        initializer: .uniform(0.5),
+        layer: 1
+    )?
+    let hidden = nn.Sequential<nn.Linear, nn.Activation>(first: first_layer, second: .gelu)
+    let layers = nn.Sequential<nn.Sequential<nn.Linear, nn.Activation>,
+        nn.Linear>(first: hidden, second: last_layer)
+    let network = nn.Applied<Perceptron>(module: layers, shape: l.matrix_shape(4, 2))
+    let spec = nn.MeanSquaredError<Perceptron>(network: network)
+    let data = nn.RegressionBatch(
+        inputs: l.Matrix.of(network.shape, [0, 0, 0, 1, 1, 0, 1, 1])?,
+        targets: l.Matrix.of(l.matrix_shape(4, 1), [0, 1, 1, 0])?
+    )
+    let settings = train.TrainConfig(
+        limit: 100,
+        schedule: train.Schedule(peak: 0.04),
+        optimizer: train.AdamWConfig()
+    )
+    var run = train.prepare(
+        nn.build(spec, registry, mode: .training)?,
+        cpu.Cpu(),
+        config: settings,
+        identity: 100
+    )?
+    var batches = FullBatch(rows: 4)
+    run.definition.model.feed(&run.session, data)?
+    let first = run.step(&batches)?.loss
+    let last = run.fit(&batches)?.loss
+    let predictions = nn.predict(
+        network,
+        registry,
+        cpu.Cpu(),
+        data.inputs,
+        state: .some(run.snapshot()?)
+    )?
+    assert(predictions.get(1, 0)? > 0.9 && predictions.get(3, 0)? < 0.1)
+    print("XOR MSE \(first) -> \(last)")
+    assert(last < 0.001)
+    return .ok(())
+}
+
+func sparse_features(_ data: l.Matrix) -> Result<l.Matrix, l.Error> uses system.Clock {
+    let registry = nn.Registry.create(seed: 67)
+    let spec = sae.Dictionary(shape: data.size, features: 32, penalty: 0.001)
+    let settings = train.TrainConfig(
+        limit: 80,
+        schedule: train.Schedule(peak: 0.015),
+        optimizer: train.AdamWConfig()
+    )
+    var run = train.prepare(
+        nn.build(spec, registry, mode: .training)?,
+        cpu.Cpu(),
+        config: settings,
+        identity: 80
+    )?
+    var batches = FullBatch(rows: data.size.rows)
+    run.definition.model.feed(&run.session, data)?
+    let first = run.step(&batches)?.loss
+    let last = run.fit(&batches)?.loss
+    let encoded = nn.predict(spec, registry, cpu.Cpu(), data, state: .some(run.snapshot()?))?
+    let z = encoded.features
+    let dictionary = encoded.directions
+    let mse = encoded.error
+    let stats = sae.statistics(z)
+    print(
+        "SAE objective \(first) -> \(last), reconstruction MSE \(mse.get(0, 0)?), active \(stats.active_per_row), dead \(stats.dead)"
+    )
+    assert(last < first && stats.active_per_row > 0 && stats.active_per_row < 32)
+    var best = 0
+    for i in 1..<stats.fires.count() {
+        if stats.fires[i] > stats.fires[best] {
+            best = i
+        }
+    }
+    return sae.intervene(data, z, dictionary, feature: best, scale: 0)
+}
+
+func max_change(_ a: l.Matrix, _ b: l.Matrix) -> f32 {
+    let x = a.dense()
+    let y = b.dense()
+    var change: f32 = 0
+    for i in 0..<x.count() {
+        change = core.maximum(change, core.abs(x[i] - y[i]))
+    }
+    return change
+}
+
+@test func language_and_features() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    let site = inspect.Site(layer: 0, kind: .mlp)
+    var hook = inspect.Selection(target: site, limit: 4096)
+    let c = models.small()
+    var registry = nn.Registry.create(seed: 67)
+    let spec = models.LocalTransformer.create(&registry, c)?
+    var graph = nn.Graph.create(registry)?
+    let model = spec.observed(&graph, &hook)?
+    graph.detach(&t, &p)
+    let labels = t.input(model.input.size, dtype: .int32)?
+    let document = core.array_from<u8, 9>([97, 98, 99, 100, 97, 98, 99, 100, 97])
+    let sample = tokens.collate(
+        core.read_span([document]),
+        sequence: c.sequence,
+        vocabulary: c.vocabulary
+    )?
+    let loss = nn.cross_entropy(&t, model.logits, labels, tokens: sample.valid)?
+    let update = train.adamw(&t, p, loss, rate: 0.01)?
+    var fit = cpu.Cpu().prepare(update.plan)?
+    update.initialize(&fit, p)?
+    model.bind(&fit, sample)?
+    fit.upload_indices(labels, sample.targets)?
+    let first = update.step(&fit, 1)?
+    var last = first
+    for i in 2..<61 {
+        last = update.step(&fit, i)?
+    }
+    let capture = hook.output()?
+    var inference = cpu.Cpu().prepare(t.plan(core.read_span([model.logits, capture]))?)?
+    for item in p.items() {
+        inference.upload(item.value, fit.download(item.value)?)?
+    }
+    model.bind(&inference, sample)?
+    inference.run(.replay)?
+    let activations = inference.download(capture)?
+    let clean = inference.download(model.logits)?
+    let generated = model.generate(&inference, prefix: core.string_bytes("a"), count: 7)?
+    print("Decoder loss \(first) -> \(last), generated bytes \(generated)")
+    assert(last < 0.2 && generated.count() == 8)
+    for i in 0..<generated.count() {
+        assert(generated[i] == document[i])
+    }
+    let modified = sparse_features(activations)?
+    var patched_tape = l.Tape.create()
+    var copied = nn.Parameters.create(l.Key(state: 67))
+    var intervention = inspect.Selection(target: site, limit: 4096, action: .replace)
+    let altered = models.decoder(&patched_tape, &copied, c, &intervention)?
+    var patched = cpu.Cpu().prepare(patched_tape.plan(core.read_span([altered.logits]))?)?
+    for i in 0..<p.items().count {
+        patched.upload(copied.items()[i].value, fit.download(p.items()[i].value)?)?
+    }
+    altered.bind(&patched, sample)?
+    guard let mask = intervention.mask else {
+        return .err(.invalid_binding)
+    }
+    guard let patch = intervention.patch else {
+        return .err(.invalid_binding)
+    }
+    patched.upload_mask(
+        mask,
+        l.Mask.from(mask.size, core.buffer_repeating(true, count: mask.size.count()))?
+    )?
+    patched.upload(patch, activations)?
+    patched.run(.replay)?
+    assert(max_change(clean, patched.download(altered.logits)?) == 0)
+    patched.upload(patch, modified)?
+    patched.run(.replay)?
+    let delta = max_change(clean, patched.download(altered.logits)?)
+    print("Maximum logit change after SAE feature ablation \(delta)")
+    assert(delta > 0)
+    return .ok(())
+}
+
+func showcase() -> Result<(), l.Error> {
+    xor_mlp()?
+    language_and_features()?
+    bandit()?
+    preferences()?
+    return .ok(())
+}
+func main() -> Int {
+    switch showcase() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            print(error)
+            return 1
+    }
+}

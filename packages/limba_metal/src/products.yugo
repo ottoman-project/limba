@@ -1,0 +1,331 @@
+import gpu
+import tile
+import limba as l
+
+func row_product(_ d: l.Dispatch) -> Bool {
+    return d.size.rows <= 8 && d.size.cols >= 64 && d.source.cols >= 64 && d.size.cols % 32 == 0 &&
+        d.source.cols % 32 == 0
+}
+
+// Padding the input to eight rows avoids edge checks on both operands for every
+// reduction tile.
+func row_panel(_ d: l.Dispatch) -> Int {
+    if d.op == l.op_mm && d.size.rows < 8 && row_product(d) {
+        return 8 * d.source.cols
+    }
+    return 0
+}
+
+@kernel(.group)
+func row_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(8, 32, columns: result.column_count())
+    var sum = tile.Block<f32, 8, 32>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<8, 32>(r, k) @ weights.block<32, 32>(k, c)
+        k += 32
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(32, 32, columns: result.column_count())
+    var sum = tile.Block<f32, 32, 32>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<32, 16>(r, k) @ weights.block<16, 32>(k, c)
+        k += 16
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func wide_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(32, 32, columns: result.column_count())
+    var sum = tile.Block<f32, 32, 32>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        let left = x.block<32, 32>(r, k)
+        sum += left @ weights.block<32, 32>(k, c)
+        k += 32
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func narrow_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(32, 16, columns: result.column_count())
+    var sum = tile.Block<f32, 32, 16>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<32, 32>(r, k) @ weights.block<32, 16>(k, c)
+        k += 32
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func short_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(16, 32, columns: result.column_count())
+    var sum = tile.Block<f32, 16, 32>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<16, 32>(r, k) @ weights.block<32, 32>(k, c)
+        k += 32
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func large_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(64, 64, columns: result.column_count())
+    var sum = tile.Block<f32, 64, 64>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<64, 8>(r, k) @ weights.block<8, 64>(k, c)
+        k += 8
+    }
+    result.store(sum)
+}
+
+func product(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) {
+    let m = d.size.rows
+    let n = d.size.cols
+    let k = d.source.cols
+    if panel_product(d) {
+        run_panel(&batch, m, k, n, a, b, consume y, left: false, right: false)
+        return
+    }
+    if strip_product(d, a.count) {
+        batch.run(
+            strip_gemm,
+            grid: (n / 8 *
+                    32, 1, 1),
+            group: (32, 1, 1),
+            (a, b, tile.MatrixWrite<f32>.of(consume y, columns: n), u32(k), u32(n))
+        )
+        return
+    }
+    let args = (
+        tile.Matrix<f32>.of(a, columns: k),
+        tile.Matrix<f32>.of(b, columns: n),
+        tile.MatrixWrite<f32>.of(consume y, columns: n)
+    )
+    if row_product(d) {
+        batch.run_groups(row_gemm, groups: (n / 32, 1, 1), consume args)
+    } else if large_product(d) {
+        let groups = (m / 64) * (n / 64)
+        batch.run_groups(large_gemm, groups: (groups, 1, 1), consume args)
+    } else if m % 32 == 0 && n % 32 == 16 && k % 32 == 0 {
+        let groups = (m / 32) * (n / 16)
+        batch.run_groups(narrow_gemm, groups: (groups, 1, 1), consume args)
+    } else if m % 32 == 16 && n % 32 == 0 && k % 32 == 0 {
+        let groups = (m / 16) * (n / 32)
+        batch.run_groups(short_gemm, groups: (groups, 1, 1), consume args)
+    } else {
+        let groups = ((m + 31) / 32) * ((n + 31) / 32)
+        if n >= 64 && m >= 32 && k >= 32 && k % 32 != 16 {
+            batch.run_groups(wide_gemm, groups: (groups, 1, 1), consume args)
+        } else {
+            batch.run_groups(gemm, groups: (groups, 1, 1), consume args)
+        }
+    }
+}
+
+// A partial row tile would cross into the next batch.
+func tiled_batches(_ d: l.Dispatch) -> Bool {
+    return d.op == l.op_bmm && d.arg % 32 == 0 && d.source.cols % 16 == 0 && d.size.cols >= 16
+}
+@kernel(.group)
+func batched_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>,
+    _ offsets: ReadSpan<Int>,
+    _ base: Int,
+    _ m: Int
+) {
+    let (r, c) = group.block_origin(32, 32, columns: result.column_count())
+    let at = base + 1 + 2 * (r / m)
+    let left = offsets[at] / x.column_count() + r % m
+    let right = offsets[at + 1] / weights.column_count()
+    var sum = tile.Block<f32, 32, 32>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<32, 16>(left, k) @ weights.block<16, 32>(right + k, c)
+        k += 16
+    }
+    result.store(sum)
+}
+
+func fold_product(_ t: l.Dispatch, _ d: l.Dispatch) -> Bool {
+    if d.op != l.op_mm || d.a == d.b {
+        return false
+    }
+    let m = d.size.rows
+    let k = d.source.cols
+    let n = d.size.cols
+    if m % 32 != 0 || k % 32 != 0 || n % 32 != 0 {
+        return false
+    }
+    if d.a == t.out {
+        if !panel_product(d) && m >= 256 && n >= 256 && k >= 512 && m % 64 == 0 && n % 64 == 0 {
+            return false
+        }
+        return t.size.rows == m && t.size.cols == k
+    }
+    if m > 512 && !panel_product(d) {
+        return false
+    }
+    return d.b == t.out && t.size.rows == k && t.size.cols == n
+}
+
+func large_product(_ d: l.Dispatch) -> Bool {
+    return d.size.rows % 64 == 0 && d.size.cols % 64 == 0 && d.source.cols % 32 == 0 &&
+        d.size.count() >= 131072
+}
+
+func transposed_product(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    left: Bool,
+    _ source: ReadSpan<f32>,
+    _ other: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) {
+    let m = d.size.rows
+    let k = d.source.cols
+    let n = d.size.cols
+    if panel_product(d) {
+        let a = if left { source } else { other }
+        let b = if left { other } else { source }
+        run_panel(&batch, m, k, n, a, b, consume y, left: left, right: !left)
+        return
+    }
+    let args = (
+        tile.Matrix<f32>.of(if left { source } else { other }, columns: if left { m } else { k }),
+        tile.Matrix<f32>.of(if left { other } else { source }, columns: if left { n } else { k }),
+        tile.MatrixWrite<f32>.of(consume y, columns: n)
+    )
+    if large_product(d) {
+        let groups = (m / 64) * (n / 64)
+        if left {
+            batch.run_groups(left64_gemm, groups: (groups, 1, 1), consume args)
+        } else {
+            batch.run_groups(right64_gemm, groups: (groups, 1, 1), consume args)
+        }
+    } else {
+        let groups = (m / 32) * (n / 32)
+        if left {
+            batch.run_groups(left32_gemm, groups: (groups, 1, 1), consume args)
+        } else {
+            batch.run_groups(right32_gemm, groups: (groups, 1, 1), consume args)
+        }
+    }
+}
+
+@kernel(.group)
+func left32_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(32, 32, columns: result.column_count())
+    var sum = tile.Block<f32, 32, 32>.zeros()
+    var k = 0
+    while k < x.rows() {
+        sum += x.block<32, 32>(k, r).transposed() @ weights.block<32, 32>(k, c)
+        k += 32
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func right32_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(32, 32, columns: result.column_count())
+    var sum = tile.Block<f32, 32, 32>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<32, 32>(r, k) @ weights.block<32, 32>(c, k).transposed()
+        k += 32
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func left64_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(64, 64, columns: result.column_count())
+    var sum = tile.Block<f32, 64, 64>.zeros()
+    var k = 0
+    while k < x.rows() {
+        sum += x.block<32, 64>(k, r).transposed() @ weights.block<32, 64>(k, c)
+        k += 32
+    }
+    result.store(sum)
+}
+
+@kernel(.group)
+func right64_gemm(
+    _ group: gpu.GroupInfo,
+    _ x: tile.Matrix<f32>,
+    _ weights: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>
+) {
+    let (r, c) = group.block_origin(64, 64, columns: result.column_count())
+    var sum = tile.Block<f32, 64, 64>.zeros()
+    var k = 0
+    while k < x.column_count() {
+        sum += x.block<64, 32>(r, k) @ weights.block<64, 32>(c, k).transposed()
+        k += 32
+    }
+    result.store(sum)
+}

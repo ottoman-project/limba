@@ -1,0 +1,142 @@
+import core
+import limba as l
+
+public struct Location {
+    public let shard: Int
+    public let position: Int
+    public let token: Int
+}
+
+public struct Example {
+    public let location: Location
+    public let activation: f32
+}
+
+public struct Feature {
+    public var fires: Int = 0
+    public var total: f64 = 0
+}
+
+public struct Profile {
+    public let features: Int
+    public let top: Int
+    public var rows: Int = 0
+    var stats: core.Buffer<Feature>
+    var examples: core.Buffer<Example>
+    var center: core.Buffer<f64>
+    var variance: f64 = 0
+    var squared_error: f64 = 0
+    var active: Int = 0
+
+    public static func create(width: Int, features: Int, top: Int) -> Result<Profile, l.Error> {
+        if width < 1 || features < 1 || top < 1 || top > Int.max_value / features {
+            return .err(.bounds)
+        }
+        let empty = Example(location: Location(shard: 0, position: 0, token: 0), activation: 0)
+        return .ok(
+            Profile(
+                features: features,
+                top: top,
+                stats: core.buffer_repeating(Feature(), count: features),
+                examples: core.buffer_repeating(empty, count: features *
+                        top),
+                center: core.buffer_repeating(f64(0), count: width)
+            )
+        )
+    }
+
+    public func feature(_ index: Int) -> Result<Feature, l.Error> {
+        if index < 0 || index >= self.features {
+            return .err(.bounds)
+        }
+        return .ok(self.stats[index])
+    }
+
+    public func example(_ index: Int, rank: Int) -> Result<Example, l.Error> {
+        let count = self.feature(index)?.fires
+        if rank < 0 || rank >= core.min(self.top, count) {
+            return .err(.bounds)
+        }
+        return .ok(self.examples[index * self.top + rank])
+    }
+
+    public func mse() -> f64 {
+        return self.squared_error / f64(core.max(1, self.rows)) / f64(self.center.count())
+    }
+
+    public func explained() -> Optional<f64> {
+        if self.variance <= 0 {
+            return .none
+        }
+        return .some(1 - self.squared_error / self.variance)
+    }
+
+    public func dead() -> Int {
+        var n = 0
+        for item in self.stats.span() {
+            if item.fires == 0 {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    public func active_per_row() -> f64 {
+        return f64(self.active) / f64(core.max(1, self.rows))
+    }
+
+    public mutating func update(
+        _ source: l.Matrix,
+        _ codes: l.Matrix,
+        _ reconstruction: l.Matrix,
+        locations: ReadSpan<Location>
+    ) -> Result<(), l.Error> {
+        if source.size != reconstruction.size || source.size.cols != self.center.count() ||
+            codes.size.rows != source.size.rows || codes.size.cols != self.features ||
+            locations.count < 1 || locations.count > source.size.rows ||
+            locations.count > (Int.max_value / self.features) - self.rows {
+            return .err(.shape)
+        }
+        let x = source.dense()
+        let y = reconstruction.dense()
+        let z = codes.dense()
+        for r in 0..<locations.count {
+            self.rows += 1
+            for j in 0..<source.size.cols {
+                let idx = r * source.size.cols + j
+                let v = f64(x[idx])
+                let diff = v - f64(y[idx])
+                if !core.is_finite(diff) {
+                    return .err(.invalid_data)
+                }
+                self.squared_error += diff * diff
+                let shift = v - self.center[j]
+                self.center[j] += shift / f64(self.rows)
+                self.variance += shift * (v - self.center[j])
+            }
+            for j in 0..<self.features {
+                let v = z[r * self.features + j]
+                if !core.is_finite(v) || v < 0 {
+                    return .err(.invalid_data)
+                }
+                if v == 0 {
+                    continue
+                }
+                self.active += 1
+                self.stats[j].fires += 1
+                self.stats[j].total += f64(v)
+                let start = j * self.top
+                var i = start + self.top - 1
+                if self.examples[i].activation >= v {
+                    continue
+                }
+                while i > start && self.examples[i - 1].activation < v {
+                    self.examples[i] = self.examples[i - 1]
+                    i -= 1
+                }
+                self.examples[i] = Example(location: locations[r], activation: v)
+            }
+        }
+        return .ok(())
+    }
+}

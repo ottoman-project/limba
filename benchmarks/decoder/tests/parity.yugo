@@ -1,0 +1,536 @@
+import core
+import math
+import system
+import limba as l
+import limba_cpu as cpu
+import limba_metal as metal
+import limba_models as models
+import limba_text as tokens
+import limba_nn as nn
+import limba_interp as inspect
+import limba_train as train
+
+func compare(_ a: l.Matrix, _ b: l.Matrix, tolerance: f32) -> Result<(), l.Error> {
+    if a.size != b.size {
+        return .err(.shape)
+    }
+    let x = a.dense()
+    let y = b.dense()
+    for i in 0..<x.count() {
+        let diff = core.abs(x[i] - y[i])
+        if !(diff <= tolerance * (1.0 + core.abs(x[i]))) {
+            return .err(.invalid_data)
+        }
+    }
+    return .ok(())
+}
+
+@test func indexed_embedding_rows() -> Result<(), l.Error> {
+    var key = l.Key(state: 67)
+    for (rows, n, width) in [(4096, 1024, 256), (137, 4096, 65)] {
+        var t = l.Tape.create()
+        let w = t.input(l.matrix_shape(rows, width), trainable: true)?
+        let ids = t.input(l.matrix_shape(4, n / 4), dtype: .int32)?
+        let y = t.lookup(w, ids)?
+        let seed = t.input(y.size)?
+        let dw = t.vjp(y, seed: seed)?.get(w)?
+        var s = metal.Metal().prepare(t.plan(core.read_span([y, dw]))?)?
+        let table = key.matrix(w.size, scale: 0.25)?
+        let data = table.dense()
+        s.upload(w, table)?
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            var words = core.buffer<i32>(capacity: n)
+            for i in 0..<n {
+                let id = if mode == l.Mode.eager { i * 53 % rows } else { i % 31 }
+                words.append(i32(id))
+            }
+            // The most negative i32 shares its bits with floating-point
+            // negative zero. It must never enter the chain for ID zero.
+            words[0] = -2147483648
+            words[1] = 0
+            words[32] = -1
+            words[33] = i32(rows)
+            words[n - 1] = 0
+            let indices = l.Indices.from(ids.size, consume words)?
+            let dy = key.matrix(seed.size, scale: 0.125)?
+            s.upload_indices(ids, indices)?
+            s.upload(seed, dy)?
+            let trace = s.profile(mode)?
+            if mode == l.Mode.eager {
+                assert(trace.samples[0].kernel == "embedding_lookup")
+                assert(trace.samples[1].kernel == "linked_embedding")
+            }
+            let output = s.download(y)?.dense()
+            let grad = s.download(dw)?.dense()
+            let input = dy.dense()
+            let tokens = indices.dense()
+            var expected = core.buffer_zeroed<f32>(count: rows * width)
+            for i in 0..<n {
+                let id = Int(tokens[i])
+                for j in 0..<width {
+                    let value = output[i * width + j]
+                    if id >= 0 && id < rows {
+                        assert(value == data[id * width + j])
+                        expected[id * width + j] += input[i * width + j]
+                    } else {
+                        assert(value != value)
+                    }
+                }
+            }
+            for i in 0..<grad.count() {
+                assert(core.bit_pattern32(grad[i]) == core.bit_pattern32(expected[i]))
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func decoder_gradients_and_replay() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    var parameters = nn.Parameters.create(l.Key(state: 67))
+    var hooks = inspect.Selection(
+        target: inspect.Site(layer: 0, kind: .pattern, head: 1),
+        limit: 256
+    )
+    let c = models.small()
+    let model = models.decoder(&tape, &parameters, c, &hooks)?
+    let labels = tape.input(model.input.size, dtype: .int32)?
+    let loss = nn.cross_entropy(&tape, model.logits, labels, tokens: c.sequence)?
+    let derivatives = tape.backward(loss)?
+    var retained = core.buffer<l.Value>(capacity: parameters.items().count + 3)
+    retained.append(loss)
+    retained.append(model.logits)
+    retained.append(hooks.output()?)
+    for p in parameters.items() {
+        retained.append(derivatives.get(p.value)?)
+    }
+    let plan = tape.plan(retained.span())?
+    let document = core.array_from<u8, 9>([0, 1, 2, 3, 0, 1, 2, 3, 0])
+    let sample = tokens.collate(
+        core.read_span([document]),
+        sequence: c.sequence,
+        vocabulary: c.vocabulary
+    )?
+    var host = cpu.Cpu().prepare(plan)?
+    var device = metal.Metal().prepare(plan)?
+    parameters.bind(&host)?
+    parameters.bind(&device)?
+    model.bind(&host, sample)?
+    model.bind(&device, sample)?
+    host.upload_indices(labels, sample.targets)?
+    device.upload_indices(labels, sample.targets)?
+    host.run(.replay)?
+    device.run(.eager)?
+    var originals = core.buffer<l.Matrix>(capacity: retained.count())
+    for output in retained {
+        let hw = device.download(output)?
+        compare(host.download(output)?, hw, tolerance: 0.0001)?
+        originals.append(hw)
+    }
+    device.run(.replay)?
+    for i in 0..<retained.count() {
+        compare(originals[i], device.download(retained[i])?, tolerance: 0)?
+    }
+    return .ok(())
+}
+
+@test func checked_updates() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    let c = models.small()
+    var hooks = inspect.Pass()
+    let model = models.decoder(&t, &p, c, &hooks)?
+    let targets = t.input(model.input.size, dtype: .int32)?
+    let loss = nn.cross_entropy(&t, model.logits, targets, tokens: 8)?
+    let update = train.adamw(&t, p, loss, rate: 0.0003)?
+    let portable = train.adamw(&t, p, loss, rate: 0.0003, fused: false)?
+    var primitive = metal.Metal().prepare(portable.plan)?
+    portable.initialize(&primitive, p)?
+    var eager = metal.Metal().prepare(update.plan)?
+    var replay = metal.Metal().prepare(update.plan)?
+    update.initialize(&eager, p)?
+    update.initialize(&replay, p)?
+    for i in 1..<4 {
+        let a = u8(i)
+        let bytes = core.array_from<u8, 9>([a, 1, 2, 3, 4, 5, 6, 7, a])
+        let sample = tokens.collate(core.read_span([bytes]), sequence: 8, vocabulary: 256)?
+        model.bind(&eager, sample)?
+        model.bind(&replay, sample)?
+        eager.upload_indices(targets, sample.targets)?
+        replay.upload_indices(targets, sample.targets)?
+        model.bind(&primitive, sample)?
+        primitive.upload_indices(targets, sample.targets)?
+        let control = portable.step(&primitive, i)?
+        let a_loss = update.step(&eager, i, mode: .eager)?
+        let b_loss = update.step(&replay, i)?
+        assert(a_loss == b_loss && a_loss == control)
+        let cursor = train.Cursor(step: i, sample: i, key: 67)
+        let first = train.checkpoint(update, eager, identity: 67, cursor: cursor)?
+        let second = train.checkpoint(update, replay, identity: 67, cursor: cursor)?
+        let original = train.checkpoint(portable, primitive, identity: 67, cursor: cursor)?
+        assert(first == second && first == original)
+    }
+    return .ok(())
+}
+
+@test func metal_product_edges() -> Result<(), l.Error> {
+    var key = l.Key(state: 67)
+    let x = key.matrix(l.matrix_shape(35, 37), scale: 0.25)?
+    let w = key.matrix(l.matrix_shape(37, 67), scale: 0.25)?
+    let y = l.eager(metal.Metal(), l.op_mm, x, rhs: .some(w))?
+    for row in 0..<35 {
+        for col in 0..<67 {
+            var expected: f64 = 0
+            for inner in 0..<37 {
+                expected += f64(x.get(row, inner)?) * f64(w.get(inner, col)?)
+            }
+            assert(core.abs(f64(y.get(row, col)?) - expected) < 1e-6)
+        }
+    }
+    return .ok(())
+}
+
+@test func packed_decoder_metal() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 82))
+    var hooks = inspect.Pass()
+    let c = models.Config(vocabulary: 8, sequence: 6, width: 8, heads: 2, layers: 1, batch: 2)
+    let net = models.packed_decoder(&tape, &p, c, &hooks)?
+    let grad = tape.backward(net.loss)?
+    var values = core.buffer<l.Value>(capacity: 32)
+    values.append(net.decoder.logits)
+    values.append(net.loss)
+    for param in p.items() {
+        values.append(grad.get(param.value)?)
+    }
+    let plan = tape.plan(values.span())?
+    var host = cpu.Cpu().prepare(plan)?
+    var device = metal.Metal().prepare(plan)?
+    p.bind(&host)?
+    p.bind(&device)?
+    let a = core.array_from<u16, 4>([6, 1, 2, 7])
+    let b = core.array_from<u16, 3>([6, 3, 7])
+    var batch = tokens.PackedBatch.create(sequence: 6, batch: 2)?
+    for i in 0..<3 {
+        batch.clear()
+        batch.segment(a.span(), prompt: i)?
+        if i != 1 {
+            batch.segment(b.span())?
+        }
+        batch.pad(to: 1)?
+        if i == 0 {
+            batch.segment(b.span())?
+        }
+        batch.pad(to: 2)?
+        net.bind(&host, batch)?
+        net.bind(&device, batch)?
+        host.run(.replay)?
+        device.run(.replay)?
+        for value in values.span() {
+            compare(host.download(value)?, device.download(value)?, tolerance: 0.0001)?
+        }
+    }
+    return .ok(())
+}
+
+@test func online_attention_groups() -> Result<(), l.Error> {
+    var key = l.Key(state: 632)
+    for batch in [1, 4] {
+        var t = l.Tape.create()
+        let q = t.input(l.shape([batch, 17, 128])?)?
+        let k = t.input(l.shape([batch, 17, 64])?)?
+        let v = t.input(k.size)?
+        let origins = t.input(l.matrix_shape(batch, 17), dtype: .int32)?
+        let out = t.projected_attention(q, k, v, starts: origins, head: 64)?
+        let plan = t.plan(core.read_span([out]))?
+        var host = cpu.Cpu().prepare(plan)?
+        var device = metal.Metal().prepare(plan)?
+        var starts = core.buffer<i32>(capacity: batch * 17)
+        for i in 0..<batch * 17 {
+            starts.append(i32(i % 17 / 9 * 9))
+        }
+        let offsets = l.Indices.from(origins.size, consume starts)?
+        host.upload_indices(origins, offsets)?
+        device.upload_indices(origins, offsets)?
+        for input in [k, v] {
+            let data = key.matrix(input.size, scale: 2)?
+            host.upload(input, data)?
+            device.upload(input, data)?
+        }
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let data = if mode ==
+                .eager { l.full(q.size, 0)? } else { key.matrix(q.size, scale: 4)? }
+            host.upload(q, data)?
+            device.upload(q, data)?
+            host.run(mode)?
+            device.run(mode)?
+            compare(host.download(out)?, device.download(out)?, tolerance: 0.00001)?
+        }
+    }
+    return .ok(())
+}
+
+@test func cached_attention_prefixes() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let q = t.input(l.shape([4, 1, 256])?)?
+    let k = t.input(l.shape([4, 257, 128])?)?
+    let v = t.input(k.size)?
+    let positions = t.input(l.matrix_shape(4, 1), dtype: .int32)?
+    let y = t.projected_attention(q, k, v, starts: positions, head: 64, cached: true)?
+    var device = metal.Metal().prepare(t.plan(core.read_span([y]))?)?
+    var rng = l.Key(state: 789)
+    let keys = rng.matrix(k.size, scale: 2)?
+    let values = rng.matrix(v.size, scale: 1)?
+    device.upload(k, keys)?
+    device.upload(v, values)?
+    let a = keys.dense()
+    let b = values.dense()
+    for mode in [l.Mode.eager, l.Mode.replay] {
+        let tied = mode == .eager
+        let queries = if tied { l.full(q.size, 0)? } else { rng.matrix(q.size, scale: 2)? }
+        let ends = if tied {
+            l.Indices.of(positions.size, [-1, 0, 6, 7])?
+        } else { l.Indices.of(positions.size, [256, 8, 127, -1])? }
+        device.upload(q, queries)?
+        device.upload_indices(positions, ends)?
+        let trace = device.profile(mode)?
+        assert(trace.samples[0].kernel == "decode64")
+        let x = queries.dense()
+        let result = device.download(y)?.dense()
+        let pos = ends.dense()
+        for stream in 0..<4 {
+            let count = Int(pos[stream]) + 1
+            for head in 0..<4 {
+                let query = stream * 256 + head * 64
+                let base = stream * 257 * 128 + head / 2 * 64
+                var total: f64 = 0
+                var sum: [f64; 64] = [0; 64]
+                for row in 0..<count {
+                    let start = base + row * 128
+                    var dot: f64 = 0
+                    for j in 0..<64 {
+                        dot += f64(x[query + j]) * f64(a[start + j])
+                    }
+                    let weight = math.exp(dot * 0.125)
+                    total += weight
+                    for j in 0..<64 {
+                        sum[j] += f64(b[start + j]) * weight
+                    }
+                }
+                for j in 0..<64 {
+                    let expected = if count == 0 { f64(0) } else { sum[j] / total }
+                    assert(core.abs(f64(result[query + j]) - expected) < 0.00001)
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func packed_flash_gradients() -> Result<(), l.Error> {
+    return check_attention_gradients(256, 128, [1, 256, 0, 31, 128], false)
+}
+
+@test func sliding_flash_gradients() -> Result<(), l.Error> {
+    return check_attention_gradients(160, 192, [128, 129, 17, 129, 128], true)
+}
+
+@test func direct_flash_gradients() -> Result<(), l.Error> {
+    return check_attention_gradients(256, 256, [31, 256, 0, 1, 128], false, kv: 256)
+}
+
+// Orthogonal Q and K give uniform probabilities. Seed only the last
+// query and set both K and V to the distance from it, on different
+// channels. Its dQ is the variance of 0..<n divided by eight.
+@test func packed_gradient_distances() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let rows = 160
+    let size = l.shape([1, rows, 64])?
+    let q = t.input(size, trainable: true)?
+    let k = t.input(size, trainable: true)?
+    let v = t.input(size, trainable: true)?
+    let seed = t.input(size)?
+    let starts = t.input(l.matrix_shape(1, rows), dtype: .int32)?
+    let y = t.projected_attention(q, k, v, starts: starts, head: 64)?
+    let grad = t.vjp(y, seed: seed)?
+    let outputs = [grad.get(q)?, grad.get(k)?, grad.get(v)?]
+    var s = metal.Metal(flash: true).prepare(t.plan(core.read_span(outputs))?)?
+    for input in [q, k, v, seed] {
+        var data = core.buffer_zeroed<f32>(count: size.count())
+        for row in 0..<rows {
+            let distance = rows - row - 1
+            if input.id == q.id {
+                data[row * 64] = 1
+            } else if input.id == k.id {
+                data[row * 64 + 63] = f32(distance)
+            } else if input.id == v.id {
+                data[row * 64 + 32] = f32(distance)
+            } else if distance == 0 {
+                data[row * 64 + 32] = 1
+            }
+        }
+        s.upload(input, l.Matrix.from(size, consume data)?)?
+    }
+    for n in [128, 97, 96, 65, 64, 33, 32, 1] {
+        var ids = core.buffer<i32>(capacity: rows)
+        for row in 0..<rows {
+            ids.append(i32(core.min(row, rows - n)))
+        }
+        s.upload_indices(starts, l.Indices.from(starts.size, consume ids)?)?
+        assert(s.dispatch_count() == 1)
+        s.run(.replay)?
+        let dq = s.download(outputs[0])?.dense()
+        let dk = s.download(outputs[1])?.dense()
+        let dv = s.download(outputs[2])?.dense()
+        for i in 0..<size.count() {
+            let distance = rows - 1 - i / 64
+            let prob = if distance < n { 1.0 / f64(n) } else { 0.0 }
+            let ds = (f64(distance) - f64(n - 1) * 0.5) * prob / 8.0
+            let variance = f64(n * n - 1) / 12.0
+            let query = if i == size.count() - 1 { variance / 8.0 } else { 0.0 }
+            let key = if i % 64 == 0 { ds } else { 0.0 }
+            let value = if i % 64 == 32 { prob } else { 0.0 }
+            assert(core.abs(f64(dq[i]) - query) < 0.00003)
+            assert(core.abs(f64(dk[i]) - key) < 0.000001)
+            assert(core.abs(f64(dv[i]) - value) < 0.000001)
+        }
+    }
+    return .ok(())
+}
+
+func check_attention_gradients(
+    _ seq: Int,
+    _ channels: Int,
+    _ spans: [Int; 5],
+    _ sliding: Bool,
+    kv: Int = 64
+) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let q = t.input(l.shape([2, seq, channels])?, trainable: true)?
+    let k = t.input(l.shape([2, seq, kv])?, trainable: true)?
+    let v = t.input(k.size, trainable: true)?
+    let g = t.input(q.size)?
+    let origins = t.input(l.matrix_shape(2, seq), dtype: .int32)?
+    let y = t.projected_attention(q, k, v, starts: origins, head: 64)?
+    let reverse = t.vjp(y, seed: g)?
+    let outputs = [y, reverse.get(q)?, reverse.get(k)?, reverse.get(v)?]
+    let plan = t.plan(core.read_span(outputs))?
+    var host = cpu.Cpu().prepare(plan)?
+    var device = metal.Metal(flash: true).prepare(plan)?
+    var key = l.Key(state: 481)
+    for input in [q, k, v, g] {
+        let data = key.matrix(input.size, scale: 1.5)?
+        host.upload(input, data)?
+        device.upload(input, data)?
+    }
+    for span in spans {
+        var words = core.buffer<i32>(capacity: 2 * seq)
+        for i in 0..<2 * seq {
+            let row = i % seq
+            let width = if span == 31 && i >= seq { 47 } else { span }
+            let start = if sliding {
+                core.max(0, row + 1 - width)
+            } else if width > 0 { row / width * width } else if row % 3 == 1 { row } else { 0 }
+            words.append(i32(start))
+        }
+        let starts = l.Indices.from(origins.size, consume words)?
+        host.upload_indices(origins, starts)?
+        device.upload_indices(origins, starts)?
+        host.run(.replay)?
+        if kv == channels {
+            let direct = span > 0 && span <= 128
+            let trace = device.profile(.eager)?
+            assert(trace.dispatches == device.dispatch_count())
+            assert(trace.dispatches == (if direct { 2 } else { 5 }))
+            if direct {
+                assert(trace.samples[1].kernel == "packed_reverse_direct")
+                assert(trace.samples[1].folded == l.op_group_vjp)
+                device.run_prefix(through: outputs[1], mode: .replay)?
+                compare(
+                    host.download(outputs[1])?,
+                    device.download(outputs[1])?,
+                    tolerance: 0.00003
+                )?
+                if case .ok(_) = device.download(outputs[2]) {
+                    return .err(.invalid_binding)
+                }
+                let prefix = device.profile(.eager, through: .some(outputs[2]))?
+                assert(prefix.dispatches == 4 && prefix.samples[1].kernel == "packed_reverse")
+                compare(
+                    host.download(outputs[2])?,
+                    device.download(outputs[2])?,
+                    tolerance: 0.00003
+                )?
+                if case .ok(_) = device.download(outputs[3]) {
+                    return .err(.invalid_binding)
+                }
+            } else {
+                assert(trace.samples[1].kernel == "reverse_group")
+            }
+        } else if sliding {
+            let trace = device.profile(.eager)?
+            var found = false
+            for sample in trace.samples {
+                if sample.op == l.op_group_vjp {
+                    assert(
+                        sample.kernel == (
+                            if span <= 128 { "packed_reverse" } else { "reverse_group" }
+                        )
+                    )
+                    found = true
+                }
+            }
+            assert(found)
+        }
+        device.run(if span == 31 { .eager } else { .replay })?
+        for out in outputs {
+            compare(host.download(out)?, device.download(out)?, tolerance: 0.00003)?
+        }
+    }
+    return .ok(())
+}
+
+@test func packed_indexed_loss() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.shape([2, 17, 4096])?, trainable: true)?
+    let ids = t.input(l.matrix_shape(2, 17), dtype: .int32)?
+    let y = t.indexed_loss(x, ids)?
+    let seed = t.input(y.size)?
+    let dx = t.vjp(y, seed: seed)?.get(x)?
+    let plan = t.plan(core.read_span([y, dx]))?
+    var s = metal.Metal().prepare(plan)?
+    var plain = metal.Metal(fused: false).prepare(plan)?
+    var key = l.Key(state: 1271)
+    for mode in [l.Mode.eager, l.Mode.replay] {
+        let logits = key.matrix(x.size, scale: 12)?
+        let weights = key.matrix(seed.size, scale: 0.125)?
+        var words = core.buffer<i32>(capacity: 34)
+        for i in 0..<34 {
+            words.append(i32(if mode == l.Mode.eager { i * 97 } else { 4095 - i }))
+        }
+        words[1] = -1
+        words[2] = -2147483648
+        words[3] = 4096
+        let labels = l.Indices.from(ids.size, consume words)?
+        s.upload_indices(ids, labels)?
+        s.upload(x, logits)?
+        s.upload(seed, weights)?
+        plain.upload_indices(ids, labels)?
+        plain.upload(x, logits)?
+        plain.upload(seed, weights)?
+        let trace = s.profile(mode)?
+        if mode == l.Mode.eager {
+            assert(trace.samples[0].kernel == "saved_loss")
+            assert(trace.samples[1].kernel == "saved_loss_grad")
+        }
+        plain.run(mode)?
+        for output in [y, dx] {
+            let a = s.download(output)?.dense()
+            let b = plain.download(output)?.dense()
+            for i in 0..<a.count() {
+                assert(core.bit_pattern32(a[i]) == core.bit_pattern32(b[i]))
+            }
+        }
+    }
+    return .ok(())
+}

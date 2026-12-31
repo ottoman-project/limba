@@ -1,0 +1,325 @@
+import core
+import limba as l
+
+public const default_capture_bytes = 268435456
+
+public func per_head(_ kind: Kind) -> Bool {
+    return kind == .head || kind == .pattern || kind == .value || kind == .kv_value
+}
+
+public struct Receiver {
+    public let site: Site
+    public let position: Int = -1
+
+    public func row(_ rows: Int) -> Result<Int, l.Error> {
+        if rows < 1 || self.position < -1 || self.position >= rows {
+            return .err(.bounds)
+        }
+        return .ok(if self.position == -1 { rows - 1 } else { self.position })
+    }
+}
+
+public struct SiteSelector {
+    public let first: Int
+    public let end: Int
+    public let kinds: core.Array<Kind>
+    public let first_head: Int = 0
+    public let end_head: Int = 0
+    public let receiver: Optional<Receiver> = .none
+
+    public func validate() -> Result<(), l.Error> {
+        if self.first < 0 || self.end <= self.first || self.kinds.count() == 0 || self.first_head <
+            0 || self.end_head < self.first_head {
+            return .err(.bounds)
+        }
+        var needs_heads = false
+        var needs_kv = false
+        for i in 0..<self.kinds.count() {
+            let k = self.kinds[i]
+            if k == .kv_value {
+                needs_kv = true
+            } else if per_head(k) {
+                needs_heads = true
+            } else if k != .residual && k != .attention && k != .mlp {
+                return .err(.unsupported)
+            }
+            for j in 0..<i {
+                if self.kinds[j] == k {
+                    return .err(.duplicate)
+                }
+            }
+        }
+        if needs_heads && needs_kv {
+            return .err(.invalid_data)
+        }
+        if needs_heads || needs_kv {
+            if self.first_head == self.end_head || self.end_head -
+                self.first_head > (Int.max_value - 3) / 3 {
+                return .err(.bounds)
+            }
+        } else if self.first_head != 0 || self.end_head != 0 {
+            return .err(.invalid_data)
+        }
+        var available = Int.max_value
+        if let dest = self.receiver {
+            if dest.site.layer < self.end || dest.position < -1 {
+                return .err(.bounds)
+            }
+            let _ = activation_key(dest.site)?
+            available -= 1
+        }
+        if self.end - self.first > available / self.sites_per_layer() {
+            return .err(.bounds)
+        }
+        return .ok(())
+    }
+
+    func sites_per_layer() -> Int {
+        var n = 0
+        for k in self.kinds {
+            n += if per_head(k) { self.end_head - self.first_head } else { 1 }
+        }
+        return n
+    }
+
+    public func matches(_ site: Site) -> Bool {
+        if let dest = self.receiver {
+            if site == dest.site {
+                return true
+            }
+        }
+        if site.layer >= self.first && site.layer < self.end {
+            for kind in self.kinds {
+                if site.kind == kind {
+                    if per_head(kind) {
+                        return site.head >= self.first_head && site.head < self.end_head
+                    }
+                    return site.head == -1
+                }
+            }
+        }
+        return false
+    }
+}
+
+public struct Activation {
+    public let site: Site
+    public let value: l.Matrix
+}
+
+public struct ActivationCache {
+    public let entries: core.Array<Activation>
+    public let bytes: Int
+
+    public func get(_ site: Site) -> Result<l.Matrix, l.Error> {
+        for entry in self.entries {
+            if entry.site == site {
+                return .ok(entry.value)
+            }
+        }
+        return .err(.invalid_binding)
+    }
+}
+
+public struct Capture: Hooks {
+    let selector: SiteSelector
+    let limit: Int
+    var sites: core.Buffer<Site>
+    var values: core.Buffer<l.Value>
+    var used: Int = 0
+
+    public static func create(_ selector: SiteSelector, limit: Int = default_capture_bytes)
+        -> Result<Capture, l.Error> {
+        selector.validate()?
+        if limit < 1 {
+            return .err(.bounds)
+        }
+        return .ok(
+            Capture(
+                selector: selector,
+                limit: limit,
+                sites: core.buffer<Site>(capacity: 8),
+                values: core.buffer<l.Value>(capacity: 8)
+            )
+        )
+    }
+
+    public func inspect_heads() -> Bool {
+        if let dest = self.selector.receiver {
+            if per_head(dest.site.kind) {
+                return true
+            }
+        }
+        return self.selector.end_head > 0
+    }
+
+    public func inspect_layer(_ layer: Int) -> Bool {
+        if let dest = self.selector.receiver {
+            if layer == dest.site.layer {
+                return per_head(dest.site.kind)
+            }
+        }
+        return self.selector.end_head > 0 && layer >= self.selector.first && layer <
+            self.selector.end
+    }
+
+    public func bytes() -> Int {
+        return self.used
+    }
+
+    public func selected() -> ReadSpan<Site> from self {
+        return self.sites.span()
+    }
+
+    public mutating func visit(_ t: inout l.Tape, _ site: Site, _ x: l.Value) -> Result<l.Value,
+        l.Error> {
+        if !self.selector.matches(site) {
+            return .ok(x)
+        }
+        for old in self.sites.span() {
+            if old == site {
+                return .err(.duplicate)
+            }
+        }
+        if x.dtype != .float32 || x.size.rank != 3 {
+            return .err(.shape)
+        }
+        if x.size.count() > (self.limit - self.used) / 4 {
+            return .err(.exhausted)
+        }
+        self.used += x.size.count() * 4
+        self.sites.append(site)
+        self.values.append(x)
+        return .ok(x)
+    }
+
+    func complete() -> Bool {
+        let n = (self.selector.end - self.selector.first) * self.selector.sites_per_layer()
+        if let dest = self.selector.receiver {
+            return self.sites.count() == n + 1 && self.sites[n] == dest.site
+        }
+        return self.sites.count() == n
+    }
+
+    public func plan(_ t: borrowing l.Tape, logits: l.Value) -> Result<l.Plan, l.Error> {
+        if !self.complete() {
+            return .err(.invalid_binding)
+        }
+        var outputs = core.buffer<l.Value>(capacity: 1 + self.values.count())
+        outputs.append(logits)
+        for v in self.values.span() {
+            outputs.append(v)
+        }
+        return t.plan(outputs.span())
+    }
+
+    public func download<S: l.Session>(_ session: borrowing S) -> Result<ActivationCache, l.Error> {
+        if !self.complete() {
+            return .err(.invalid_binding)
+        }
+        var out = core.buffer<Activation>(capacity: self.values.count())
+        for i in 0..<self.values.count() {
+            out.append(
+                Activation(site: self.sites[i], value: session.download(self.values[i])?)
+            )
+        }
+        return .ok(ActivationCache(entries: core.freeze(consume out), bytes: self.used))
+    }
+}
+
+public struct CaptureSize {
+    public var block_bytes: Int = 0
+    public var head_bytes: Int = 0
+    public var pattern_bytes: Int = 0
+
+    public var value_bytes: Int = 0
+    public var kv_value_bytes: Int = 0
+
+    public func bytes() -> Int {
+        return self.block_bytes + self.head_bytes + self.pattern_bytes + self.value_bytes +
+            self.kv_value_bytes
+    }
+
+    mutating func add(
+        _ kind: Kind,
+        rows: Int,
+        width: Int,
+        heads: Int,
+        count: Int,
+        layers: Int,
+        limit: Int
+    ) -> Result<(), l.Error> {
+        let cols = if kind == .pattern {
+            rows
+        } else if per_head(kind) { width / heads } else { width }
+        let remaining = limit - self.bytes()
+        var bytes = 4
+        for factor in [rows, cols, count, layers] {
+            if bytes > remaining / factor {
+                return .err(.exhausted)
+            }
+            bytes *= factor
+        }
+        if kind == .pattern {
+            self.pattern_bytes += bytes
+        } else if kind == .head {
+            self.head_bytes += bytes
+        } else if kind == .value {
+            self.value_bytes += bytes
+        } else if kind == .kv_value {
+            self.kv_value_bytes += bytes
+        } else {
+            self.block_bytes += bytes
+        }
+        return .ok(())
+    }
+}
+
+extension SiteSelector {
+    public func estimate(
+        rows: Int,
+        width: Int,
+        heads: Int,
+        kv_heads: Int = 0,
+        limit: Int = default_capture_bytes
+    ) -> Result<CaptureSize, l.Error> {
+        self.validate()?
+        if rows < 1 || width < 1 || heads < 1 || width % heads != 0 || self.end_head > heads ||
+            kv_heads < 0 || (kv_heads > 0 && heads % kv_heads != 0) || limit < 1 {
+            return .err(.bounds)
+        }
+        var size = CaptureSize()
+        for kind in self.kinds {
+            if kind == .kv_value && self.end_head > kv_heads {
+                return .err(.bounds)
+            }
+            let count = if per_head(kind) { self.end_head - self.first_head } else { 1 }
+            size.add(
+                kind,
+                rows: rows,
+                width: width,
+                heads: heads,
+                count: count,
+                layers: self.end - self.first,
+                limit: limit
+            )?
+        }
+        if let dest = self.receiver {
+            let _ = dest.row(rows)?
+            let n = if dest.site.kind == .kv_value { kv_heads } else { heads }
+            if dest.site.head >= n {
+                return .err(.bounds)
+            }
+            size.add(
+                dest.site.kind,
+                rows: rows,
+                width: width,
+                heads: heads,
+                count: 1,
+                layers: 1,
+                limit: limit
+            )?
+        }
+        return .ok(size)
+    }
+}

@@ -1,0 +1,315 @@
+import core
+
+public struct MappedInput {
+    public let source: Value
+    public let batch: Value
+    public let axis: Int = 0
+}
+
+extension Tape {
+    public mutating func move_axis(_ x: Value, from: Int, to: Int) -> Result<Value, Error> {
+        if !self.owns(x) {
+            return .err(.foreign_value)
+        }
+        let a = x.size.axis(from)?
+        let b = x.size.axis(to)?
+        if a == b {
+            return .ok(x)
+        }
+        var order = core.buffer<Int>(capacity: x.size.rank)
+        for i in 0..<x.size.rank {
+            if i == b {
+                order.append(a)
+            } else if i > b && i <= a {
+                order.append(i - 1)
+            } else if i >= a && i < b {
+                order.append(i + 1)
+            } else {
+                order.append(i)
+            }
+        }
+        return self.permute(x, order.span())
+    }
+
+    public mutating func vmap(
+        _ outputs: ReadSpan<Value>,
+        inputs: ReadSpan<MappedInput>,
+        out_axis: Int = 0
+    ) -> Result<core.Array<Value>, Error> {
+        if inputs.count == 0 || outputs.count == 0 {
+            return .err(.invalid_binding)
+        }
+        var sources = core.buffer<Value>(capacity: inputs.count)
+        for input in inputs {
+            sources.append(input.source)
+        }
+        let live = self.reachable(outputs, sources.span())?
+        var mapped = core.buffer_repeating(Optional<Value>.none, count: live.count())
+        var count = 0
+        for input in inputs {
+            if !self.owns(input.batch) {
+                return .err(.foreign_value)
+            }
+            let x = self.move_axis(input.batch, from: input.axis, to: 0)?
+            let m = x.size.extent(0)
+            if (count != 0 && m != count) || x.dtype != input.source.dtype || x.size !=
+                leading(m, input.source.size)? {
+                return .err(.shape)
+            }
+            count = m
+            mapped[input.source.id] = .some(x)
+        }
+        for i in 0..<live.count() {
+            if !live[i] {
+                continue
+            }
+            let n = self.nodes_[i]
+            if n.op == op_input || n.op == op_literal {
+                continue
+            }
+            if let _ = mapped[i] {
+                continue
+            }
+            var active = false
+            for j in [n.a, n.b, n.c, n.d, n.seed] {
+                if j >= 0 {
+                    if let _ = mapped[j] {
+                        active = true
+                    }
+                }
+            }
+            if active {
+                let size = leading(count, n.value.size)?
+                let y = self.lift(n, mapped.span(), count, size)?
+                if !self.owns(y) || y.size != size || y.dtype != n.value.dtype {
+                    return .err(.invalid_binding)
+                }
+                mapped[i] = .some(y)
+            }
+        }
+        var result = core.buffer<Value>(capacity: outputs.count)
+        for y in outputs {
+            let batch = self.batch_operand(y.id, mapped.span(), count)?
+            result.append(self.move_axis(batch, from: 0, to: out_axis)?)
+        }
+        return .ok(core.freeze(consume result))
+    }
+
+    mutating func batch_operand(_ i: Int, _ mapped: ReadSpan<Optional<Value>>, _ count: Int)
+        -> Result<Value, Error> {
+        if let x = mapped[i] {
+            return .ok(x)
+        }
+        let v = self.nodes_[i].value
+        return self.expand(v, leading(count, v.size)?)
+    }
+
+    mutating func batch_matrix(_ i: Int, _ mapped: ReadSpan<Optional<Value>>, _ rank: Int)
+        -> Result<Value, Error> {
+        guard let x = mapped[i] else {
+            return .ok(self.nodes_[i].value)
+        }
+        var y = x
+        while y.size.rank < rank {
+            y = self.unsqueeze(y, 1)?
+        }
+        return .ok(y)
+    }
+
+    mutating func lift(_ n: Node, _ mapped: ReadSpan<Optional<Value>>, _ m: Int, _ size: Shape)
+        -> Result<Value, Error> {
+        let op = n.op
+        if op == op_mm || op == op_bmm {
+            let x = self.batch_matrix(n.a, mapped, size.rank)?
+            let y = self.batch_matrix(n.b, mapped, size.rank)?
+            return self.matmul(x, y)
+        }
+        if op == op_custom {
+            let rule = self.rules_[n.arg]
+            let x = self.batch_operand(n.b, mapped, m)?
+            let result = rule.pointee.batch(&self, x)
+            if case .err(.unsupported) = result {
+                self.unsupported_operation = op
+            }
+            return result
+        }
+        let a = self.nodes_[n.a].value
+        let b = self.nodes_[n.b].value
+        if op == op_lookup || op == op_take {
+            if case .none = mapped[n.a] {
+                let ids = self.batch_operand(n.b, mapped, m)?
+                return self.emit(op, a, ids, size, arg: n.arg)
+            }
+        }
+        if op == op_take || op == op_put || op == op_scatter || op == op_lookup || op ==
+            op_dropout || op == op_join || op == op_vector || op == op_labels || (
+                op == op_softmax && n.arg != 0
+            ) {
+            return self.lift_lanes(n, mapped, m, size)
+        }
+        let x = self.batch_operand(n.a, mapped, m)?
+        if is_view(op) || op == op_pack {
+            return self.relayout(n, x, m)
+        }
+        if op == op_transpose {
+            return self.transpose(x, -2, -1)
+        }
+        if op == op_sum_rows || op == op_sum_cols {
+            let flat = self.reshape(x, shape([m, a.size.rows, a.size.cols])?)?
+            let s = self.reduce_sum(
+                flat,
+                core.read_span([if op == op_sum_rows { 1 } else { 2 }])
+            )?
+            return self.reshape(s, size)
+        }
+        if op == op_expand_cols || op == op_expand_rows {
+            return self.expand(x, size)
+        }
+        if op == op_mask {
+            let ids = self.reshape(
+                x,
+                matrix_shape(m * a.size.count() / n.value.size.cols, n.value.size.cols)
+            )?
+            let mask = self.segment_mask(ids, batched: true)?
+            return self.reshape(mask, size)
+        }
+        if op == op_grouped || op == op_group_vjp || op == op_group_reduce {
+            let y = self.batch_operand(n.b, mapped, m)?
+            let z = self.batch_operand(n.c, mapped, m)?
+            let w = self.batch_operand(n.d, mapped, m)?
+            if op == op_grouped {
+                let q = self.reshape(
+                    x,
+                    shape([size.rows / n.sequence, n.sequence, size.cols])?
+                )?
+                let k = self.reshape(
+                    y,
+                    shape([size.rows / n.sequence, n.sequence, b.size.cols])?
+                )?
+                let v = self.reshape(z, k.size)?
+                let ids = self.reshape(w, matrix_shape(size.rows / n.sequence, n.sequence))?
+                let out = self.projected_attention(q, k, v, starts: ids, head: n.arg)?
+                return self.reshape(out, size)
+            }
+            var seed = -1
+            if n.seed >= 0 {
+                let v = self.batch_operand(n.seed, mapped, m)?
+                let dense = self.contiguous(v)?
+                seed = dense.id
+            }
+            let packed = self.multi(
+                op,
+                x,
+                y,
+                z,
+                w,
+                matrix_shape(size.rows, size.cols),
+                arg: n.arg,
+                factor: n.factor,
+                bias: n.bias,
+                seed: seed,
+                sequence: n.sequence
+            )?
+            return self.reshape(packed, size)
+        }
+        if op == op_pick {
+            let y = self.batch_operand(n.b, mapped, m)?
+            let z = self.batch_operand(n.c, mapped, m)?
+            return self.select(z, x, y)
+        }
+        if op == op_rms || op == op_rms_grad {
+            if let _ = mapped[n.b] {
+                if n.arg == 1 || op == op_rms_grad {
+                    return self.lift_lanes(n, mapped, m, size)
+                }
+            }
+            if op == op_rms {
+                return self.emit(
+                    op,
+                    x,
+                    if n.arg == 1 { b } else { x },
+                    size,
+                    arg: n.arg,
+                    factor: n.factor
+                )
+            }
+            let g = self.batch_operand(n.c, mapped, m)?
+            return self.multi(op, x, b, g, g, size, factor: n.factor)
+        }
+        let y = self.batch_operand(n.b, mapped, m)?
+        if op == op_gate_grad || op == op_ce_grad {
+            let g = self.batch_operand(n.c, mapped, m)?
+            return self.multi(op, x, y, g, g, size)
+        }
+        if op == op_stride_pair {
+            return self.binary(n.arg, x, y)
+        }
+        if op == op_add || op == op_multiply || op == op_minimum {
+            return self.binary(op, x, y)
+        }
+        if op == op_index_values {
+            return self.index_values(x)
+        }
+        if op == op_pad {
+            return self.pad(x, start: n.arg, width: size.cols)
+        }
+        if op == op_peak || op == op_peak_grad || op == op_ce {
+            return self.lift_lanes(n, mapped, m, size)
+        }
+        return self.emit(op, x, y, size, arg: n.arg, factor: n.factor, bias: n.bias)
+    }
+
+    mutating func lane(_ i: Int, _ mapped: ReadSpan<Optional<Value>>, _ j: Int) -> Result<Value,
+        Error> {
+        guard let batch = mapped[i] else {
+            return .ok(self.nodes_[i].value)
+        }
+        let part = self.narrow(batch, 0, start: j, count: 1)?
+        let x = self.squeeze(part, 0)?
+        return self.contiguous(x)
+    }
+
+    mutating func lift_lanes(
+        _ n: Node,
+        _ mapped: ReadSpan<Optional<Value>>,
+        _ m: Int,
+        _ size: Shape
+    ) -> Result<Value, Error> {
+        var parts = core.buffer<Value>(capacity: m)
+        for j in 0..<m {
+            let x = self.lane(n.a, mapped, j)?
+            let y = if n.a == n.b { x } else { self.lane(n.b, mapped, j)? }
+            if n.op == op_rms_grad {
+                let g = self.lane(n.c, mapped, j)?
+                parts.append(self.multi(n.op, x, y, g, g, n.value.size, factor: n.factor)?)
+            } else {
+                parts.append(
+                    self.raw(
+                        n.op,
+                        x,
+                        y,
+                        n.value.size,
+                        arg: n.arg,
+                        factor: n.factor,
+                        bias: n.bias,
+                        sequence: n.sequence,
+                        info: n.info,
+                        dtype: n.value.dtype
+                    )?
+                )
+            }
+        }
+        let flat = self.join_range(parts.span())?
+        return self.reshape(flat, size)
+    }
+
+    mutating func join_range(_ parts: ReadSpan<Value>) -> Result<Value, Error> {
+        if parts.count == 1 {
+            return .ok(parts[0])
+        }
+        let mid = parts.count / 2
+        let a = self.join_range(parts[0..<mid])?
+        let b = self.join_range(parts[mid..<parts.count])?
+        return self.join(a, b)
+    }
+}

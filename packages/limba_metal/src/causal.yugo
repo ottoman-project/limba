@@ -1,0 +1,185 @@
+import core
+import gpu
+import tile
+import limba as l
+
+@kernel(.group)
+func causal64(
+    _ g: gpu.GroupInfo,
+    _ queries: tile.Matrix<f32>,
+    _ keys: tile.Matrix<f32>,
+    _ values: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>,
+    _ repeat_count: Int,
+    _ scale: f32,
+    _ sequence: Int
+) {
+    let (row, column) = g.block_origin(32, 64, columns: result.column_count())
+    let kv = column / 64 / repeat_count * 64
+    let neg = core.f32_from_bits(0xff800000)
+    let q = queries.block<32, 64>(row, column)
+    var peak = tile.Block<f32, 32, 1>.filled(neg)
+    var sum = tile.Block<f32, 32, 1>.zeros()
+    var output = tile.Block<f32, 32, 64>.zeros()
+    var offset = row - row % sequence
+    while offset <= row {
+        var score = (q @ keys.block<32, 64>(offset, kv).transposed()) * scale
+        if offset == row {
+            score = score.mask_causal(query: row, key: offset, neg)
+        }
+        let top = peak.maximum(score.row_max())
+        let weight = score.subtract_rows(top).exp2<tile.PreciseExp>()
+        let prior = (peak - top).exp2<tile.PreciseExp>()
+        output = output.multiply_rows(prior)
+        output += weight.convert<f32>() @ values.block<32, 64>(offset, kv)
+        sum = sum * prior + weight.row_sum()
+        peak = top
+        offset += 32
+    }
+    result.store(output.divide_rows(sum))
+}
+
+func tiled_causal(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) {
+    let width = d.size.cols
+    let kv = width / Int(d.factor)
+    let count = ((d.size.rows + 31) / 32) * (width / 64)
+    let factor: f32 = 0.18033688011112042
+    batch.run_groups(
+        causal64,
+        groups: (count, 1, 1),
+        (
+            tile.Matrix<f32>.of(q, columns: width),
+            tile.Matrix<f32>.of(k, columns: kv),
+            tile.Matrix<f32>.of(v, columns: kv),
+            tile.MatrixWrite<f32>.of(consume y, columns: width),
+            Int(d.factor),
+            factor,
+            d.sequence
+        )
+    )
+}
+
+// Starts can move backwards within a tile, so its earliest visible key may
+// belong to any of the 32 queries.
+@kernel
+func packed_bounds(
+    _ t: gpu.ThreadInfo,
+    _ starts: ReadSpan<f32>,
+    _ bounds: gpu.GridWrite<f32>,
+    _ sequence: Int
+) {
+    let i = Int(t.global_index.value)
+    if Int(t.group_index.value) < starts.count / 32 {
+        let first = l.token_index(starts[i], i % sequence + 1, true)
+        let low = gpu.subgroup_min(f32(core.max(0, first) / 32 * 32))
+        bounds.write(t.global_index, low)
+    } else if i < bounds.count() {
+        let j = i - starts.count
+        let r = j / 32
+        let first = l.token_index(starts[r], r % sequence + 1, true)
+        bounds.write(
+            t.global_index,
+            f32(j % 32 + 1 - (if first < 0 { sequence } else { first }))
+        )
+    }
+}
+
+// Start on the diagonal so each valid row has a finite maximum before it
+// encounters a fully masked tile.
+@kernel(.group)
+func packed64(
+    _ g: gpu.GroupInfo,
+    _ queries: tile.Matrix<f32>,
+    _ keys: tile.Matrix<f32>,
+    _ values: tile.Matrix<f32>,
+    _ bounds: ReadSpan<f32>,
+    _ strip: tile.Matrix<f32>,
+    _ result: tile.MatrixWrite<f32>,
+    _ repeat_count: Int,
+    _ scale: f32,
+    _ sequence: Int
+) {
+    let (row, column) = g.block_origin(32, 64, columns: result.column_count())
+    let kv = column / 64 / repeat_count * 64
+    let neg = core.f32_from_bits(0xff800000)
+    let q = queries.block<32, 64>(row, column)
+    let edge = strip.block<32, 32>(row, 0)
+    var peak = tile.Block<f32, 32, 1>.filled(neg)
+    var sum = tile.Block<f32, 32, 1>.zeros()
+    var output = tile.Block<f32, 32, 64>.zeros()
+    let base = row - row % sequence
+    let first = base + Int(bounds[row])
+    var offset = row
+    while offset >= first {
+        // max(key - start + 1, 0) is positive exactly on the visible
+        // side of the left edge. Subtraction leaves either zero or -inf.
+        let delta = edge + tile.Block<f32, 32, 32>.filled(f32(offset - base))
+        let valid = delta.maximum(tile.Block<f32, 32, 32>.zeros())
+        let mask = valid.replacing(0.0, with: neg) - valid
+        var score = (q @ keys.block<32, 64>(offset, kv).transposed()) * scale + mask
+        if offset == row {
+            score = score.mask_causal(query: row, key: offset, neg)
+        }
+        let top = peak.maximum(score.row_max())
+        let weight = score.subtract_rows(top).exp2<tile.PreciseExp>()
+        let prior = (peak - top).exp2<tile.PreciseExp>()
+        output = output.multiply_rows(prior)
+        output += weight.convert<f32>() @ values.block<32, 64>(offset, kv)
+        sum = sum * prior + weight.row_sum()
+        peak = top
+        offset -= 32
+    }
+    result.store(output.divide_rows(sum))
+}
+
+func packed_tiles(_ d: l.Dispatch) -> Bool {
+    return d.op == l.op_grouped && d.bias == 0 && d.arg == 64 && d.index_words && d.sequence % 32 ==
+        0 && d.sequence <= 1024
+}
+func tiled_packed(
+    _ batch: inout gpu.Batch,
+    _ d: l.Dispatch,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    _ scratch: WriteSpan<MetalBuffer>
+) {
+    let rows = d.size.rows
+    let width = d.size.cols
+    let kv = width / Int(d.factor)
+    let tmp = scratch[0].write()
+    batch.run(
+        packed_bounds,
+        grid: (rows * 33, 1, 1),
+        group: (32, 1, 1),
+        (starts, inout tmp[0..<rows * 33], d.sequence)
+    )
+    let bounds = scratch[0].read()
+    let factor: f32 = 0.18033688011112042
+    batch.run_groups(
+        packed64,
+        groups: (rows / 32 * (width /
+                64), 1, 1),
+        (
+            tile.Matrix<f32>.of(q, columns: width),
+            tile.Matrix<f32>.of(k, columns: kv),
+            tile.Matrix<f32>.of(v, columns: kv),
+            bounds[0..<rows],
+            tile.Matrix<f32>.of(bounds[rows..<rows *
+                    33], columns: 32),
+            tile.MatrixWrite<f32>.of(consume y, columns: width),
+            Int(d.factor),
+            factor,
+            d.sequence
+        )
+    )
+}

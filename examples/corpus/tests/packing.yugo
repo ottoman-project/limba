@@ -1,0 +1,86 @@
+import core
+import math
+import limba as l
+import limba_text as tokens
+import limba_models as models
+import limba_cpu as cpu
+import limba_nn as nn
+import limba_interp as inspect
+
+@test func packed_isolation_and_gradients() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 91))
+    var hooks = inspect.Pass()
+    let config = models.Config(vocabulary: 8, sequence: 6, width: 4, heads: 1, layers: 1)
+    let net = models.packed_decoder(&tape, &p, config, &hooks)?
+    let grad = tape.backward(net.loss)?
+    var values = core.buffer<l.Value>(capacity: 32)
+    values.append(net.decoder.logits)
+    values.append(net.loss)
+    for param in p.items() {
+        values.append(grad.get(param.value)?)
+    }
+    var session = cpu.Cpu().prepare(tape.plan(values.span())?)?
+    p.bind(&session)?
+    let a = core.array_from<u16, 4>([6, 1, 2, 7])
+    let b = core.array_from<u16, 3>([6, 3, 7])
+    let other = core.array_from<u16, 4>([6, 5, 4, 7])
+    var batch = tokens.PackedBatch.create(sequence: 6, batch: 1)?
+    var results = core.buffer<l.Matrix>(capacity: values.count() * 4)
+    for i in 0..<4 {
+        batch.clear()
+        if i == 3 {
+            batch.segment(other.span(), prompt: 1)?
+        } else if i != 2 {
+            batch.segment(a.span(), prompt: 1)?
+        }
+        if i != 1 {
+            batch.segment(b.span(), prompt: 1)?
+        }
+        batch.pad(to: 1)?
+        net.bind(&session, batch)?
+        session.run(.replay)?
+        for value in values.span() {
+            results.append(session.download(value)?)
+        }
+        let y = results[i * values.count()]
+        var sum: f64 = 0
+        for row in 0..<6 {
+            let r = batch.rows()[row]
+            if !r.supervise {
+                continue
+            }
+            var denom: f64 = 0
+            for col in 0..<8 {
+                denom += math.exp(f64(y.get(row, col)?))
+            }
+            sum += math.log(denom) - f64(y.get(row, Int(r.target))?)
+        }
+        let actual = results[i * values.count() + 1].get(0, 0)?
+        assert(core.abs(f64(actual) - sum / f64(batch.valid())) < 0.00001)
+    }
+    let n = values.count()
+    for row in 0..<5 {
+        for col in 0..<8 {
+            let actual = results[0].get(row, col)?
+            let separate = if row < 3 {
+                results[n].get(row, col)?
+            } else { results[2 * n].get(row - 3, col)? }
+            assert(core.abs(actual - separate) < 0.00001)
+            if row >= 3 {
+                let changed = results[3 * n].get(row, col)?
+                assert(actual == changed)
+            }
+        }
+    }
+    for j in 1..<n {
+        let packed = results[j].dense()
+        let first = results[n + j].dense()
+        let second = results[2 * n + j].dense()
+        for i in 0..<packed.count() {
+            let expected = (2.0 * f64(first[i]) + f64(second[i])) / 3.0
+            assert(core.abs(f64(packed[i]) - expected) < 0.00002)
+        }
+    }
+    return .ok(())
+}

@@ -1,0 +1,62 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+struct Cube: l.TensorFunction {
+    func build(_ t: inout l.Tape, _ args: ReadSpan<l.Value>) -> Result<core.Array<l.Value>,
+        l.Error> {
+        if args.count != 1 {
+            return .err(.invalid_binding)
+        }
+        let x = args[0]
+        let x2 = t.mul(x, x)?
+        let y = t.mul(x2, x)?
+        return .ok(core.array_from<l.Value, 1>([y]))
+    }
+}
+
+struct ResidualLoss: l.TensorFunction {
+    func build(_ t: inout l.Tape, _ args: ReadSpan<l.Value>) -> Result<core.Array<l.Value>,
+        l.Error> {
+        if args.count != 2 {
+            return .err(.invalid_binding)
+        }
+        let y = t.matmul(args[1], args[0])?
+        let square = t.mul(y, y)?
+        let loss = t.sum(square)?
+        return .ok(core.array_from<l.Value, 2>([loss, y]))
+    }
+}
+
+func functional<B: l.Backend>(_ backend: borrowing B) -> Result<(), l.Error> {
+    let second = l.grad(l.grad(Cube()))
+    let map = l.vmap(consume second, in_axes: core.read_span([l.Axis.mapped(-1)]))
+    let nested = l.vmap(
+        consume map,
+        in_axes: core.read_span([l.Axis.mapped(1)]),
+        out_axis: -1
+    )
+    let port = l.Port(size: l.shape([2, 3])?)
+    var s = nested.prepare(backend, core.read_span([port]))?
+    let x = l.Matrix.of(port.size, [1, -2, 3, 4, -1, 0])?
+    let y = s.run(core.read_span([x]))?
+    close(y[0], core.read_span([f32(6), -12, 18, 24, -6, 0]))?
+
+    let axes = [l.Axis.shared, l.Axis.mapped(0)]
+    let per = l.vmap(l.value_and_grad(ResidualLoss()), in_axes: core.read_span(axes))
+    let w = l.Port(size: l.shape([2, 1])?)
+    let data = l.Port(size: l.shape([3, 1, 2])?)
+    var individual = per.prepare(backend, core.read_span([w, data]))?
+    let weight = l.Matrix.of(w.size, [2, -1])?
+    let samples = l.Matrix.of(data.size, [1, 2, 0, 3, 1, -2])?
+    let result = individual.run(core.read_span([weight, samples]))?
+    close(result[0], core.read_span([f32(0), 9, 16]))?
+    close(result[1], core.read_span([f32(0), -3, 4]))?
+    close(result[2], core.read_span([f32(0), 0, 0, -18, 8, -16]))?
+    print("nested vmap and individual parameter gradients \(result[2].dense())")
+    return .ok(())
+}
+
+@test func functions() -> Result<(), l.Error> {
+    return functional(cpu.Cpu())
+}

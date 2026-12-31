@@ -1,0 +1,33 @@
+import core
+import io
+import limba as l
+import limba_cpu as cpu
+
+@test func fit_line() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let x = tape.input(l.shape([2])?)?
+    let y = tape.input(x.size)?
+    let w = tape.input(l.scalar(), trainable: true)?
+
+    let prediction = tape.mul(w, x)?
+    let negative_y = tape.affine(y, -1)?
+    let residual = tape.add(prediction, negative_y)?
+    let squared = tape.mul(residual, residual)?
+    let loss = tape.sum(squared)?
+    let gradient = tape.grad(loss, wrt: w)?
+    let change = tape.affine(gradient, -0.05)?
+    let next_w = tape.add(w, change)?
+
+    let plan = tape.plan(core.read_span([next_w]))?
+    var session = cpu.Cpu().prepare(plan)?
+    session.upload(x, l.Matrix.of(x.size, [1, 2])?)?
+    session.upload(y, l.Matrix.of(y.size, [2, 4])?)?
+    session.upload(w, l.full(w.size, 0)?)?
+    for _ in 0..<4 {
+        session.run(.replay)?
+        session.advance(w, next_w)?
+        print("w = \(session.download(w)?.get(0, 0)?)")
+    }
+    assert(session.download(w)?.get(0, 0)? == 1.875)
+    return .ok(())
+}

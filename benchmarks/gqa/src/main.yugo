@@ -1,0 +1,259 @@
+import core
+import io
+import system
+import limba as l
+import limba_cpu as cpu
+import limba_metal as metal
+import limba_models as models
+import limba_interp as inspect
+
+func micros() -> Result<f64, l.Error> uses system.Clock {
+    guard case .ok(let t) = system.Clock.monotonic() else {
+        return .err(.device)
+    }
+    return .ok(f64(t.seconds) * 1000000.0 + f64(t.nanoseconds) * 0.001)
+}
+func time<S: l.Session>(_ session: inout S) -> Result<f64, l.Error> uses system.Clock {
+    let begin = micros()?
+    session.run(.replay)?
+    return .ok(micros()? - begin)
+}
+func compare<B: l.Backend>(_ backend: B, _ rows: Int, _ measure: Bool) -> Result<(), l.Error>
+    uses system.Clock {
+    var t = l.Tape.create()
+    let c = models.LlamaConfig(
+        vocabulary: 49152,
+        width: 576,
+        hidden: 1536,
+        layers: 30,
+        heads: 9,
+        kv_heads: 3,
+        context: 8192,
+        epsilon: 1e-5,
+        theta: 100000,
+        tied: true,
+        bos: 0,
+        eos: 0
+    )
+    let q = t.input(l.matrix_shape(rows, c.width))?
+    let k = t.input(l.matrix_shape(rows, c.kv()))?
+    let v = t.input(k.size)?
+    let starts = t.input(l.matrix_shape(rows, 1))?
+    let grouped = t.projected_attention(q, k, v, starts: starts, head: c.head())?
+    var hooks = inspect.Pass()
+    let explicit = models.explicit_attention(&t, &hooks, 0, c, q, k, v, starts)?
+    let fast = t.plan(core.read_span([grouped]))?
+    let reference = t.plan(core.read_span([explicit]))?
+    var a = backend.prepare(fast)?
+    var b = backend.prepare(reference)?
+    var rng = l.Key(state: 98)
+    for x in [q, k, v, starts] {
+        let data = if x.size.cols ==
+            1 { l.full(x.size, 0)? } else { rng.matrix(x.size, scale: 1)? }
+        a.upload(x, data)?
+        b.upload(x, data)?
+    }
+    a.run(.replay)?
+    b.run(.replay)?
+    let x = a.download(grouped)?.dense()
+    let y = b.download(explicit)?.dense()
+    var error: f32 = 0
+    for i in 0..<x.count() {
+        let diff = core.abs(x[i] - y[i])
+        if !core.is_finite(diff) || diff > 1e-4 {
+            return .err(.invalid_data)
+        }
+        error = core.max(diff, error)
+    }
+    print(
+        "rows \(rows) grouped_bytes \(fast.bytes) explicit_bytes \(reference.bytes) max_error \(error)"
+    )
+    let trials = if measure { 5 } else { 0 }
+    for i in 0..<trials {
+        var left: f64 = 0
+        var right: f64 = 0
+        if i % 2 == 0 {
+            left = time(&a)?
+            right = time(&b)?
+        } else {
+            right = time(&b)?
+            left = time(&a)?
+        }
+        print("rows \(rows) grouped_us \(left) explicit_us \(right)")
+    }
+    var origins = core.buffer<f32>(capacity: rows)
+    for i in 0..<rows {
+        origins.append(f32(i / 13 * 13))
+    }
+    let packed = l.Matrix.from(starts.size, consume origins)?
+    a.upload(starts, packed)?
+    b.upload(starts, packed)?
+    a.run(.replay)?
+    b.run(.replay)?
+    let seg = a.download(grouped)?.dense()
+    let other = b.download(explicit)?.dense()
+    var delta: f32 = 0
+    for i in 0..<seg.count() {
+        let diff = core.abs(seg[i] - other[i])
+        if !core.is_finite(diff) || diff > 1e-4 {
+            return .err(.invalid_data)
+        }
+        delta = core.max(diff, delta)
+    }
+    print("rows \(rows) segmented_max_error \(delta)")
+    return .ok(())
+}
+func run() -> Result<(), l.Error> uses system.Clock, system.Environment {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()) else {
+        return .err(.invalid_data)
+    }
+    var windows_time = false
+    var long_windows = false
+    var flash = false
+    var diagnostic = false
+    var json = false
+    var reverse = false
+    var matrix = false
+    var local = false
+    var measure = true
+    var hardware = false
+    for i in 1..<args.count() {
+        if core.bytes_equal(args[i].span(), core.string_bytes("--verify")) {
+            measure = false
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--windows")) {
+            windows_time = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--long-windows")) {
+            long_windows = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--flash")) {
+            flash = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--inspect")) {
+            diagnostic = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--json")) {
+            json = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--backward")) {
+            reverse = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--projections")) {
+            matrix = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--local-products")) {
+            local = true
+        } else if core.bytes_equal(args[i].span(), core.string_bytes("--metal")) {
+            hardware = true
+        } else {
+            return .err(.invalid_data)
+        }
+    }
+    if diagnostic {
+        var tape = l.Tape.create()
+        let x = tape.input(l.shape([2, 32, 128])?, trainable: true)?
+        let w = tape.input(l.matrix_shape(128, 128))?
+        let y = tape.matmul(x, w)?
+        let q = tape.split_heads(y, head: 64)?
+        let origin = tape.input(l.matrix_shape(2, 32), dtype: .int32)?
+        let heads = tape.grouped_attention(q, q, q, starts: origin)?
+        let packed = tape.contiguous(heads)?
+        let out = tape.merge_heads(heads)?
+        let grad = tape.vjp(out, seed: x)?.get(x)?
+        let p = tape.plan(core.read_span([packed, out, grad]))?
+        let starts = l.Indices.from(origin.size, core.buffer_zeroed<i32>(count: 64))?
+        if hardware {
+            var s = metal.Metal().prepare(p)?
+            s.upload_indices(origin, starts)?
+            s.inspect(json: json)
+        } else {
+            var s = cpu.Cpu(workers: 4).prepare(p)?
+            s.upload_indices(origin, starts)?
+            s.inspect(json: json)
+        }
+        return .ok(())
+    }
+    if json {
+        return .err(.invalid_data)
+    }
+    if long_windows {
+        for seq in [256, 512, 1024] {
+            if hardware {
+                windows(metal.Metal(flash: flash), 1024 / seq, seq, true)?
+            } else {
+                windows(cpu.Cpu(workers: 4), 1024 / seq, seq, true)?
+            }
+        }
+        return .ok(())
+    }
+    if windows_time {
+        if hardware {
+            return windows(metal.Metal(flash: flash), 8, 128, true)
+        }
+        return windows(cpu.Cpu(workers: 4), 8, 128, true)
+    }
+    if local {
+        if !hardware {
+            return .err(.invalid_data)
+        }
+        return local_products()
+    }
+    if matrix {
+        if hardware {
+            return projections(metal.Metal())
+        }
+        return projections(cpu.Cpu(workers: 4))
+    }
+    if !measure {
+        if hardware {
+            engine_cases(metal.Metal())?
+        } else {
+            engine_cases(cpu.Cpu(workers: 4))?
+        }
+        print("ranked values passed")
+        for pair in [
+            (2, 31),
+            (4, 65),
+            (8, 128),
+            (16, 96),
+            (2, 224),
+            (4, 256),
+            (2, 257),
+            (1, 512),
+            (1, 1024)
+        ] {
+            if hardware {
+                windows(metal.Metal(flash: flash), pair.0, pair.1, false)?
+            } else {
+                windows(cpu.Cpu(workers: 4), pair.0, pair.1, false)?
+            }
+        }
+        for rows in [32, 65, 96, 128, 256] {
+            if hardware {
+                backward(metal.Metal(), rows, false)?
+            } else {
+                backward(cpu.Cpu(workers: 4), rows, false)?
+            }
+        }
+        if reverse {
+            return .ok(())
+        }
+    }
+    for rows in [32, 65, 128, 512, 1024] {
+        if !measure && rows > 128 {
+            continue
+        }
+        if reverse {
+            if hardware {
+                backward(metal.Metal(), rows, measure)?
+            } else {
+                backward(cpu.Cpu(workers: 4), rows, measure)?
+            }
+        } else if hardware {
+            compare(metal.Metal(), rows, measure)?
+        } else {
+            compare(cpu.Cpu(workers: 4), rows, measure)?
+        }
+    }
+    return .ok(())
+}
+func main() -> Int {
+    if case .err(let e) = run() {
+        print("\(e)")
+        return 1
+    }
+    return 0
+}

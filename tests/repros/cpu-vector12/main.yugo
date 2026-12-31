@@ -1,0 +1,85 @@
+import core
+import io
+import simd
+import system
+
+typealias V12 = simd.Vector<f32, 12>
+
+@inline(.never)
+func wide(_ a: ReadSpan<f32>, _ b: ReadSpan<V12>, _ out: WriteSpan<f32>) {
+    let rhs = b[0..<a.count]
+    var sum: V12 = [0; 12]
+    for p in 0..<a.count {
+        let x: V12 = [a[p]; 12]
+        sum = core.fma(rhs[p], x, sum)
+    }
+    simd.store(sum, into: consume out, at: 0)
+}
+
+@inline(.never)
+func split(_ a: ReadSpan<f32>, _ b: ReadSpan<V12>, _ out: WriteSpan<f32>) {
+    let rhs = b[0..<a.count]
+    var lo: simd.Vector<f32, 8> = [0; 8]
+    var hi: simd.Vector<f32, 4> = [0; 4]
+    for p in 0..<a.count {
+        let r = rhs[p].lanes
+        let first: simd.Vector<f32, 8> = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]
+        let last: simd.Vector<f32, 4> = [r[8], r[9], r[10], r[11]]
+        let x: simd.Vector<f32, 8> = [a[p]; 8]
+        let y: simd.Vector<f32, 4> = [a[p]; 4]
+        lo = core.fma(first, x, lo)
+        hi = core.fma(last, y, hi)
+    }
+    simd.store(lo, into: inout out[0..<8], at: 0)
+    simd.store(hi, into: inout out[8..<12], at: 0)
+}
+
+func now() -> f64 uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let t):
+            return f64(t.seconds) * 1e6 + f64(t.nanoseconds) * 0.001
+        case .err(_):
+            return -1
+    }
+}
+
+func main() -> Int {
+    let k = 256
+    let zero: V12 = [0; 12]
+    var a = core.buffer_zeroed<f32>(count: k)
+    var b = core.buffer_repeating(zero, count: k)
+    var out = core.buffer_zeroed<f32>(count: 12)
+    for p in 0..<k {
+        a[p] = f32(p % 19 - 9) / 16
+        for j in 0..<12 {
+            b[p].lanes[j] = f32((p * 3 + j * 7) % 31 - 15) / 32
+        }
+    }
+    for round in 0..<8 {
+        for h in 0..<2 {
+            let kind = if round % 2 == 0 { h } else { 1 - h }
+            let start = now()
+            for i in 0..<1024 {
+                a[0] = f32(i) / 1024
+                if kind == 0 {
+                    wide(a.span(), b.span(), out.mutable_span())
+                } else {
+                    split(a.span(), b.span(), out.mutable_span())
+                }
+            }
+            let elapsed = now() - start
+            assert(start > 0 && elapsed > 0)
+            for c in 0..<12 {
+                var total: f64 = 0
+                for p in 0..<k {
+                    total += f64(a[p]) * f64(b[p].lanes[c])
+                }
+                assert(total == f64(out[c]))
+            }
+            if round > 0 {
+                print("variant \(kind) us \(elapsed / 1024)")
+            }
+        }
+    }
+    return 0
+}

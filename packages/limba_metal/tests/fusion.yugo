@@ -1,0 +1,69 @@
+import core
+import limba as l
+import limba_metal as metal
+
+@test func norm_and_activation_fusion() -> Result<(), l.Error> {
+    for rows in [1, 35] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(rows, 37))?
+        let gain = t.input(l.matrix_shape(1, 37))?
+        let bias = t.input(gain.size)?
+        let norm = t.unary(l.op_norm, x)?
+        let affine = t.add(t.mul(norm, gain)?, bias)?
+        let pre = t.add(affine, gain)?
+        let act = t.unary(l.op_gelu, pre)?
+        let plan = t.plan(core.read_span([act]))?
+        var s = metal.Metal().prepare(plan)?
+        var ref = metal.Metal(fused: false).prepare(plan)?
+        assert(s.dispatch_count() == 2)
+        assert(ref.dispatch_count() == (if rows == 1 { 5 } else { 8 }))
+        var key = l.Key(state: 943)
+        for slot in [x, gain, bias] {
+            let data = key.matrix(slot.size, scale: 3)?
+            s.upload(slot, data)?
+            ref.upload(slot, data)?
+        }
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            s.run(mode)?
+            ref.run(mode)?
+            exact(s.download(act)?, ref.download(act)?)
+        }
+    }
+    return .ok(())
+}
+
+@test func retained_activation_and_gain_gradient() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(33, 35))?
+    let g = t.input(x.size)?
+    let bias = t.input(l.matrix_shape(1, 35))?
+    let norm = t.unary(l.op_norm, x)?
+    let scaled = t.add(t.mul(norm, g)?, bias)?
+    let pre = t.add(scaled, bias)?
+    let act = t.unary(l.op_gelu, pre)?
+    let grad = t.sum_rows(t.mul(norm, act)?)?
+    let plan = t.plan(core.read_span([pre, act, grad]))?
+    var s = metal.Metal().prepare(plan)?
+    var ref = metal.Metal(fused: false).prepare(plan)?
+    let serial = metal.Metal(ordered_sums: true).prepare(plan)?
+    assert(s.dispatch_count() == 4 && serial.dispatch_count() == 5)
+    var key = l.Key(state: 853)
+    for slot in [x, g, bias] {
+        let data = key.matrix(slot.size, scale: 0.8)?
+        s.upload(slot, data)?
+        ref.upload(slot, data)?
+    }
+    for mode in [l.Mode.eager, l.Mode.replay] {
+        ref.run(mode)?
+        s.run_prefix(through: pre, mode: mode)?
+        exact(s.download(pre)?, ref.download(pre)?)
+        if case .ok(_) = s.download(act) {
+            return .err(.invalid_data)
+        }
+        s.run(mode)?
+        for out in [pre, act, grad] {
+            exact(s.download(out)?, ref.download(out)?)
+        }
+    }
+    return .ok(())
+}

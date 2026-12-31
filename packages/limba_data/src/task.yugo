@@ -1,0 +1,157 @@
+import core
+import system
+import limba as l
+import limba_models as models
+import limba_train as train
+import limba_text as tokens
+import limba_nn as nn
+
+public protocol LanguageModel: nn.TrainableModel {
+    func vocabulary() -> Int
+    func token_losses() -> l.Value
+    func bind<S: l.Session>(_ session: inout S, _ batch: borrowing tokens.PackedBatch)
+        -> Result<(), l.Error>
+}
+
+public enum BuiltinLanguageModel: LanguageModel {
+    public typealias Input = tokens.PackedBatch
+    public typealias Output = l.Matrix
+    public func outputs() -> core.Array<l.Value> {
+        return nn.single(self.token_losses())
+    }
+    public func read<S: l.Session>(_ s: borrowing S) -> Result<l.Matrix, l.Error> {
+        return s.download(self.token_losses())
+    }
+    public func feed<S: l.Session>(_ s: inout S, _ input: borrowing tokens.PackedBatch)
+        -> Result<(), l.Error> {
+        return self.bind(&s, input)
+    }
+    case learned(models.PackedDecoder)
+    case rotary(models.PackedLlama)
+    public func vocabulary() -> Int {
+        switch self {
+            case .learned(let net):
+                return net.decoder.config.vocabulary
+            case .rotary(let net):
+                return net.decoder.config.vocabulary
+        }
+    }
+    public func token_losses() -> l.Value {
+        switch self {
+            case .learned(let net):
+                return net.losses
+            case .rotary(let net):
+                return net.losses
+        }
+    }
+    public func objective() -> l.Value {
+        switch self {
+            case .learned(let net):
+                return net.loss
+            case .rotary(let net):
+                return net.loss
+        }
+    }
+    public func bind<S: l.Session>(_ session: inout S, _ batch: borrowing tokens.PackedBatch)
+        -> Result<(), l.Error> {
+        switch self {
+            case .learned(let net):
+                return net.bind(&session, batch)
+            case .rotary(let net):
+                return net.bind(&session, batch)
+        }
+    }
+}
+public typealias CorpusTask = PackedTask<BuiltinLanguageModel>
+public struct PackedTask<M: LanguageModel>: train.TrainTask {
+    let model: M
+    var loader: DataLoader
+    var batch: tokens.PackedBatch
+    public static func create(
+        _ corpus: Corpus,
+        _ model: models.PackedDecoder,
+        seed: u64 = 67,
+        position: Int = 0,
+        validation: Bool = false
+    ) -> Result<CorpusTask, l.Error> uses system.Files {
+        return CorpusTask.prepare(
+            corpus,
+            .learned(model),
+            seed: seed,
+            position: position,
+            validation: validation
+        )
+    }
+    public static func prepare(
+        _ corpus: Corpus,
+        _ model: M,
+        seed: u64 = 67,
+        position: Int = 0,
+        validation: Bool = false
+    ) -> Result<PackedTask<M>, l.Error> uses system.Files {
+        let size = model.token_losses().size
+        if model.vocabulary() != corpus.vocabulary() || size.rank != 2 || size.dim(1)? !=
+            corpus.sequence {
+            return .err(.shape)
+        }
+        let count = size.dim(0)?
+        let loader = DataLoader.create(
+            corpus,
+            validation: validation,
+            seed: seed,
+            position: position
+        )?
+        let batch = tokens.PackedBatch.create(sequence: corpus.sequence, batch: count)?
+        return .ok(
+            PackedTask<M>(model: consume model, loader: consume loader, batch: consume batch)
+        )
+    }
+    public mutating func limit_supervision(to count: Int) -> Result<(), l.Error> {
+        return self.batch.limit_supervision(to: count)
+    }
+    public mutating func next(key: inout u64) -> Result<train.BatchInfo, l.Error> {
+        let remaining = self.loader.remaining()
+        let n = self.loader.next(&self.batch)?
+        var occupied = 0
+        for row in self.batch.rows() {
+            if row.position >= 0 {
+                occupied += 1
+            }
+        }
+        return .ok(
+            train.BatchInfo(
+                examples: n,
+                weight: self.batch.valid(),
+                inputs: occupied,
+                tokens: self.batch.valid(),
+                end_epoch: n == remaining
+            )
+        )
+    }
+    public func bind<S: l.Session>(_ session: inout S) -> Result<(), l.Error> {
+        return self.model.bind(&session, self.batch)
+    }
+}
+
+public func decoder_groups(
+    _ parameters: borrowing nn.Parameters,
+    decay: f32,
+    no_decay: Bool = false,
+    freeze_embeddings: Bool = false,
+    frozen_layers: Int = 0,
+    embedding_multiplier: f32 = 1
+) -> core.Array<train.Assignment> {
+    var groups = core.buffer<train.Assignment>(capacity: parameters.items().count)
+    for p in parameters.items() {
+        let embedding = p.layer == -1
+        let frozen = if embedding { freeze_embeddings } else { p.layer < frozen_layers }
+        let regularize = !no_decay || embedding || p.value.size.rows > 1
+        let rule = train.Group(
+            multiplier: if embedding { embedding_multiplier } else { 1 },
+            decay: if regularize { decay } else { 0 },
+            frozen: frozen
+        )
+        groups.append(train.Assignment(index: groups.count(), group: rule))
+    }
+    return core.freeze(consume groups)
+}

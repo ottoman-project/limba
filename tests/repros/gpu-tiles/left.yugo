@@ -1,0 +1,19 @@
+import gpu
+import tile
+
+@kernel(.group)
+func left_product(
+    _ group: gpu.GroupInfo,
+    _ a: tile.Matrix<f32>,
+    _ b: tile.Matrix<f32>,
+    _ y: tile.MatrixWrite<f32>
+) {
+    let (row, col) = group.block_origin(32, 32, columns: y.column_count())
+    var sum = tile.Block<f32, 32, 32>.zeros()
+    sum += a.block<32, 32>(0, row).transposed() @ b.block<32, 32>(0, col)
+    y.store(sum)
+}
+
+func main() -> Int {
+    return 0
+}

@@ -1,0 +1,188 @@
+import core
+import system
+import limba as l
+import limba_text as tokens
+import limba_train as train
+
+func order(_ count: Int, _ seed: u64, _ shuffle: Bool) -> Result<core.Array<Int>, l.Error> {
+    if shuffle {
+        var sampler = train.EpochSampler.create(count: count, seed: seed)?
+        return sampler.next(batch: count)
+    }
+    var ids = core.buffer<Int>(capacity: count)
+    for i in 0..<count {
+        ids.append(i)
+    }
+    return .ok(core.freeze(consume ids))
+}
+
+public struct DataLoader {
+    let dir: system.Directory
+    let split: Partition
+    let sequence: Int
+    let vocabulary: Int
+    let width: Int
+    let seed: u64
+    let shuffle: Bool
+    var position_: Int
+    var shards: core.Array<Int>
+    var shard: Int = 0
+    var offsets: core.Buffer<Int>
+    var data: core.Array<u8>
+    var next_: Int = 0
+    var segment: core.Buffer<u32>
+
+    public static func create(
+        _ corpus: Corpus,
+        validation: Bool = false,
+        seed: u64 = 67,
+        position: Int = 0,
+        shuffle: Bool = true
+    ) -> Result<DataLoader, l.Error> uses system.Files {
+        let split = if validation { corpus.validation } else { corpus.training }
+        let count = split.stats.windows
+        if count < 1 || position < 0 {
+            return .err(.invalid_data)
+        }
+        let root = directory(corpus.path.span())?
+        let name: StaticString = if validation { "validation" } else { "train" }
+        let dir = child(root, core.string_bytes(name), create: false)?
+        let empty = core.buffer<Int>(capacity: 0)
+        var loader = DataLoader(
+            dir: consume dir,
+            split: split,
+            sequence: corpus.sequence,
+            vocabulary: corpus.vocabulary(),
+            width: corpus.id_width(),
+            seed: seed,
+            shuffle: shuffle &&
+                !validation,
+            position_: position,
+            shards: core.freeze(consume empty),
+            offsets: core.buffer<Int>(capacity: 0),
+            data: copy_bytes(core.string_bytes("")),
+            segment: core.buffer<u32>(capacity: corpus.sequence + 1)
+        )
+        loader.epoch()?
+        return .ok(consume loader)
+    }
+    public func position() -> Int {
+        return self.position_
+    }
+    public func remaining() -> Int {
+        return self.split.stats.windows - self.position_ % self.split.stats.windows
+    }
+    func epoch_seed() -> u64 {
+        return self.seed &+ (
+            u64(self.position_ / self.split.stats.windows) &* 0xd1b54a32d192ed03
+        )
+    }
+    mutating func epoch() -> Result<(), l.Error> {
+        self.shards = order(self.split.shards.count(), self.epoch_seed(), self.shuffle)?
+        self.shard = 0
+        self.next_ = self.position_ % self.split.stats.windows
+        while self.next_ >= self.split.shards[self.shards[self.shard]].windows {
+            self.next_ -= self.split.shards[self.shards[self.shard]].windows
+            self.shard += 1
+        }
+        self.offsets.clear()
+        return .ok(())
+    }
+    mutating func load() -> Result<(), l.Error> {
+        let index = self.shards[self.shard]
+        let meta = self.split.shards[index]
+        let name = shard_name(index)
+        self.data = copy_bytes(core.string_bytes(""))
+        let file = train.load(self.dir, name: name.span(), limit: meta.bytes)?
+        let bytes = file.span()
+        if bytes.count != meta.bytes || fingerprint(bytes) != meta.hash || word(bytes, 0) !=
+            (if self.width == 4 { shard_v2 } else { shard_v1 }) || word(bytes, 8) !=
+            u64(self.sequence) || meta.windows > (bytes.count - 56) / 12 {
+            return .err(.invalid_data)
+        }
+        let permutation = order(
+            meta.windows,
+            self.epoch_seed() ^ (u64(index + 1) &* 0x9e3779b97f4a7c15),
+            self.shuffle
+        )?
+        self.offsets = core.buffer_zeroed<Int>(count: meta.windows)
+        var at = 56
+        for i in 0..<meta.windows {
+            if bytes.count - at < 4 {
+                return .err(.invalid_data)
+            }
+            self.offsets[permutation[i]] = at
+            let length = Int(word(bytes, at, width: 4))
+            if length < 8 || length > bytes.count - at - 4 {
+                return .err(.invalid_data)
+            }
+            at += 4 + length
+        }
+        if at != bytes.count {
+            return .err(.invalid_data)
+        }
+        self.data = file
+        return .ok(())
+    }
+    mutating func window(_ batch: inout tokens.PackedBatch) -> Result<(), l.Error> {
+        let bytes = self.data.span()
+        var at = self.offsets[self.next_]
+        let end = at + 4 + Int(word(bytes, at, width: 4))
+        at += 4
+        let first = batch.rows().count
+        while at < end {
+            if end - at < 8 {
+                return .err(.invalid_data)
+            }
+            let n = short(bytes, at)
+            let skip = short(bytes, at + 2)
+            at += 4
+            if n <= skip || n > self.sequence || (n + 1) * self.width > end - at ||
+                batch.rows().count - first > self.sequence - n {
+                return .err(.invalid_data)
+            }
+            self.segment.clear()
+            for _ in 0..<n + 1 {
+                let id = Int(word(bytes, at, width: self.width))
+                if id >= self.vocabulary {
+                    return .err(.invalid_data)
+                }
+                self.segment.append(u32(id))
+                at += self.width
+            }
+            batch.segment32(self.segment.span(), prompt: skip)?
+        }
+        return .ok(())
+    }
+    // Return real windows, excluding tail padding. Save position only after
+    // a successful update. Restore from the last committed cursor on failure.
+    public mutating func next(_ batch: inout tokens.PackedBatch) -> Result<Int, l.Error> {
+        if batch.sequence != self.sequence {
+            return .err(.shape)
+        }
+        let n = core.min(batch.batch, self.remaining())
+        if self.position_ > Int.max_value - n {
+            return .err(.exhausted)
+        }
+        batch.clear()
+        for i in 0..<n {
+            if self.shard == self.shards.count() {
+                self.epoch()?
+            }
+            if self.offsets.count() == 0 {
+                self.load()?
+            }
+            self.window(&batch)?
+            batch.pad(to: i + 1)?
+            self.next_ += 1
+            self.position_ += 1
+            if self.next_ == self.offsets.count() {
+                self.shard += 1
+                self.offsets.clear()
+                self.next_ = 0
+            }
+        }
+        batch.pad(to: batch.batch)?
+        return .ok(n)
+    }
+}

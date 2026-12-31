@@ -1,0 +1,208 @@
+import core
+import system
+import limba as l
+
+public func step_file(_ step: Int, suffix: StaticString = ".lmba") -> core.Array<u8> {
+    var digits = core.buffer<u8>(capacity: 20)
+    var n = step
+    while n > 0 || digits.count() < 8 {
+        digits.append(u8(n % 10 + 48))
+        n /= 10
+    }
+    var name = core.buffer<u8>(capacity: 36)
+    for c in core.string_bytes("step-") {
+        name.append(c)
+    }
+    while let c = digits.pop() {
+        name.append(c)
+    }
+    for c in core.string_bytes(suffix) {
+        name.append(c)
+    }
+    return core.freeze(consume name)
+}
+
+func has_step(_ sorted: ReadSpan<Int>, _ step: Int) -> Bool {
+    var start = 0
+    var end = sorted.count
+    while start < end {
+        let middle = start + (end - start) / 2
+        if sorted[middle] == step {
+            return true
+        }
+        if sorted[middle] < step {
+            start = middle + 1
+        } else {
+            end = middle
+        }
+    }
+    return false
+}
+
+// The index commits the retention set and best checkpoint atomically. The best
+// filename can lag behind it.
+const index_v1: u64 = 0x01445849424d4c
+public struct CheckpointManager {
+    let dir: system.Directory
+    let keep: Int
+    var recent: core.Array<Int>
+    var best: Int
+    public static func open(_ root: borrowing system.Directory, create: Bool, keep: Int = 3)
+        -> Result<CheckpointManager, l.Error> {
+        if keep < 1 || keep > 100000 {
+            return .err(.invalid_data)
+        }
+        let name = core.string_bytes("checkpoints")
+        let allocator = core.system_allocator()
+        if create {
+            if case .err(_) = root.create_directory(name, allocator: allocator) {
+                return .err(.checkpoint)
+            }
+        }
+        let dir = switch root.directory(name, allocator: allocator) {
+            case .ok(let value):
+                consume value
+            case .err(_):
+                return .err(.checkpoint)
+        }
+        var recent = core.buffer<Int>(capacity: keep)
+        var best = 0
+        if !create {
+            let file = load(dir, name: core.string_bytes("latest"), limit: 800064)?
+            let bytes = file.span()
+            let end = bytes.count - 8
+            if word(bytes, 0, 8) != index_v1 || checksum(bytes[0..<end]) != word(bytes, end, 8) ||
+                word(bytes, 8, 8) > u64(Int.max_value) || end <= 48 || end % 8 != 0 {
+                return .err(.checkpoint)
+            }
+            best = Int(word(bytes, 8, 8))
+            var previous = 0
+            for i in 6..<end / 8 {
+                let x = word(bytes, i * 8, 8)
+                if x > u64(Int.max_value) || x <= u64(previous) {
+                    return .err(.checkpoint)
+                }
+                previous = Int(x)
+                recent.append(previous)
+            }
+            if best > previous || (best >= recent[0] && !has_step(recent.span(), best)) {
+                return .err(.checkpoint)
+            }
+        }
+        return .ok(
+            CheckpointManager(
+                dir: consume dir,
+                keep: keep,
+                recent: core.freeze(consume recent),
+                best: best
+            )
+        )
+    }
+
+    public func retained_steps() -> core.Array<Int> {
+        if self.best == 0 || self.recent.count() == 0 || self.best >= self.recent[0] {
+            return self.recent
+        }
+        var steps = core.buffer<Int>(capacity: self.recent.count() + 1)
+        steps.append(self.best)
+        for step in self.recent {
+            steps.append(step)
+        }
+        return core.freeze(consume steps)
+    }
+
+    public func selected_step(best: Bool = false, step: Int = 0) -> Result<Int, l.Error> {
+        if self.recent.count() == 0 || (best && (self.best == 0 || step != 0)) {
+            return .err(.checkpoint)
+        }
+        if step == 0 {
+            return .ok(if best { self.best } else { self.recent[self.recent.count() - 1] })
+        }
+        if step == self.best || has_step(self.recent.span(), step) {
+            return .ok(step)
+        }
+        return .err(.checkpoint)
+    }
+
+    public func read(best: Bool = false, limit: Int = 1073741824) -> Result<core.Array<u8>,
+        l.Error> {
+        let step = self.selected_step(best: best)?
+        let name = step_file(step)
+        let data = load(self.dir, name: name.span(), limit: limit)?
+        if data.count() < 152 || word(data.span(), 104, 8) != u64(step) {
+            return .err(.checkpoint)
+        }
+        return .ok(data)
+    }
+
+    public mutating func store(_ state: TrainState, _ data: core.Array<u8>) -> Result<(), l.Error>
+        uses system.Entropy {
+        let n = self.recent.count()
+        if state.step < 1 || (n > 0 && self.recent[n - 1] >= state.step) || data.count() < 152 ||
+            (state.best_step != self.best && state.best_step != state.step) {
+            return .err(.checkpoint)
+        }
+        let bytes = data.span()
+        if (word(bytes, 0, 8) != trainer_v2 && word(bytes, 0, 8) != trainer_v3) ||
+            word(bytes, 104, 8) != u64(state.step) || word(bytes, 48, 8) !=
+            u64(state.best_step) || checksum(bytes[0..<bytes.count - 8]) !=
+            word(bytes, bytes.count - 8, 8) {
+            return .err(.checkpoint)
+        }
+        let name = step_file(state.step)
+        save(self.dir, name: name.span(), bytes: bytes)?
+        let disk = load(self.dir, name: name.span(), limit: bytes.count)?
+        if disk != data {
+            return .err(.checkpoint)
+        }
+        return self.publish_index(state)
+    }
+    mutating func publish_index(_ state: TrainState) -> Result<(), l.Error> uses system.Entropy {
+        let n = self.recent.count()
+        let name = step_file(state.step)
+        let first = core.max(0, n + 1 - self.keep)
+        var recent = core.buffer<Int>(capacity: n + 1 - first)
+        for i in first..<n {
+            recent.append(self.recent[i])
+        }
+        recent.append(state.step)
+        var index = core.buffer<u8>(capacity: 56 + 8 * recent.count())
+        write_word(&index, index_v1, 8)
+        write_word(&index, u64(state.best_step), 8)
+        for _ in 0..<4 {
+            write_word(&index, 0, 8)
+        }
+        for step in recent.span() {
+            write_word(&index, u64(step), 8)
+        }
+        let hash = checksum(index.span())
+        write_word(&index, hash, 8)
+        save(self.dir, name: core.string_bytes("latest"), bytes: index.span())?
+        if state.best_step == state.step {
+            save(self.dir, name: core.string_bytes("best"), bytes: name.span())?
+        }
+        var previous_in_history = false
+        for i in 0..<n {
+            let old = self.recent[i]
+            if old == self.best {
+                previous_in_history = true
+            }
+            if i < first && old != state.best_step {
+                self.remove(old)?
+            }
+        }
+        if self.best > 0 && !previous_in_history && self.best != state.best_step {
+            self.remove(self.best)?
+        }
+        self.recent = core.freeze(consume recent)
+        self.best = state.best_step
+        return .ok(())
+    }
+    func remove(_ number: Int) -> Result<(), l.Error> {
+        let file = step_file(number)
+        if case .err(_) = self.dir.remove(file.span(), allocator: core.system_allocator()) {
+            return .err(.checkpoint)
+        }
+        return .ok(())
+    }
+}

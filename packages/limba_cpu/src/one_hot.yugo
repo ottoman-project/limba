@@ -1,0 +1,95 @@
+import core
+import simd
+
+func finite_matrix(_ data: ReadSpan<f32>) -> Bool {
+    let inf: Panel = [core.f32_from_bits(0x7f800000); 16]
+    var j = 0
+    while j + 16 <= data.count {
+        let v = simd.load<f32, 16>(data, at: j)
+        if !simd.all_lanes(simd.lanes_less(core.abs(v), inf)) {
+            return false
+        }
+        j += 16
+    }
+    for p in j..<data.count {
+        if !(core.abs(data[p]) < inf.lanes[0]) {
+            return false
+        }
+    }
+    return true
+}
+
+func one_hot_column(_ row: ReadSpan<f32>) -> Int {
+    var i = 0
+    var selected = -1
+    let zeros: Panel = [0.0; 16]
+    while i + 16 <= row.count {
+        let x = simd.load<f32, 16>(row, at: i)
+        if !simd.all_lanes(simd.lanes_equal(x, zeros)) {
+            for j in 0..<16 {
+                if x.lanes[j] != 0 {
+                    if selected >= 0 || x.lanes[j] != 1 {
+                        return -1
+                    }
+                    selected = i + j
+                }
+            }
+        }
+        i += 16
+    }
+    for j in i..<row.count {
+        if row[j] != 0 {
+            if selected >= 0 || row[j] != 1 {
+                return -1
+            }
+            selected = j
+        }
+    }
+    return selected
+}
+
+// A late failure leaves partial writes for the dense fallback to overwrite.
+// Adding +0 in the gather matches the dense dot product even for -0.
+@inline(.never)
+func one_hot_product(
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    _ m: Int,
+    _ k: Int,
+    _ n: Int,
+    _ left: Bool
+) -> Bool {
+    let rows = if left { k } else { m }
+    let width = if left { m } else { k }
+    for r in 0..<rows {
+        let selected = one_hot_column(a[r * width..<r * width + width])
+        if selected < 0 {
+            return false
+        }
+        if r == 0 {
+            if !finite_matrix(b) {
+                return false
+            }
+            if left {
+                for i in 0..<y.count {
+                    y[i] = 0
+                }
+            }
+        }
+        let source = if left { r } else { selected }
+        let target = if left { selected } else { r }
+        let src = b[source * n..<source * n + n]
+        let dst = inout y[target * n..<target * n + n]
+        if left {
+            for i in 0..<n {
+                dst[i] += src[i]
+            }
+        } else {
+            for i in 0..<n {
+                dst[i] = 0.0 + src[i]
+            }
+        }
+    }
+    return true
+}

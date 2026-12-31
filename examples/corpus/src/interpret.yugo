@@ -1,0 +1,444 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import limba as l
+import limba_cpu as cpu
+import limba_data as data
+import limba_hf as hf
+import limba_interp as inspect
+import limba_io as codec
+import limba_nn as nn
+import limba_train as train
+
+struct StudyRange {
+    let first: Int
+    let end: Int
+}
+
+func study_range(_ raw: core.Array<u8>, _ count: Int, _ single: Bool) -> Result<StudyRange,
+    l.Error> {
+    let range = raw.span()
+    if range.count == 0 {
+        return .ok(StudyRange(first: 0, end: count))
+    }
+    var split = 0
+    while split < range.count && range[split] != 58 {
+        split += 1
+    }
+    if split == 0 || (!single && split == range.count) || split == range.count - 1 {
+        return .err(.invalid_data)
+    }
+    let first = integer(data.copy_bytes(range[0..<split]))?
+    if first >= count {
+        return .err(.bounds)
+    }
+    var end = first + 1
+    if split < range.count {
+        end = integer(data.copy_bytes(range[split + 1..<range.count]))?
+    }
+    if end > count || end <= first {
+        return .err(.bounds)
+    }
+    return .ok(StudyRange(first: first, end: end))
+}
+
+struct Study {
+    var model: ModelOptions
+    var layers: core.Array<u8>
+    var sites: core.Array<u8>
+    var prompt: core.Array<u8>
+    var patch: Bool
+    var pair: PairInput
+    var pairs: core.Array<u8>
+    var limit: Int = inspect.default_capture_bytes
+    var verify: Bool = false
+
+    var heads: core.Array<u8>
+    var lens: Bool
+    var trace: Bool
+    var receiver: core.Array<u8>
+    var receiver_position: Int = -1
+    var top_k: Int = 0
+
+    func selector(_ cfg: runtime.Metadata) -> Result<inspect.SiteSelector, l.Error> {
+        var stop = cfg.layers
+        var receiver: Optional<inspect.Receiver> = .none
+        if self.trace {
+            let site = inspect.parse_activation_key(self.receiver)?
+            let count = if site.kind == .kv_value { cfg.kv_heads } else { cfg.heads }
+            if site.layer == 0 || site.layer >= cfg.layers || site.head >= count {
+                return .err(.bounds)
+            }
+            receiver = .some(inspect.Receiver(site: site, position: self.receiver_position))
+            stop = site.layer
+        }
+        let layers = study_range(self.layers, stop, false)?
+        var per_head = false
+        var shared = false
+        var kinds = core.buffer<inspect.Kind>(capacity: 3)
+        let s = self.sites.span()
+        var start = 0
+        for i in 0..<(s.count + 1) {
+            if i == s.count || s[i] == 44 {
+                let kind = inspect.block_kind(data.copy_bytes(s[start..<i]))?
+                if inspect.per_head(kind) {
+                    per_head = true
+                }
+                if kind == .kv_value {
+                    shared = true
+                }
+                kinds.append(kind)
+                start = i + 1
+            }
+        }
+        if !per_head && self.heads.count() > 0 {
+            return .err(.invalid_data)
+        }
+        let heads = study_range(self.heads, if shared { cfg.kv_heads } else { cfg.heads }, true)?
+        let selector = inspect.SiteSelector(
+            first: layers.first,
+            end: layers.end,
+            kinds: core.freeze(consume kinds),
+            first_head: heads.first,
+            end_head: if per_head { heads.end } else { 0 },
+            receiver: receiver
+        )
+        selector.validate()?
+        return .ok(selector)
+    }
+}
+
+func study_command(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Clock {
+    var job = Study(
+        model: ModelOptions(
+            path: literal(""),
+            output: literal(""),
+            device: literal("cpu"),
+            adapter: literal("")
+        ),
+        layers: literal(""),
+        sites: if same(args[1], "trace") ||
+            same(args[1], "discover") {
+                literal("attention,mlp")
+            } else { literal("residual,attention,mlp") },
+        prompt: literal(""),
+        patch: same(args[1], "patch") || same(args[1], "trace") ||
+            same(args[1], "discover"),
+        pair: PairInput(
+            clean: literal(""),
+            corrupt: literal(""),
+            positive: literal(""),
+            negative: literal("")
+        ),
+        pairs: literal(""),
+        heads: literal(""),
+        lens: same(args[1], "lens"),
+        trace: same(args[1], "trace"),
+        receiver: literal(""),
+        top_k: if same(args[1], "discover") { 10 } else { 0 }
+    )
+    var seen = core.buffer<core.Array<u8>>(capacity: 12)
+    var i = 2
+    while i < args.count() {
+        let key = args[i]
+        i += 1
+        for old in seen.span() {
+            if old == key {
+                return .err(.duplicate)
+            }
+        }
+        seen.append(key)
+        if same(key, "--verify") && !job.patch && !job.lens {
+            job.verify = true
+            continue
+        }
+        if i == args.count() {
+            return .err(.invalid_data)
+        }
+        let v = args[i]
+        i += 1
+        if v.count() == 0 {
+            return .err(.invalid_data)
+        }
+        if same(key, "--model") {
+            job.model.path = v
+        } else if same(key, "--iterations") {
+            job.model.iterations = integer(v)?
+            if job.model.iterations < 1 {
+                return .err(.bounds)
+            }
+        } else if same(key, "--adapter") {
+            job.model.adapter = v
+        } else if same(key, "--device") {
+            job.model.device = v
+        } else if same(key, "--workers") {
+            job.model.workers = integer(v)?
+        } else if same(key, "--repeat") {
+            job.model.repeat_count = integer(v)?
+        } else if same(key, "--clean") && job.patch {
+            job.pair.clean = v
+        } else if same(key, "--corrupt") && job.patch {
+            job.pair.corrupt = v
+        } else if same(key, "--positive") && (job.patch || job.lens) {
+            job.pair.positive = v
+        } else if same(key, "--negative") && (job.patch || job.lens) {
+            job.pair.negative = v
+        } else if same(key, "--pairs") && job.patch {
+            job.pairs = v
+        } else if same(key, "--top-k") && job.top_k > 0 {
+            job.top_k = integer(v)?
+            if job.top_k < 1 {
+                return .err(.bounds)
+            }
+        } else if same(key, "--receiver") && (job.trace || job.top_k > 0) {
+            job.receiver = v
+            job.trace = true
+        } else if same(key, "--receiver-position") && (job.trace || job.top_k > 0) {
+            job.receiver_position = integer(v)?
+        } else if same(key, "--prompt") && !job.patch {
+            job.prompt = v
+        } else if same(key, "--layers") {
+            job.layers = v
+        } else if same(key, "--heads") && !job.lens {
+            job.heads = v
+        } else if same(key, "--sites") && !job.lens {
+            job.sites = v
+        } else if same(key, "--output") {
+            job.model.output = v
+        } else if same(key, "--max-capture-mib") {
+            let mib = integer(v)?
+            if mib < 1 || mib > Int.max_value / 1048576 {
+                return .err(.bounds)
+            }
+            job.limit = mib * 1048576
+        } else {
+            return .err(.invalid_data)
+        }
+    }
+    if !job.trace && job.receiver_position >= 0 {
+        io.eprint_line("Provide --receiver with --receiver-position.")
+        return .err(.invalid_data)
+    }
+    if job.model.path.count() == 0 || job.model.output.count() == 0 || job.model.workers < 1 ||
+        job.model.repeat_count < 1 || (!job.patch && job.prompt.count() == 0) {
+        io.eprint_line(
+            "Provide --model DIR and --output NEW_DIR. Capture and lens also require --prompt."
+        )
+        return .err(.invalid_data)
+    }
+    let bundle = runtime.load(job.model.path.span(), iterations: job.model.iterations)?
+    if job.model.adapter.count() > 0 {
+        let dir = data.directory(job.model.adapter.span())?
+        job.model.config = .some(hf.adapter_config(dir)?)
+    }
+    guard case .ok(let selector) = job.selector(bundle.config) else {
+        if job.trace {
+            io.eprint_line(
+                "Use --receiver layers.L.value.H or another valid site. All sender layers must precede the receiver."
+            )
+        }
+        io.eprint_line(
+            "Check --layers START:END and --sites residual,attention,mlp,head,pattern,value,kv_value. Select KV heads separately from query heads."
+        )
+        return .err(.invalid_data)
+    }
+    if same(job.model.device, "cpu") {
+        return study(cpu.Cpu(workers: job.model.workers), job, bundle, selector)
+    }
+    if let gpu = metal_backend(job.model.device) {
+        return study(gpu, job, bundle, selector)
+    }
+    return .err(.unsupported)
+}
+
+func append_json<F: ?Owned & core.Format>(_ dest: inout core.Buffer<u8>, _ value: F) -> Result<(),
+    l.Error> {
+    let bytes = train.formatted(consume value)?
+    codec.push(&dest, bytes.span())
+    return .ok(())
+}
+
+func token_list(_ dest: inout core.Buffer<u8>, _ ids: core.Array<i32>) {
+    dest.append(91)
+    for j in 0..<ids.count() {
+        if j > 0 {
+            dest.append(44)
+        }
+        codec.decimal(&dest, Int(ids[j]))
+    }
+    dest.append(93)
+}
+
+func adapter_hash(_ a: hf.Adapter) -> u64 {
+    var hash: u64 = 14695981039346656037
+    for item in a.weights.entries {
+        for x in item.initial.dense() {
+            hash = (hash ^ u64(core.bit_pattern32(x))) &* 1099511628211
+        }
+    }
+    return hash
+}
+
+func study_header(
+    _ job: Study,
+    _ base: u64,
+    _ adapter: Optional<hf.Adapter>,
+    _ selected: ReadSpan<inspect.Site>
+) -> Result<core.Buffer<u8>, l.Error> {
+    var out = core.buffer<u8>(capacity: 512)
+    append_json(&out, "{\"version\":1,\"base\":\"\(base)\",\"backend\":")?
+    codec.quote(&out, job.model.device)?
+    append_json(
+        &out,
+        ",\"workers\":\(job.model.workers),\"repeat\":\(job.model.repeat_count),\"capture_limit\":\(job.limit),\"adapter\":"
+    )?
+    if let a = adapter {
+        let hash = adapter_hash(a)
+        append_json(
+            &out,
+            "{\"weights\":\"\(hash)\",\"rank\":\(a.config.rank),\"alpha\":\(a.config.alpha),\"targets\":\(a.config.targets)}"
+        )?
+    } else {
+        codec.append(&out, "null")
+    }
+    codec.append(&out, ",\"sites\":[")
+    for i in 0..<selected.count {
+        if i > 0 {
+            out.append(44)
+        }
+        codec.quote(&out, inspect.activation_key(selected[i])?)?
+    }
+    out.append(93)
+    return .ok(consume out)
+}
+
+func study<B: l.WeightBackend>(
+    _ backend: B,
+    _ job: Study,
+    _ bundle: borrowing runtime.Bundle,
+    _ selector: inspect.SiteSelector
+) -> Result<(), l.Error> uses system.Files, system.Clock {
+    if job.patch {
+        return patch_study(consume backend, job, bundle, selector)
+    }
+    let ids = bundle.tokenizer.tokenize(job.prompt.span())?
+    if job.lens {
+        return lens_study(consume backend, job, bundle, selector, ids)
+    }
+    let sizes = check_capture_size(bundle.config, selector, ids.count(), job.limit)?
+    var tape = l.Tape.create()
+    var params = nn.Parameters.create(l.Key(state: 0))
+    var factors = nn.Parameters.create(l.Key(state: 0))
+    var capture = inspect.Capture.create(selector, limit: job.limit)?
+    let net = bundle.forward(
+        &tape,
+        &params,
+        &factors,
+        &capture,
+        rows: ids.count(),
+        adapter: job.model.config
+    )?
+    let base = net.identity
+    let adapter = job.model.load_adapter(base, factors)?
+    let weights = nn.FrozenWeights<B>.create(consume backend, params)?
+    var control: Optional<l.Matrix> = .none
+    if job.verify {
+        var plain = weights.prepare(net.plan(tape)?)?
+        if let a = adapter {
+            factors.load_state(&plain, a.weights)?
+        }
+        net.bind(&plain, ids.span())?
+        for rep in 0..<job.model.repeat_count {
+            let start = now()?
+            plain.run(.replay)?
+            print("control \(rep) ms \(elapsed(start,now()?))")
+        }
+        control = .some(plain.download(net.logits)?)
+    }
+    if sizes.bytes() != capture.bytes() {
+        return .err(.shape)
+    }
+    let plan = capture.plan(tape, logits: net.logits)?
+    let storage = weights.storage(plan)?
+    var session = weights.prepare(plan)?
+    if let a = adapter {
+        factors.load_state(&session, a.weights)?
+    }
+    net.bind(&session, ids.span())?
+    print(
+        "capture_bytes \(capture.bytes()) head_bytes \(sizes.head_bytes) value_bytes \(sizes.value_bytes) kv_value_bytes \(sizes.kv_value_bytes) pattern_bytes \(sizes.pattern_bytes) plan_bytes \(storage.plan_bytes) workspace_bytes \(storage.workspace_bytes)"
+    )
+    let dest = new_directory(job.model.output)?
+    for rep in 0..<job.model.repeat_count {
+        let start = now()?
+        session.run(.replay)?
+        let cache = capture.download(session)?
+        print("capture \(rep) ms \(elapsed(start,now()?))")
+        if rep + 1 != job.model.repeat_count {
+            continue
+        }
+        cache.save(dest)?
+        if let expected = control {
+            let actual = session.download(net.logits)?.dense()
+            let reference = expected.dense()
+            for j in 0..<actual.count() {
+                if core.bit_pattern32(actual[j]) != core.bit_pattern32(reference[j]) {
+                    return .err(.checkpoint)
+                }
+            }
+            let loaded = inspect.ActivationCache.read(dest, limit: job.limit)?
+            if loaded.bytes != cache.bytes {
+                return .err(.checkpoint)
+            }
+            for entry in cache.entries {
+                let other = loaded.get(entry.site)?
+                if other.size != entry.value.size {
+                    return .err(.checkpoint)
+                }
+                let x = other.dense()
+                let y = entry.value.dense()
+                for j in 0..<x.count() {
+                    if core.bit_pattern32(x[j]) != core.bit_pattern32(y[j]) {
+                        return .err(.checkpoint)
+                    }
+                }
+            }
+        }
+        var out = study_header(job, base, adapter, capture.selected())?
+        append_json(
+            &out,
+            ",\"query_heads\":\(bundle.config.heads),\"kv_heads\":\(bundle.config.kv_heads)"
+        )?
+        append_json(
+            &out,
+            ",\"head_bytes\":\(sizes.head_bytes),\"value_bytes\":\(sizes.value_bytes),\"kv_value_bytes\":\(sizes.kv_value_bytes),\"pattern_bytes\":\(sizes.pattern_bytes)"
+        )?
+        append_json(
+            &out,
+            ",\"capture_bytes\":\(cache.bytes),\"plan_bytes\":\(storage.plan_bytes),\"workspace_bytes\":\(storage.workspace_bytes),\"shared_weight_bytes\":\(storage.shared_bytes),\"tokens\":"
+        )?
+        token_list(&out, ids)
+        codec.append(&out, ",\"positions\":[")
+        for i in 0..<ids.count() {
+            if i > 0 {
+                out.append(44)
+            }
+            codec.decimal(&out, i)
+        }
+        codec.append(&out, "],\"shapes\":{")
+        for i in 0..<cache.entries.count() {
+            if i > 0 {
+                out.append(44)
+            }
+            let entry = cache.entries[i]
+            codec.quote(&out, inspect.activation_key(entry.site)?)?
+            let size = entry.value.size
+            append_json(&out, ":[\(size.dim(0)?),\(size.dim(1)?),\(size.cols)]")?
+        }
+        codec.append(&out, "}}\n")
+        codec.save(dest, "manifest.json", core.freeze(consume out))?
+    }
+    return .ok(())
+}

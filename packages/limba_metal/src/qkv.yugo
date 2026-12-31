@@ -1,0 +1,191 @@
+import builtin
+import gpu
+import tile
+import core
+import limba as l
+
+@kernel
+func qkv_panel(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ wq: ReadSpan<f32>,
+    _ wk: ReadSpan<f32>,
+    _ wv: ReadSpan<f32>,
+    _ bq: ReadSpan<f32>,
+    _ bk: ReadSpan<f32>,
+    _ bv: ReadSpan<f32>,
+    _ q: gpu.UnsafeGridWrite<f32>,
+    _ k: gpu.UnsafeGridWrite<f32>,
+    _ v: gpu.UnsafeGridWrite<f32>,
+    _ m: u32
+) {
+    assert(m > 0 && m % 32 == 0 && m <= 2147483647 / 256)
+    assert(
+        x.count == Int(m) * 256 && q.count() == x.count && k.count() == x.count && v.count() ==
+            x.count
+    )
+    assert(wq.count == 65536 && wk.count == 65536 && wv.count == 65536)
+    assert(bq.count == 256 && bk.count == 256 && bv.count == 256)
+    assert(
+        t.group_size.x == 32 && t.group_size.y == 1 && t.group_size.z == 1 && t.subgroup_size ==
+            32
+    )
+    assert(t.group_position.x < 16 && t.group_position.y < m / 32 && t.group_position.z == 0)
+    let r = t.group_position.y * 32
+    let c = t.group_position.x * 16
+    var aq = tile.RegisterTile<f32, tile.Accumulator, 4, 2>.zeros()
+    var ak = tile.RegisterTile<f32, tile.Accumulator, 4, 2>.zeros()
+    var av = tile.RegisterTile<f32, tile.Accumulator, 4, 2>.zeros()
+    var p: u32 = 0
+    // Each 8x8 load is inside a full tile of the checked buffers.
+    // Every linear offset, including the last row, fits in u32.
+    while p < 256 {
+        var a = tile.RegisterTile<f32, tile.Left, 4, 1>.zeros()
+        unsafe {
+            const for i in 0..<4 {
+                let index = (r &+ u32(i &* 8)) &* 256 &+ p
+                let ptr = builtin.raw_offset_const<f32>(
+                    builtin.raw_span_base<f32>(x),
+                    Int(index)
+                )
+                a.set_fragment(
+                    i,
+                    0,
+                    builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Left>,
+                        f32>(ptr, 256, false)
+                )
+            }
+        }
+        qkv_accumulate(a, wq, p, c, &aq)
+        qkv_accumulate(a, wk, p, c, &ak)
+        qkv_accumulate(a, wv, p, c, &av)
+        p += 8
+    }
+    qkv_store(aq, bq, q, r, c)
+    qkv_store(ak, bk, k, r, c)
+    qkv_store(av, bv, v, r, c)
+}
+
+func qkv_accumulate(
+    _ a: tile.RegisterTile<f32, tile.Left, 4,
+        1>,
+    _ w: ReadSpan<f32>,
+    _ p: u32,
+    _ c: u32,
+    _ acc: inout tile.RegisterTile<f32, tile.Accumulator, 4, 2>
+) {
+    var b = tile.RegisterTile<f32, tile.Right, 1, 2>.zeros()
+    unsafe {
+        const for j in 0..<2 {
+            let index = p &* 256 &+ c &+ u32(j &* 8)
+            let ptr = builtin.raw_offset_const<f32>(builtin.raw_span_base<f32>(w), Int(index))
+            b.set_fragment(
+                0,
+                j,
+                builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Right>,
+                    f32>(ptr, 256, false)
+            )
+        }
+    }
+    tile.mma(a, b, &acc)
+}
+
+func qkv_store(
+    _ acc: tile.RegisterTile<f32, tile.Accumulator, 4,
+        2>,
+    _ bias: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ r: u32,
+    _ c: u32
+) {
+    // Each output rectangle belongs to exactly one group. A zero
+    // stride repeats the bias row after the full reduction.
+    const for i in 0..<4 {
+        const for j in 0..<2 {
+            let col = c &+ u32(j &* 8)
+            let index = (r &+ u32(i &* 8)) &* 256 &+ col
+            unsafe {
+                let b = builtin.raw_offset_const<f32>(
+                    builtin.raw_span_base<f32>(bias),
+                    Int(col)
+                )
+                let prior = builtin.raw_gpu_matrix_load<tile.Fragment<f32, tile.Accumulator>,
+                    f32>(b, 0, false)
+                let value = acc.fragment(i, j).add(prior)
+                let ptr = builtin.raw_offset<f32>(y.pointer(), Int(index))
+                builtin.raw_gpu_matrix_store<tile.Fragment<f32, tile.Accumulator>,
+                    f32>(value, ptr, 256, false)
+            }
+        }
+    }
+}
+
+const qkv_calls = 9
+
+func can_fuse_qkv(_ calls: core.Array<l.Dispatch>, _ groups: ReadSpan<DispatchGroup>, _ i: Int)
+    -> Bool {
+    if i + qkv_calls > calls.count() || calls[i].op != l.op_mm {
+        return false
+    }
+    let q = calls[i + 2]
+    let k = calls[i + 5]
+    let v = calls[i + 8]
+    // One ordered split gives three distinct output buffers. A later
+    // projection may otherwise recycle an earlier weight or activation.
+    if q.out < 0 || q.out >= k.out || k.out >= v.out {
+        return false
+    }
+    for start in [i, i + 3, i + 6] {
+        let mm = calls[start]
+        let add = calls[start + 2]
+        if groups[start].length != 3 || mm.op != l.op_mm || mm.source.cols != 256 || mm.size.cols !=
+            256 || mm.size != q.size || add.a != q.a {
+            return false
+        }
+        for slot in [add.a, add.b, add.c] {
+            if slot == q.out || slot == k.out || slot == v.out {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func encode_qkv(
+    _ batch: inout gpu.Batch,
+    _ q: l.Dispatch,
+    _ k: l.Dispatch,
+    _ v: l.Dispatch,
+    _ slots: WriteSpan<MetalBuffer>
+) {
+    let (r0, t0) = core.split_write(consume slots, at: q.out)
+    let (yq, t1) = core.split_write(consume t0, at: 1)
+    let (r1, t2) = core.split_write(consume t1, at: k.out - q.out - 1)
+    let (yk, t3) = core.split_write(consume t2, at: 1)
+    let (r2, t4) = core.split_write(consume t3, at: v.out - k.out - 1)
+    let (yv, r3) = core.split_write(consume t4, at: 1)
+    let a = core.read_only(consume r0)
+    let b = core.read_only(consume r1)
+    let c = core.read_only(consume r2)
+    let d = core.read_only(consume r3)
+    let m = q.size.rows
+    batch.run(
+        qkv_panel,
+        grid: (16 * 32, m /
+                32, 1),
+        group: (32, 1, 1),
+        (
+            source(q.a, a, b, c, d),
+            source(q.b, a, b, c, d),
+            source(k.b, a, b, c, d),
+            source(v.b, a, b, c, d),
+            source(q.c, a, b, c, d),
+            source(k.c, a, b, c, d),
+            source(v.c, a, b, c, d),
+            yq[0].write(),
+            yk[0].write(),
+            yv[0].write(),
+            u32(m)
+        )
+    )
+}

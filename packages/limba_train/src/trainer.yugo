@@ -1,0 +1,353 @@
+import core
+import system
+import io
+import limba as l
+import limba_nn as nn
+
+public struct BatchInfo {
+    public let examples: Int
+    public let weight: Int
+    public let inputs: Int = 0
+    public let tokens: Int = 0
+    public let end_epoch: Bool = false
+}
+public protocol BatchSource {
+    mutating func next(key: inout u64) -> Result<BatchInfo, l.Error>
+}
+public protocol TrainTask: BatchSource {
+    mutating func limit_supervision(to count: Int) -> Result<(), l.Error> {
+        return .err(.unsupported)
+    }
+    func bind<S: l.Session>(_ session: inout S) -> Result<(), l.Error>
+}
+
+public struct Metrics {
+    public var loss: f64 = 0
+    public var rate: f32 = 0
+    public var norm: f32 = 0
+    public var clipped: Bool = false
+    public var examples: Int = 0
+    public var weight: Int = 0
+    public var inputs: Int = 0
+    public var tokens: Int = 0
+    public var microbatches: Int = 0
+    public var load_ms: f64 = 0
+    public var step_ms: f64 = 0
+}
+
+func clock() -> Result<system.Time, l.Error> uses system.Clock {
+    guard case .ok(let value) = system.Clock.monotonic() else {
+        return .err(.device)
+    }
+    return .ok(value)
+}
+func millis(_ a: system.Time, _ b: system.Time) -> f64 {
+    return f64(b.seconds - a.seconds) * 1000.0 + f64(b.nanoseconds - a.nanoseconds) / 1000000.0
+}
+func plus(_ a: Int, _ b: Int) -> Result<Int, l.Error> {
+    if b < 0 || a > Int.max_value - b {
+        return .err(.exhausted)
+    }
+    return .ok(a + b)
+}
+
+public struct Trainer {
+    let code: Program
+    let validation_loss: l.Value
+    public let forward: l.Plan
+    public let config: TrainConfig
+    public let identity: u64
+    public let total: Int
+    public let trainable: Int
+    let names: core.Array<u8>
+    let random_input: Optional<l.Value>
+    let weights: core.Array<l.Value>
+    var committed: TrainState
+    public func state() -> TrainState {
+        return self.committed
+    }
+    public func plan() -> l.Plan {
+        return self.code.archive.plan
+    }
+    public func done() -> Bool {
+        let s = self.committed
+        if self.config.patience > 0 && s.stale >= self.config.patience {
+            return true
+        }
+        if self.config.budget == .tokens {
+            return s.tokens >= self.total
+        }
+        if self.config.budget == .epochs {
+            return s.epochs >= self.config.limit
+        }
+        return s.step >= self.total
+    }
+
+    public static func create(
+        _ tape: inout l.Tape,
+        _ parameters: borrowing nn.Parameters,
+        _ loss: l.Value,
+        config: TrainConfig,
+        identity: u64,
+        microbatches_per_epoch: Int = 0,
+        training_loss: Optional<l.Value> = .none
+    ) -> Result<Trainer, l.Error> {
+        let total = config.horizon(microbatches_per_epoch: microbatches_per_epoch)?
+        let params = parameters.items()
+        let rules = config.optimizer.resolve(params.count, config.schedule.peak)?
+        var resolved = core.copy_to_buffer(rules)
+        for i in 0..<params.count {
+            if !params[i].trainable {
+                resolved[i] = Group(frozen: true)
+            }
+        }
+        let groups = core.freeze(consume resolved)
+        let (order, names) = schema(parameters, groups)
+        var weights = core.buffer<l.Value>(capacity: params.count)
+        let forward = tape.plan(core.read_span([loss]))?
+        var trainable = 0
+        var hash = signature(config, identity, total)
+        for b in names {
+            hash = mix(hash, u64(b))
+        }
+        for i in order {
+            let item = params[i]
+            let _ = forward.slot(item.value)?
+            weights.append(item.value)
+            let g = groups[i]
+            if !g.frozen {
+                trainable += item.value.size.count()
+            }
+            if !parameters.named {
+                hash = mix(hash, u64(truncating: item.layer))
+                hash = mix(hash, 1)
+                hash = mix(hash, u64(item.value.size.rank))
+                for n in item.value.size.dimensions() {
+                    hash = mix(hash, u64(n))
+                }
+                for byte in core.string_bytes(item.name) {
+                    hash = mix(hash, u64(byte))
+                }
+            }
+            hash = mix(hash, u64(core.bit_pattern32(g.multiplier)))
+            hash = mix(hash, u64(core.bit_pattern32(g.decay)))
+            hash = mix(hash, if g.frozen { 1 } else { 0 })
+        }
+        let objective = if let extra = training_loss { extra } else { loss }
+        let code = program(&tape, parameters, objective, groups, config, order)?
+        return .ok(
+            Trainer(
+                code: code,
+                validation_loss: loss,
+                forward: forward,
+                config: config,
+                identity: hash,
+                total: total,
+                trainable: trainable,
+                names: names,
+                random_input: parameters.random_input,
+                weights: core.freeze(consume weights),
+                committed: TrainState(key: config.seed)
+            )
+        )
+    }
+    func reset_scratch<S: l.Session>(_ session: inout S) -> Result<(), l.Error> {
+        if let a = self.code.accumulation {
+            for pair in a.sums {
+                session.upload(pair.input, l.full(pair.input.size, 0)?)?
+            }
+        }
+        return .ok(())
+    }
+    public mutating func initialize<S: l.Session>(
+        _ session: inout S,
+        _ parameters: borrowing nn.Parameters
+    ) -> Result<(), l.Error> {
+        parameters.bind(&session)?
+        for x in self.code.zeros {
+            session.upload(x, l.full(x.size, 0)?)?
+        }
+        self.reset_scratch(&session)?
+        self.committed = TrainState(key: self.config.seed)
+        return .ok(())
+    }
+
+    public mutating func train_step<S: l.Session,
+        D: TrainTask>(_ session: inout S, _ task: inout D, mode: l.Mode = .replay)
+        -> Result<Metrics, l.Error> uses system.Clock {
+        let (m, _) = self.run_step(&session, &task, mode, false)?
+        return .ok(m)
+    }
+    public mutating func profile_step<S: l.Session,
+        D: TrainTask>(_ session: inout S, _ task: inout D, mode: l.Mode = .replay)
+        -> Result<(Metrics, core.Array<l.Profile>), l.Error> uses system.Clock {
+        let (m, capture) = self.run_step(&session, &task, mode, true)?
+        guard let passes = capture else {
+            return .err(.invalid_data)
+        }
+        return .ok((m, passes))
+    }
+    mutating func run_step<S: l.Session,
+        D: TrainTask>(_ session: inout S, _ task: inout D, _ mode: l.Mode, _ profile: Bool)
+        -> Result<(Metrics, Optional<core.Array<l.Profile>>), l.Error> uses system.Clock {
+        if self.done() {
+            return .err(.invalid_data)
+        }
+        switch self.attempt(&session, &task, mode, profile) {
+            case .ok(let result):
+                return .ok(result)
+            case .err(let error):
+                // Even a zero carry cannot clear a nonfinite intermediate sum.
+                // Reinitialize scratch only on the error path before a retry.
+                self.reset_scratch(&session)?
+                return .err(error)
+        }
+    }
+    mutating func attempt<S: l.Session,
+        D: TrainTask>(_ session: inout S, _ task: inout D, _ mode: l.Mode, _ profile: Bool)
+        -> Result<(Metrics, Optional<core.Array<l.Profile>>), l.Error> uses system.Clock {
+        var passes = core.buffer<l.Profile>(capacity: if profile { 1 } else { 0 })
+        let start = clock()?
+        var next = self.committed
+        next.step = plus(next.step, 1)?
+        var m = Metrics()
+        var mean = WeightedMean()
+        for i in 0..<self.config.accumulate {
+            let before = clock()?
+            var b = task.next(key: &next.key)?
+            if self.config.exact_tokens && b.tokens > self.total - next.tokens {
+                let left = self.total - next.tokens
+                task.limit_supervision(to: left)?
+                b = BatchInfo(
+                    examples: b.examples,
+                    weight: left,
+                    inputs: b.inputs,
+                    tokens: left,
+                    end_epoch: b.end_epoch
+                )
+            }
+            m.load_ms += millis(before, clock()?)
+            if b.examples < 1 || b.weight < 1 || b.tokens < 0 || b.inputs < b.tokens ||
+                (self.config.budget == .tokens && b.tokens == 0) {
+                return .err(.invalid_data)
+            }
+            m.weight = plus(m.weight, b.weight)?
+            m.examples = plus(m.examples, b.examples)?
+            m.inputs = plus(m.inputs, b.inputs)?
+            m.tokens = plus(m.tokens, b.tokens)?
+            m.microbatches += 1
+            next.sample = plus(next.sample, b.examples)?
+            next.position = plus(next.position, b.examples)?
+            next.tokens = plus(next.tokens, b.tokens)?
+            next.inputs = plus(next.inputs, b.inputs)?
+            next.microbatches = plus(next.microbatches, 1)?
+            if b.end_epoch {
+                next.position = 0
+                next.epochs = plus(next.epochs, 1)?
+            }
+            let final = b.end_epoch || i + 1 == self.config.accumulate ||
+                (self.config.exact_tokens && next.tokens == self.total)
+            let by_tokens = self.config.budget == .tokens
+            task.bind(&session)?
+            nn.bind_random(
+                &session,
+                self.random_input,
+                seed: self.config.seed,
+                microbatch: next.microbatches - 1
+            )?
+            if i == 0 || (final && by_tokens) {
+                m.rate = self.config.schedule.rate(
+                    completed: if by_tokens { self.committed.tokens } else { self.committed.step },
+                    increment: if by_tokens { m.tokens } else { 1 },
+                    total: self.total
+                )?
+                self.code.bind(&session, step: next.step, rate: m.rate)?
+            }
+            if let a = self.code.accumulation {
+                session.upload(a.weight, l.full(a.weight.size, f32(b.weight))?)?
+                session.upload(a.carry, l.full(a.carry.size, if i == 0 { 0 } else { 1 })?)?
+                session.upload(a.inverse, l.full(a.inverse.size, 1.0 / f32(m.weight))?)?
+                if !final {
+                    let through = a.sums[a.sums.count() - 1].next
+                    if profile {
+                        passes.append(session.profile(mode, through: .some(through))?)
+                    } else {
+                        session.run_prefix(through: through, mode: mode)?
+                    }
+                }
+            }
+            if final {
+                if profile {
+                    passes.append(session.profile(mode, through: .none)?)
+                } else {
+                    session.run(mode)?
+                }
+            }
+            let metric = session.download(self.code.archive.loss)?
+            let value = metric.get(0, 0)?
+            if !core.is_finite(value) {
+                print("nonfinite loss step \(next.step) microbatch \(i+1) lr \(m.rate)")
+                return .err(.invalid_data)
+            }
+            mean.record(f64(value), weight: b.weight)?
+            if final {
+                break
+            }
+            if let a = self.code.accumulation {
+                for pair in a.sums {
+                    session.advance(pair.input, pair.next)?
+                }
+            }
+        }
+        let norm = session.download(self.code.norm_squared)?
+        m.norm = core.sqrt(norm.get(0, 0)?)
+        if !core.is_finite(m.norm) {
+            print(
+                "nonfinite gradient step \(next.step) microbatch \(m.microbatches) lr \(m.rate)"
+            )
+            return .err(.invalid_data)
+        }
+        m.clipped = m.norm > self.config.optimizer.clip
+        if m.clipped {
+            next.clipped = plus(next.clipped, 1)?
+        }
+        m.loss = mean.value()?
+        for pair in self.code.commits {
+            session.advance(pair.input, pair.next)?
+        }
+        self.committed = next
+        m.step_ms = millis(start, clock()?)
+        if profile {
+            return .ok((m, .some(core.freeze(consume passes))))
+        }
+        return .ok((m, .none))
+    }
+
+    public func evaluate<S: l.Session, E: l.Session,
+        D: TrainTask>(_ trained: borrowing S, _ evaluation: inout E, _ validation: inout D)
+        -> Result<WeightedMean, l.Error> {
+        for x in self.weights {
+            evaluation.upload(x, trained.download(x)?)?
+        }
+        var result = WeightedMean()
+        var key = self.config.seed
+        while true {
+            let b = validation.next(key: &key)?
+            validation.bind(&evaluation)?
+            nn.bind_random(
+                &evaluation,
+                self.random_input,
+                seed: self.config.seed,
+                microbatch: 0,
+                training: false
+            )?
+            evaluation.run(.replay)?
+            let loss = evaluation.download(self.validation_loss)?
+            result.record(f64(loss.get(0, 0)?), weight: b.weight)?
+            if b.end_epoch {
+                break
+            }
+        }
+        return .ok(result)
+    }
+}

@@ -1,0 +1,343 @@
+import core
+import sync
+
+public const op_input = 0
+public const op_add = 1
+public const op_multiply = 2
+public const op_mm = 3
+public const op_transpose = 4
+public const op_affine = 5
+public const op_relu = 6
+public const op_relu_grad = 7
+public const op_gelu = 8
+public const op_gelu_grad = 9
+public const op_log_probs = 10
+public const op_softmax = 11
+public const op_log_grad = 12
+public const op_softmax_grad = 13
+public const op_norm = 14
+public const op_norm_grad = 15
+public const op_sum_rows = 16
+public const op_sum_cols = 17
+public const op_expand_rows = 18
+public const op_expand_cols = 19
+public const op_slice = 20
+public const op_pad = 21
+public const op_detach = 22
+public const op_custom = 23
+public const op_exp = 24
+public const op_log_sigmoid = 25
+public const op_sigmoid_grad = 26
+public const op_rsqrt = 27
+public const op_minimum = 28
+public const op_choose_left = 29
+public const op_choose_right = 30
+public const op_adam_inverse = 31
+public const op_adam_first = 32
+public const op_adam_second = 33
+public const op_adam_weight = 34
+
+let next_graph: sync.Atomic<u64> = sync.atomic(u64(1))
+
+public struct Value {
+    public let id: Int
+    public let size: Shape
+    let graph_: u64
+    let watched_: Bool
+    public let dtype: DType = .float32
+    let strides_: Optional<core.Array<Int>> = .none
+    let offset_: Int = 0
+}
+
+struct Node {
+    var checkpoint_: Int = -1
+    let value: Value
+    let op: Int
+    let a: Int
+    let b: Int
+    let c: Int
+    let d: Int
+    let seed: Int = -1
+    let arg: Int
+    let factor: f32
+    let bias: f32
+    let sequence: Int = 0
+    let info: Optional<core.Array<Int>> = .none
+}
+
+public protocol Operator {
+    func jvp(_ tape: inout Tape, _ x: Value, _ y: Value, _ direction: Value) -> Result<Value,
+        Error> {
+        return .err(.unsupported)
+    }
+    func batch(_ tape: inout Tape, _ x: Value) -> Result<Value, Error> {
+        return .err(.unsupported)
+    }
+    func name() -> StaticString
+    func forward(_ tape: inout Tape, _ x: Value) -> Result<Value, Error>
+    func backward(_ tape: inout Tape, _ x: Value, _ y: Value, _ seed: Value) -> Result<Value, Error>
+}
+
+public struct Tape {
+    public var unsupported_operation: Int = -1
+    let graph_: u64
+    var nodes_: core.Buffer<Node>
+    var rules_: core.Buffer<Shared<any Operator>>
+
+    public static func create() -> Tape {
+        return Tape(
+            graph_: next_graph.fetch_add(1, ordering: .relaxed),
+            nodes_: core.buffer<Node>(capacity: 64),
+            rules_: core.buffer<Shared<any Operator>>(capacity: 4)
+        )
+    }
+    public func owns(_ x: Value) -> Bool {
+        return x.graph_ == self.graph_ && x.id >= 0 && x.id < self.nodes_.count()
+    }
+    public mutating func input(_ size: Shape, dtype: DType = .float32, trainable: Bool = false)
+        -> Result<Value, Error> {
+        if !size.valid() || (trainable && dtype != .float32) {
+            return .err(.shape)
+        }
+        let x = Value(
+            id: self.nodes_.count(),
+            size: size,
+            graph_: self.graph_,
+            watched_: trainable,
+            dtype: dtype
+        )
+        self.nodes_.append(
+            Node(
+                value: x,
+                op: op_input,
+                a: x.id,
+                b: x.id,
+                c: x.id,
+                d: x.id,
+                arg: 0,
+                factor: 0,
+                bias: 0
+            )
+        )
+        return .ok(x)
+    }
+    mutating func emit(
+        _ op: Int,
+        _ a: Value,
+        _ b: Value,
+        _ size: Shape,
+        arg: Int = 0,
+        factor: f32 = 1,
+        bias: f32 = 0
+    ) -> Result<Value, Error> {
+        if !self.owns(a) || !self.owns(b) {
+            return .err(.foreign_value)
+        }
+        let indexed = op == op_lookup || op == op_scatter || op == op_ce || op == op_cache || op ==
+            op_mask || op == op_take || op == op_put
+        if (a.dtype != .float32 && !(op == op_mask && a.dtype == .int32)) || (
+            b.dtype != .float32 && !(indexed && b.dtype == .int32)
+        ) {
+            return .err(.shape)
+        }
+        let x = self.contiguous(a)?
+        let y = if a.id == b.id { x } else { self.contiguous(b)? }
+        return self.raw(op, x, y, size, arg: arg, factor: factor, bias: bias)
+    }
+    mutating func raw(
+        _ op: Int,
+        _ a: Value,
+        _ b: Value,
+        _ size: Shape,
+        arg: Int = 0,
+        factor: f32 = 1,
+        bias: f32 = 0,
+        sequence: Int = 0,
+        info: Optional<core.Array<Int>> = .none,
+        dtype: DType = .float32
+    ) -> Result<Value, Error> {
+        if !self.owns(a) || !self.owns(b) {
+            return .err(.foreign_value)
+        }
+        if !size.valid() {
+            return .err(.shape)
+        }
+        let x = Value(
+            id: self.nodes_.count(),
+            size: size,
+            graph_: self.graph_,
+            watched_: op != op_detach && op != op_literal && op != op_labels && (
+                a.watched_ || b.watched_
+            ),
+            dtype: dtype
+        )
+        self.nodes_.append(
+            Node(
+                value: x,
+                op: op,
+                a: a.id,
+                b: b.id,
+                c: a.id,
+                d: b.id,
+                arg: arg,
+                factor: factor,
+                bias: bias,
+                sequence: sequence,
+                info: info
+            )
+        )
+        return .ok(x)
+    }
+    public mutating func register(_ rule: Shared<any Operator>) -> Result<(), Error> {
+        for current in self.rules_ {
+            if current.pointee.name() == rule.pointee.name() {
+                return .err(.duplicate)
+            }
+        }
+        self.rules_.append(rule)
+        return .ok(())
+    }
+    public mutating func apply(_ name: StaticString, _ x: Value) -> Result<Value, Error> {
+        if !self.owns(x) {
+            return .err(.foreign_value)
+        }
+        for i in 0..<self.rules_.count() {
+            let rule = self.rules_[i]
+            if rule.pointee.name() == name {
+                let y = rule.pointee.forward(&self, x)?
+                return self.emit(op_custom, y, x, y.size, arg: i)
+            }
+        }
+        return .err(.unsupported)
+    }
+    public mutating func unary(_ op: Int, _ x: Value) -> Result<Value, Error> {
+        if op != op_relu && op != op_gelu && op != op_norm && op != op_log_probs && op !=
+            op_softmax && op != op_detach && op != op_exp && op != op_log_sigmoid && op !=
+            op_rsqrt && op != op_adam_inverse {
+            return .err(.unsupported)
+        }
+        return self.emit(op, x, x, x.size)
+    }
+    public mutating func affine(_ x: Value, _ factor: f32, _ bias: f32 = 0) -> Result<Value,
+        Error> {
+        return self.emit(op_affine, x, x, x.size, factor: factor, bias: bias)
+    }
+    public mutating func causal(_ x: Value, sequence: Int) -> Result<Value, Error> {
+        if sequence <= 0 || x.size.rows != x.size.cols || x.size.rows % sequence != 0 {
+            return .err(.shape)
+        }
+        return self.emit(op_softmax, x, x, x.size, arg: sequence)
+    }
+    public mutating func mm(_ a: Value, _ b: Value) -> Result<Value, Error> {
+        if a.size.rank != 2 || b.size.rank != 2 || a.size.cols != b.size.rows {
+            return .err(.shape)
+        }
+        return self.emit(op_mm, a, b, matrix_shape(a.size.rows, b.size.cols))
+    }
+    public mutating func matrix_transpose(_ a: Value) -> Result<Value, Error> {
+        if a.size.rank != 2 {
+            return .err(.shape)
+        }
+        return self.emit(op_transpose, a, a, matrix_shape(a.size.cols, a.size.rows))
+    }
+    public mutating func broadcast(_ x: Value, _ size: Shape) -> Result<Value, Error> {
+        if !self.owns(x) {
+            return .err(.foreign_value)
+        }
+        if x.size.rank != 2 || size.rank != 2 {
+            return self.expand(x, size)
+        }
+        var y = x
+        if x.size.rows != size.rows {
+            if x.size.rows != 1 {
+                return .err(.shape)
+            }
+            y = self.emit(op_expand_rows, x, x, matrix_shape(size.rows, x.size.cols))?
+        }
+        if x.size.cols != size.cols {
+            if x.size.cols != 1 {
+                return .err(.shape)
+            }
+            return self.emit(op_expand_cols, y, y, size)
+        }
+        return .ok(y)
+    }
+    public mutating func binary(_ op: Int, _ a: Value, _ b: Value) -> Result<Value, Error> {
+        if op != op_add && op != op_multiply && op != op_minimum {
+            return .err(.unsupported)
+        }
+        if a.dtype != .float32 || b.dtype != .float32 {
+            return .err(.shape)
+        }
+        if a.size.rank != 2 || b.size.rank != 2 || !a.layout().plain() || !b.layout().plain() {
+            let target = common(a.size, b.size)?
+            if a.size == b.size && a.layout().plain() && b.layout().plain() {
+                return self.emit(op, a, b, target)
+            }
+            if a.layout().plain() && b.layout().plain() && (a.size == target || a.size.rows ==
+                    1) && (b.size == target || b.size.rows == 1) {
+                let left = self.view(a, matrix_shape(a.size.rows, a.size.cols))?
+                let right = self.view(b, matrix_shape(b.size.rows, b.size.cols))?
+                let result = self.binary(op, left, right)?
+                return self.view(result, target)
+            }
+            return self.strided_pair(op, a, b, target)
+        }
+        let size = matrix_shape(
+            core.max(a.size.rows, b.size.rows),
+            core.max(a.size.cols, b.size.cols)
+        )
+        let left = self.broadcast(a, size)?
+        let right = self.broadcast(b, size)?
+        return self.emit(op, left, right, size)
+    }
+    public mutating func add(_ a: Value, _ b: Value) -> Result<Value, Error> {
+        return self.binary(op_add, a, b)
+    }
+    public mutating func mul(_ a: Value, _ b: Value) -> Result<Value, Error> {
+        return self.binary(op_multiply, a, b)
+    }
+    public mutating func sum_rows(_ a: Value) -> Result<Value, Error> {
+        return self.emit(op_sum_rows, a, a, matrix_shape(1, a.size.cols))
+    }
+    public mutating func sum_cols(_ a: Value) -> Result<Value, Error> {
+        return self.emit(op_sum_cols, a, a, matrix_shape(a.size.rows, 1))
+    }
+    public mutating func sum(_ a: Value) -> Result<Value, Error> {
+        let flat = if a.size.rank ==
+            2 { a } else { self.reshape(a, matrix_shape(a.size.rows, a.size.cols))? }
+        let rows = self.sum_cols(flat)?
+        let all = self.sum_rows(rows)?
+        return self.view(all, scalar())
+    }
+    public mutating func slice(_ a: Value, start: Int, width: Int) -> Result<Value, Error> {
+        if start < 0 || width <= 0 || start > a.size.cols - width {
+            return .err(.bounds)
+        }
+        var dims = core.copy_to_buffer(a.size.dimensions())
+        if dims.count() == 0 {
+            return .err(.shape)
+        }
+        dims[dims.count() - 1] = width
+        return self.emit(op_slice, a, a, dimensions(dims.span())?, arg: start)
+    }
+    public mutating func pad(_ a: Value, start: Int, width: Int) -> Result<Value, Error> {
+        if start < 0 || width <= 0 || start > width - a.size.cols {
+            return .err(.bounds)
+        }
+        var dims = core.copy_to_buffer(a.size.dimensions())
+        if dims.count() == 0 {
+            return .err(.shape)
+        }
+        dims[dims.count() - 1] = width
+        let dense = self.contiguous(a)?
+        return self.raw(
+            op_pad,
+            dense,
+            dense,
+            dimensions(dims.span())?,
+            arg: start,
+            dtype: a.dtype
+        )
+    }
+}

@@ -1,0 +1,153 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_interp as inspect
+
+struct ScalarDevice: l.Backend {
+    typealias Engine = ScalarSession
+    func name() -> StaticString {
+        return "example.scalar"
+    }
+    func supports(_ op: Int) -> Bool {
+        return op == l.op_input || op == l.op_custom || op == l.op_affine || op == l.op_multiply ||
+            op == l.op_add
+    }
+    func prepare(_ plan: l.Plan) -> Result<ScalarSession, l.Error> {
+        for s in plan.slots {
+            if s.count() != 1 {
+                return .err(.unsupported)
+            }
+        }
+        for d in plan.calls {
+            if !self.supports(d.op) {
+                return .err(.unsupported)
+            }
+        }
+        return .ok(
+            ScalarSession(
+                bindings: l.Bindings.create(plan),
+                data: core.buffer_zeroed<f32>(count: plan.slots.count())
+            )
+        )
+    }
+}
+struct ScalarSession: l.Session {
+    var bindings: l.Bindings
+    var data: core.Buffer<f32>
+    mutating func upload_words(_ input: l.Value, _ tensor: l.Matrix) -> Result<(), l.Error> {
+        let slot = self.bindings.bind(input, tensor.size)?
+        self.data[slot] = tensor.get(0, 0)?
+        return .ok(())
+    }
+    func download_words(_ output: l.Value) -> Result<l.Matrix, l.Error> {
+        let index = self.bindings.read(output)?
+        return l.full(output.size, self.data[index])
+    }
+    func profile_layout() -> Optional<l.ProfileLayout> {
+        let plan = self.bindings.program
+        return .some(
+            l.ProfileLayout(
+                plan: plan,
+                backend: "example.scalar",
+                dispatches: plan.calls.count()
+            )
+        )
+    }
+    mutating func run(_ mode: l.Mode) -> Result<(), l.Error> {
+        self.bindings.begin()?
+        for d in self.bindings.program.calls {
+            let a = self.data[d.a]
+            let b = self.data[d.b]
+            if d.op == l.op_custom {
+                self.data[d.out] = a
+            } else if d.op == l.op_affine {
+                self.data[d.out] = a * d.factor + d.bias
+            } else if d.op == l.op_add {
+                self.data[d.out] = a + b
+            } else if d.op == l.op_multiply {
+                self.data[d.out] = a * b
+            } else {
+                return .err(.unsupported)
+            }
+        }
+        self.bindings.finish()
+        return .ok(())
+    }
+    mutating func advance(_ input: l.Value, _ output: l.Value) -> Result<(), l.Error> {
+        let pair = self.bindings.move(input, output)?
+        core.swap_at(self.data.mutable_span(), pair.0, pair.1)
+        return .ok(())
+    }
+}
+struct Cube: l.Operator {
+    func name() -> StaticString {
+        return "example.cube.v1"
+    }
+    func forward(_ t: inout l.Tape, _ x: l.Value) -> Result<l.Value, l.Error> {
+        let xx = t.mul(x, x)?
+        return t.mul(xx, x)
+    }
+    func backward(_ t: inout l.Tape, _ x: l.Value, _ y: l.Value, _ seed: l.Value) -> Result<l.Value,
+        l.Error> {
+        let xx = t.mul(x, x)?
+        let product = t.mul(seed, xx)?
+        return t.affine(product, 3)
+    }
+}
+struct Decay: nn.Optimizer {
+    func update(_ t: inout l.Tape, _ parameter: l.Value, _ gradient: l.Value) -> Result<l.Value,
+        l.Error> {
+        let regularized = t.affine(parameter, 0.875)?
+        let step = t.affine(gradient, -0.125)?
+        return t.add(regularized, step)
+    }
+}
+struct DoubleActivation: inspect.Hooks {
+    mutating func visit(_ t: inout l.Tape, _ site: inspect.Site, _ x: l.Value) -> Result<l.Value,
+        l.Error> {
+        return t.affine(x, 2)
+    }
+}
+
+@test func public_extension() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let rule = Shared<any l.Operator>(core.shared(Cube()))
+    t.register(rule)?
+    if case .ok(_) = t.register(rule) {
+        return .err(.duplicate)
+    }
+    let x = t.input(l.scalar(), trainable: true)?
+    let cube = t.apply("example.cube.v1", x)?
+    var hook = DoubleActivation()
+    let loss = hook.visit(&t, inspect.Site(layer: 0, kind: .mlp), cube)?
+    let gradients = t.backward(loss)?
+    let dx = gradients.get(x)?
+    let next = Decay().update(&t, x, dx)?
+    let plan = t.plan(core.read_span([loss, dx, next]))?
+    var engine = ScalarDevice().prepare(plan)?
+    engine.upload(x, l.full(x.size, 2)?)?
+    let profile = engine.profile(.replay, through: .none)?
+    assert(profile.backend == "example.scalar" && profile.samples.count() == 1)
+    assert(profile.samples[0].index == -1 && profile.memory.plan_bytes == plan.bytes)
+    let result = engine.download(loss)?
+    let derivative = engine.download(dx)?
+    assert(result.get(0, 0)? == 16 && derivative.get(0, 0)? == 24)
+    engine.advance(x, next)?
+    let updated = engine.download(x)?
+    assert(updated.get(0, 0)? == -1.25)
+    let unsupported = t.unary(l.op_gelu, x)?
+    if case .ok(_) = ScalarDevice().prepare(t.plan(core.read_span([unsupported]))?) {
+        return .err(.unsupported)
+    }
+    return .ok(())
+}
+func main() -> Int {
+    switch public_extension() {
+        case .ok(_):
+            print("External backend, operator, derivative, optimizer and hook passed")
+            return 0
+        case .err(let e):
+            print(e)
+            return 1
+    }
+}

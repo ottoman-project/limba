@@ -1,0 +1,185 @@
+import core
+import system
+import limba as l
+import limba_nn as nn
+import limba_models as models
+import limba_hf as hf
+import limba_data as data
+import limba_interp as inspect
+import limba_eval as evaluation
+
+public struct Adapter {
+    public let path: core.Array<u8>
+    public let config: models.LoRA
+
+    public static func open(_ path: core.Array<u8>) -> Result<Adapter, l.Error> uses system.Files {
+        let dir = data.directory(path.span())?
+        return .ok(Adapter(path: path, config: hf.adapter_config(dir)?))
+    }
+    public func read(_ base: u64, _ parameters: borrowing nn.Parameters) -> Result<hf.Adapter,
+        l.Error> uses system.Files {
+        let dir = data.directory(self.path.span())?
+        return hf.Adapter.read(dir, self.config, parameters, base: base)
+    }
+}
+
+public struct Scoring<S: l.Session> {
+    public let scorer: evaluation.Scorer
+    public var session: S
+    public let identity: u64
+    public let adapter: Optional<hf.Adapter>
+    public mutating func score(
+        _ sequences: ReadSpan<evaluation.Sequence>,
+        config: evaluation.ScoringConfig = evaluation.ScoringConfig()
+    ) -> Result<evaluation.Scores, l.Error> {
+        return self.scorer.score(&self.session, sequences, config: config)
+    }
+}
+
+extension Bundle {
+    public func prepare<B: l.Backend>(
+        _ backend: borrowing B,
+        rows: Int,
+        adapter: Optional<Adapter> = .none
+    ) -> Result<nn.PreparedModel<Forward, B.Engine>, l.Error> uses system.Files {
+        let registry = nn.Registry.create(seed: 0)
+        var graph = nn.Graph.create(registry, mode: .inference)?
+        var factors = nn.Parameters.create(l.Key(state: 0))
+        var pass = inspect.Pass()
+        var config: Optional<models.LoRA> = .none
+        if let a = adapter {
+            config = .some(a.config)
+        }
+        let net = self.forward(
+            &graph.tape,
+            &graph.parameters,
+            &factors,
+            &pass,
+            rows: rows,
+            adapter: config
+        )?
+        let definition = nn.ModelGraph<Forward>(graph: consume graph, model: net)
+        var prepared = nn.prepare(consume definition, backend)?
+        if let a = adapter {
+            let loaded = a.read(net.identity, factors)?
+            factors.load_state(&prepared.session, loaded.weights)?
+        }
+        return .ok(consume prepared)
+    }
+    public func predict<B: l.Backend>(
+        _ backend: borrowing B,
+        _ tokens: core.Array<i32>,
+        adapter: Optional<Adapter> = .none
+    ) -> Result<l.Matrix, l.Error> uses system.Files {
+        var run = self.prepare(backend, rows: tokens.count(), adapter: adapter)?
+        return run.predict(tokens)
+    }
+
+    public func prepare_score<B: l.WeightBackend>(
+        _ backend: B,
+        sequence: Int,
+        batch: Int = 1,
+        adapter: Optional<Adapter> = .none
+    ) -> Result<Scoring<B.Engine>, l.Error> uses system.Files {
+        var config: Optional<models.LoRA> = .none
+        if let a = adapter {
+            config = .some(a.config)
+        }
+        let packed = self.scoring(sequence, batch: batch, adapter: config)?
+        let scorer = packed.scorer()?
+        if let a = adapter {
+            let loaded = a.read(packed.identity, packed.definition.graph.parameters)?
+            let weights = nn.FrozenWeights<B>.create(consume backend, packed.base)?
+            var session = weights.prepare(scorer.plan)?
+            packed.definition.graph.parameters.load_state(&session, loaded.weights)?
+            return .ok(
+                Scoring<B.Engine>(
+                    scorer: scorer,
+                    session: consume session,
+                    identity: packed.identity,
+                    adapter: .some(loaded)
+                )
+            )
+        }
+        let weights = nn.FrozenWeights<B>.create(
+            consume backend,
+            packed.definition.graph.parameters
+        )?
+        let session = weights.prepare(scorer.plan)?
+        return .ok(
+            Scoring<B.Engine>(
+                scorer: scorer,
+                session: consume session,
+                identity: packed.identity,
+                adapter: .none
+            )
+        )
+    }
+
+    public func generate<B: l.WeightBackend>(
+        _ backend: B,
+        _ request: models.GenerationRequest,
+        adapter: Optional<Adapter> = .none
+    ) -> Result<core.Array<i32>, l.Error> uses system.Files {
+        if request.max_new_tokens < 1 || request.prompt.count() == 0 {
+            return .err(.invalid_data)
+        }
+        switch borrow self.source {
+            case .local(let source):
+                if let _ = adapter {
+                    return .err(.unsupported)
+                }
+                let cache = request.max_new_tokens > 1 && self.config.context >= 64 &&
+                    request.prompt.count() < self.config.context
+                let plan = LocalPlan.create(
+                    (*source).config(),
+                    1,
+                    iterations: self.iterations(),
+                    cache: cache
+                )?
+                let (state, _) = (*source).load(plan.params)?
+                let weights = nn.FrozenWeights<B>.restore(consume backend, plan.params, state)?
+                var session = models.DecoderGenerationSession<B.Engine>.create(
+                    plan.model,
+                    weights.prepare(plan.plan)?
+                )?
+                if cache {
+                    let step = LocalPlan.create(plan.model.config, 1, incremental: true)?
+                    let engine = weights.prepare_for(step.plan, step.params)?
+                    var cached = models.CachedDecoderSession<B.Engine>.create(
+                        consume session,
+                        step.model,
+                        consume engine
+                    )?
+                    return models.generate(&cached, request)
+                }
+                return models.generate(&session, request)
+            case .external(let bundle):
+                if request.max_new_tokens - 1 > self.config.context - request.prompt.count() {
+                    return .err(.bounds)
+                }
+                let capacity = request.prompt.count() + request.max_new_tokens - 1
+                var config: Optional<models.LoRA> = .none
+                if let a = adapter {
+                    config = .some(a.config)
+                }
+                let step = ImportedPlan.create(
+                    *bundle,
+                    (*bundle).config,
+                    rows: 1,
+                    capacity: capacity,
+                    adapter: config
+                )?
+                let net = step.model
+                let weights = nn.FrozenWeights<B>.create(consume backend, step.params)?
+                var session = weights.prepare(step.plan)?
+                if let a = adapter {
+                    let loaded = a.read(hf.base_identity(*bundle, step.params), step.factors)?
+                    step.factors.load_state(&session, loaded.weights)?
+                }
+                let decoder = models.GenerationSession<B.Engine>.create(net, consume session)?
+                var batch = models.ContinuousBatch<B.Engine>.create(consume decoder)
+                return models.generate(&batch, request)
+        }
+    }
+}

@@ -1,0 +1,157 @@
+import core
+import system
+import limba as l
+import limba_io as codec
+
+public func block_kind(_ name: core.Array<u8>) -> Result<Kind, l.Error> {
+    if codec.same(name, "residual") {
+        return .ok(.residual)
+    }
+    if codec.same(name, "attention") {
+        return .ok(.attention)
+    }
+    if codec.same(name, "mlp") {
+        return .ok(.mlp)
+    }
+    if codec.same(name, "head") {
+        return .ok(.head)
+    }
+    if codec.same(name, "pattern") {
+        return .ok(.pattern)
+    }
+    if codec.same(name, "value") {
+        return .ok(.value)
+    }
+    if codec.same(name, "kv_value") {
+        return .ok(.kv_value)
+    }
+    return .err(.unsupported)
+}
+
+public func activation_key(_ site: Site) -> Result<core.Array<u8>, l.Error> {
+    if site.layer < 0 || (per_head(site.kind) && site.head < 0) || (
+        !per_head(site.kind) && site.head != -1
+    ) {
+        return .err(.bounds)
+    }
+    var out = core.buffer<u8>(capacity: 32)
+    codec.append(&out, "layers.")
+    codec.decimal(&out, site.layer)
+    if site.kind == .residual {
+        codec.append(&out, ".residual")
+    } else if site.kind == .attention {
+        codec.append(&out, ".attention")
+    } else if site.kind == .mlp {
+        codec.append(&out, ".mlp")
+    } else if per_head(site.kind) {
+        if site.kind == .head {
+            codec.append(&out, ".head.")
+        } else if site.kind == .value {
+            codec.append(&out, ".value.")
+        } else if site.kind == .kv_value {
+            codec.append(&out, ".kv_value.")
+        } else {
+            codec.append(&out, ".pattern.")
+        }
+        codec.decimal(&out, site.head)
+    } else {
+        return .err(.unsupported)
+    }
+    return .ok(core.freeze(consume out))
+}
+
+func index_part(_ s: ReadSpan<u8>) -> Result<Int, l.Error> {
+    if s.count == 0 || (s.count > 1 && s[0] == 48) {
+        return .err(.invalid_data)
+    }
+    var n = 0
+    for ch in s {
+        let digit = Int(ch) - 48
+        if digit < 0 || digit > 9 || n > (Int.max_value - digit) / 10 {
+            return .err(.invalid_data)
+        }
+        n = n * 10 + digit
+    }
+    return .ok(n)
+}
+
+public func parse_activation_key(_ key: core.Array<u8>) -> Result<Site, l.Error> {
+    let s = key.span()
+    let prefix = core.string_bytes("layers.")
+    if s.count <= prefix.count || !core.bytes_equal(s[0..<prefix.count], prefix) {
+        return .err(.invalid_data)
+    }
+    var i = prefix.count
+    while i < s.count && s[i] != 46 {
+        i += 1
+    }
+    if i == s.count {
+        return .err(.invalid_data)
+    }
+    let layer = index_part(s[prefix.count..<i])?
+    let start = i + 1
+    i = start
+    while i < s.count && s[i] != 46 {
+        i += 1
+    }
+    let kind = block_kind(codec.copy_bytes(s[start..<i]))?
+    if per_head(kind) {
+        if i == s.count {
+            return .err(.invalid_data)
+        }
+        let h = index_part(s[i + 1..<s.count])?
+        return .ok(Site(layer: layer, kind: kind, head: h))
+    }
+    if i != s.count {
+        return .err(.invalid_data)
+    }
+    return .ok(Site(layer: layer, kind: kind))
+}
+
+extension ActivationCache {
+    public func save(_ dir: borrowing system.Directory) -> Result<(), l.Error> {
+        if self.entries.count() == 0 {
+            return .err(.invalid_data)
+        }
+        var header = codec.Header.start()
+        for entry in self.entries {
+            if entry.value.size.rank != 3 {
+                return .err(.shape)
+            }
+            header.add(activation_key(entry.site)?, entry.value.size)?
+        }
+        var file = codec.create(dir, codec.bytes("activations.safetensors"))?
+        header.write_to(&file)?
+        for entry in self.entries {
+            let values = entry.value.dense()
+            codec.write_f32(&file, values.span())?
+        }
+        return .ok(())
+    }
+
+    public static func read(_ dir: borrowing system.Directory, limit: Int = default_capture_bytes)
+        -> Result<ActivationCache, l.Error> {
+        let file = codec.SafeTensors.file(dir, codec.bytes("activations.safetensors"))?
+        if file.items.count() == 0 || limit < 1 {
+            return .err(.invalid_data)
+        }
+        var sites = core.buffer<Site>(capacity: file.items.count())
+        var bytes = 0
+        for item in file.items {
+            sites.append(parse_activation_key(item.name)?)
+            let size = item.size()?
+            if item.dtype != .f32le || size.rank != 3 {
+                return .err(.shape)
+            }
+            if size.count() > (limit - bytes) / 4 {
+                return .err(.exhausted)
+            }
+            bytes += size.count() * 4
+        }
+        var entries = core.buffer<Activation>(capacity: sites.count())
+        for i in 0..<sites.count() {
+            entries.append(Activation(site: sites[i], value: file.items[i].matrix(dir)?))
+        }
+        return .ok(ActivationCache(entries: core.freeze(consume entries), bytes: bytes))
+    }
+}

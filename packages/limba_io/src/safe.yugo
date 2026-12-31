@@ -1,0 +1,358 @@
+import core
+import system
+import limba as l
+
+public enum Dtype: core.Equatable {
+    case f32le
+    case f16le
+    case bf16le
+}
+public struct TensorInfo {
+    public let name: core.Array<u8>
+    public let dims: core.Array<Int>
+    public let dtype: Dtype
+    public let file: core.Array<u8>
+    public let start: Int
+    public let end: Int
+    public func size() -> Result<l.Shape, l.Error> {
+        return l.dimensions(self.dims.span())
+    }
+    public func values(_ dir: borrowing system.Directory) -> Result<core.Buffer<f32>, l.Error> {
+        var file = open(dir, self.file)?
+        let bytes = if self.dtype == .f32le { 4 } else { 2 }
+        if self.start < 0 || self.end < self.start || self.end > length(file)? || (
+            self.end - self.start
+        ) % bytes != 0 {
+            return .err(.checkpoint)
+        }
+        let n = (self.end - self.start) / bytes
+        guard var out = core.try_buffer_zeroed<f32>(count: n, allocator: core.system_allocator()) else {
+            return .err(.exhausted)
+        }
+        var i = 0
+        while i < n {
+            let count = core.min(262144, n - i)
+            let data = read(&file, self.start + i * bytes, count * bytes)?
+            let a = data.span()
+            for j in 0..<count {
+                let k = j * bytes
+                let low = u32(a[k]) | (u32(a[k + 1]) << 8)
+                if bytes == 4 {
+                    out[i + j] = core.f32_from_bits(
+                        low | (u32(a[k + 2]) << 16) | (u32(a[k + 3]) << 24)
+                    )
+                } else if self.dtype == .bf16le {
+                    out[i + j] = core.f32_from_bits(low << 16)
+                } else {
+                    out[i + j] = f32(core.f16_from_bits(u16(low)))
+                }
+            }
+            i += count
+        }
+        return .ok(consume out)
+    }
+    public func matrix(_ dir: borrowing system.Directory) -> Result<l.Matrix, l.Error> {
+        let shape = self.size()?
+        return l.Matrix.from(shape, self.values(dir)?)
+    }
+}
+
+func entry(
+    _ cursor: inout Json,
+    _ name: core.Array<u8>,
+    _ file: core.Array<u8>,
+    _ base: Int,
+    _ length: Int
+) -> Result<TensorInfo, l.Error> {
+    cursor.expect(123)?
+    var first = true
+    var dtype = Dtype.f32le
+    var dims = core.buffer<Int>(capacity: 2)
+    var elements = 1
+    var begin = -1
+    var end = -1
+    var typed = false
+    var shaped = false
+    while cursor.more(125, first: first)? {
+        first = false
+        let k = cursor.key()?
+        if same(k, "shape") && !shaped {
+            shaped = true
+            cursor.expect(91)?
+            while cursor.more(93, first: dims.count() == 0)? {
+                let n = cursor.number()?
+                if dims.count() >= 32 || (n > 0 && elements > Int.max_value / n) {
+                    return .err(.shape)
+                }
+                elements *= n
+                dims.append(n)
+            }
+        } else if same(k, "data_offsets") && begin < 0 {
+            cursor.expect(91)?
+            begin = cursor.number()?
+            cursor.expect(44)?
+            end = cursor.number()?
+            cursor.expect(93)?
+        } else if same(k, "dtype") && !typed {
+            typed = true
+            let tag = cursor.string()?
+            if same(tag, "BF16") {
+                dtype = .bf16le
+            } else if same(tag, "F16") {
+                dtype = .f16le
+            } else if !same(tag, "F32") {
+                return .err(.unsupported)
+            }
+        } else {
+            return .err(.invalid_data)
+        }
+    }
+    let step = if dtype == .f32le { 4 } else { 2 }
+    if !shaped || !typed || begin < 0 || end < begin || end > length - base ||
+        elements > Int.max_value / step || end - begin != elements * step {
+        return .err(.checkpoint)
+    }
+    return .ok(
+        TensorInfo(
+            name: name,
+            dims: core.freeze(consume dims),
+            dtype: dtype,
+            file: file,
+            start: base + begin,
+            end: base + end
+        )
+    )
+}
+
+func parse_file(_ dir: borrowing system.Directory, _ file: core.Array<u8>)
+    -> Result<core.Array<TensorInfo>, l.Error> {
+    var f = open(dir, file)?
+    let n = length(f)?
+    let prefix = read(&f, 0, 8)?
+    var size: u64 = 0
+    for i in 0..<8 {
+        size |= u64(prefix[i]) << u64(8 * i)
+    }
+    if size < 2 || size > 100000000 || n < 8 + Int(size) {
+        return .err(.checkpoint)
+    }
+    let data = read(&f, 8, Int(size))?
+    if data[0] != 123 {
+        return .err(.invalid_data)
+    }
+    var j = Json.parse(data)?
+    j.expect(123)?
+    let base = 8 + Int(size)
+    var list = core.buffer<TensorInfo>(capacity: 128)
+    var first = true
+    var meta = false
+    while j.more(125, first: first)? {
+        first = false
+        let name = j.key()?
+        if same(name, "__metadata__") {
+            if meta {
+                return .err(.duplicate)
+            }
+            meta = true
+            j.expect(123)?
+            var names = core.buffer<core.Array<u8>>(capacity: 2)
+            var empty = true
+            while j.more(125, first: empty)? {
+                empty = false
+                let field = j.key()?
+                for old in names.span() {
+                    if old == field {
+                        return .err(.duplicate)
+                    }
+                }
+                names.append(field)
+                let _ = j.string()?
+            }
+            continue
+        }
+        if name.count() == 0 || list.count() >= 16384 {
+            return .err(.invalid_data)
+        }
+        for prior in list.span() {
+            if prior.name == name {
+                return .err(.duplicate)
+            }
+        }
+        let info = entry(&j, name, file, base, n)?
+        var index = list.count()
+        list.append(info)
+        while index > 0 && (
+            list[index - 1].start > info.start || (
+                list[index - 1].start == info.start && list[index - 1].end > info.end
+            )
+        ) {
+            let prev = list[index - 1]
+            list[index] = prev
+            index -= 1
+        }
+        list[index] = info
+    }
+    var next = base
+    for item in list.span() {
+        if item.start != next {
+            return .err(.checkpoint)
+        }
+        next = item.end
+    }
+    if next != n {
+        return .err(.checkpoint)
+    }
+    return .ok(core.freeze(consume list))
+}
+
+public struct SafeTensors {
+    public let items: core.Array<TensorInfo>
+    public static func file(_ dir: borrowing system.Directory, _ name: core.Array<u8>)
+        -> Result<SafeTensors, l.Error> {
+        return .ok(SafeTensors(items: parse_file(dir, name)?))
+    }
+    public func find(_ name: core.Array<u8>) -> Result<TensorInfo, l.Error> {
+        for item in self.items {
+            if item.name == name {
+                return .ok(item)
+            }
+        }
+        return .err(.invalid_binding)
+    }
+    public static func model(_ dir: borrowing system.Directory) -> Result<SafeTensors, l.Error> {
+        let index = bytes("model.safetensors.index.json")
+        if case .err(_) = open(dir, index) {
+            return SafeTensors.file(dir, bytes("model.safetensors"))
+        }
+        let data = Json.parse(load(dir, "model.safetensors.index.json")?)?
+        var j = data.field("weight_map")?
+        j.expect(123)?
+        var tensors = core.buffer<TensorInfo>(capacity: 128)
+        var used = core.buffer<Bool>(capacity: 128)
+        var first = true
+        while j.more(125, first: first)? {
+            first = false
+            let name = j.key()?
+            let shard = j.string()?
+            var seen = false
+            for item in tensors.span() {
+                if item.file == shard {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                let items = parse_file(dir, shard)?
+                if items.count() == 0 || items.count() > 16384 - tensors.count() {
+                    return .err(.invalid_data)
+                }
+                for item in items {
+                    for prior in tensors.span() {
+                        if item.name == prior.name {
+                            return .err(.duplicate)
+                        }
+                    }
+                    tensors.append(item)
+                    used.append(false)
+                }
+            }
+            var found = false
+            for i in 0..<tensors.count() {
+                if tensors[i].name == name && tensors[i].file == shard && !used[i] {
+                    used[i] = true
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return .err(.checkpoint)
+            }
+        }
+        for flag in used.span() {
+            if !flag {
+                return .err(.checkpoint)
+            }
+        }
+        if first {
+            return .err(.invalid_data)
+        }
+        return .ok(SafeTensors(items: core.freeze(consume tensors)))
+    }
+}
+
+public func write_f32(_ file: inout system.File, _ values: ReadSpan<f32>) -> Result<(), l.Error> {
+    var chunk = core.buffer<u8>(capacity: core.min(values.count, 262144) * 4)
+    for i in 0..<values.count {
+        let bits = core.bit_pattern32(values[i])
+        chunk.append(u8(truncating: bits))
+        chunk.append(u8(truncating: bits >> 8))
+        chunk.append(u8(truncating: bits >> 16))
+        chunk.append(u8(bits >> 24))
+        if chunk.count() == 1048576 {
+            write(&file, chunk.span())?
+            chunk.clear()
+        }
+    }
+    return write(&file, chunk.span())
+}
+
+public struct Header {
+    var data: core.Buffer<u8>
+    var names: core.Buffer<core.Array<u8>>
+    var offset: Int = 0
+    public static func start() -> Header {
+        var b = core.buffer<u8>(capacity: 1024)
+        append(&b, "{\"__metadata__\":{\"format\":\"pt\"}")
+        return Header(data: consume b, names: core.buffer<core.Array<u8>>(capacity: 16))
+    }
+    public mutating func add(_ name: core.Array<u8>, _ shape: l.Shape, vector: Bool = false)
+        -> Result<(), l.Error> {
+        if !shape.valid() || (vector && shape.rows != 1) || shape.count() > (
+            Int.max_value - self.offset
+        ) / 4 {
+            return .err(.shape)
+        }
+        if name.count() == 0 || same(name, "__metadata__") {
+            return .err(.invalid_data)
+        }
+        for old in self.names.span() {
+            if old == name {
+                return .err(.duplicate)
+            }
+        }
+        self.names.append(name)
+        self.data.append(44)
+        quote(&self.data, name)?
+        append(&self.data, ":{\"dtype\":\"F32\",\"shape\":[")
+        if vector {
+            decimal(&self.data, shape.cols)
+        } else {
+            let dims = shape.dimensions()
+            for i in 0..<shape.rank {
+                if i > 0 {
+                    self.data.append(44)
+                }
+                decimal(&self.data, dims[i])
+            }
+        }
+        append(&self.data, "],\"data_offsets\":[")
+        decimal(&self.data, self.offset)
+        self.offset += shape.count() * 4
+        self.data.append(44)
+        decimal(&self.data, self.offset)
+        append(&self.data, "]}")
+        return .ok(())
+    }
+    public mutating func write_to(_ file: inout system.File) -> Result<(), l.Error> {
+        self.data.append(125)
+        while self.data.count() % 8 != 0 {
+            self.data.append(32)
+        }
+        var prefix = core.buffer<u8>(capacity: 8)
+        for i in 0..<8 {
+            prefix.append(u8(truncating: u64(self.data.count()) >> u64(8 * i)))
+        }
+        write(&file, prefix.span())?
+        return write(&file, self.data.span())
+    }
+}

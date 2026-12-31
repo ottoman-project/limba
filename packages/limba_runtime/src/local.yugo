@@ -1,0 +1,98 @@
+import core
+import system
+import limba as l
+import limba_data as data
+import limba_models as models
+import limba_nn as nn
+import limba_text as tokens
+import limba_train as train
+
+public struct LocalPlan {
+    public let model: models.Decoder
+    public let plan: l.Plan
+    public let params: nn.Parameters
+
+    public static func create(
+        _ source: models.Config,
+        _ batch: Int,
+        iterations: Int = 0,
+        cache: Bool = false,
+        incremental: Bool = false
+    ) -> Result<LocalPlan, l.Error> {
+        if batch < 1 || source.sequence < 1 || batch > 4096 / source.sequence {
+            return .err(.shape)
+        }
+        let c = source.inference(batch: batch, iterations: iterations)?
+        var tape = l.Tape.create()
+        var params = nn.Parameters.create(l.Key(state: 0))
+        let model = models.generation_decoder(&tape, &params, c, incremental: incremental)?
+        let plan = model.generation_plan(tape, retain_kv: cache)?
+        return .ok(LocalPlan(model: model, plan: plan, params: consume params))
+    }
+}
+
+public struct LocalCheckpoint {
+    public let config: models.Config
+    public let tokenizer: tokens.Bpe
+    public let state: nn.StateDict
+}
+
+extension LocalCheckpoint {
+    public static func managed<B: l.Backend>(
+        _ backend: borrowing B,
+        _ manager: borrowing train.CheckpointManager,
+        _ trainer: borrowing train.Trainer,
+        _ parameters: borrowing nn.Parameters,
+        config: models.Config,
+        tokenizer: tokens.Bpe,
+        step: Int
+    ) -> Result<LocalCheckpoint, l.Error> {
+        var reader = backend.prepare(trainer.forward)?
+        let _ = trainer.restore_weights_at(&reader, manager, step: step)?
+        return .ok(
+            LocalCheckpoint(
+                config: config,
+                tokenizer: tokenizer,
+                state: parameters.snapshot(reader)?
+            )
+        )
+    }
+    public static func read<B: l.Backend>(
+        _ backend: borrowing B,
+        corpus_path: core.Array<u8>,
+        checkpoint: core.Array<u8>,
+        batch: Int,
+        seed: Int
+    ) -> Result<LocalCheckpoint, l.Error> uses system.Files {
+        let corpus = data.Corpus.open(corpus_path)?
+        if let _ = corpus.external {
+            return .err(.unsupported)
+        }
+        if seed < 0 || batch < 1 || batch > 4096 / corpus.sequence {
+            return .err(.shape)
+        }
+        let exp = data.Experiment.create(
+            corpus,
+            backend: backend.name(),
+            batch: batch,
+            seed: u64(seed)
+        )?
+        let path = data.Path.resolve(checkpoint.span())?
+        let bytes = train.load(path.parent, name: path.name.span(), limit: 268435456)?
+        var reader = backend.prepare(exp.forward)?
+        let _ = train.restore(
+            exp.update,
+            &reader,
+            identity: exp.identity,
+            data: bytes.span(),
+            weights_only: true
+        )?
+        return .ok(
+            LocalCheckpoint(
+                config: exp.model.decoder.config,
+                tokenizer: corpus.tokenizer,
+                state: exp.parameters.snapshot(reader)?
+            )
+        )
+    }
+}

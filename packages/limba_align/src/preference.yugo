@@ -1,0 +1,99 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_text as tokens
+
+public func supervised(
+    _ t: inout l.Tape,
+    _ logits: l.Value,
+    _ labels: l.Value,
+    _ sample: tokens.Batch
+) -> Result<l.Value, l.Error> {
+    if sample.targets.size != labels.size {
+        return .err(.shape)
+    }
+    return nn.cross_entropy(&t, logits, labels, tokens: sample.valid)
+}
+
+public struct Preference {
+    public let chosen: core.Array<u8>
+    public let rejected: core.Array<u8>
+    public let prompt: Int
+    public func batch(sequence: Int, vocabulary: Int) -> Result<tokens.Batch, l.Error> {
+        if self.prompt < 1 || self.prompt >= self.chosen.count() || self.prompt >=
+            self.rejected.count() {
+            return .err(.invalid_data)
+        }
+        for i in 0..<self.prompt {
+            if self.chosen[i] != self.rejected[i] {
+                return .err(.invalid_data)
+            }
+        }
+        return tokens.collate(
+            core.read_span([self.chosen, self.rejected]),
+            sequence: sequence,
+            vocabulary: vocabulary,
+            prompt: self.prompt
+        )
+    }
+}
+
+public func signs(sequence: Int) -> Result<l.Matrix, l.Error> {
+    if sequence <= 0 || sequence > Int.max_value / 16 {
+        return .err(.shape)
+    }
+    var data = core.buffer<f32>(capacity: sequence * 2)
+    for _ in 0..<sequence {
+        data.append(1)
+    }
+    for _ in 0..<sequence {
+        data.append(-1)
+    }
+    return l.Matrix.from(l.matrix_shape(2, sequence), consume data)
+}
+
+public func margin(_ t: inout l.Tape, _ logits: l.Value, _ targets: l.Value, _ signs: l.Value)
+    -> Result<l.Value, l.Error> {
+    if targets.size.rank != 2 || targets.size.rows % 2 != 0 || signs.size !=
+        l.matrix_shape(2, targets.size.cols) {
+        return .err(.shape)
+    }
+    let scores = nn.token_scores(&t, logits, targets)?
+    let pairs = targets.size.rows / 2
+    let grouped = t.reshape(scores, l.shape([pairs, 2, targets.size.cols])?)?
+    let signed = t.mul(signs, grouped)?
+    if pairs == 1 {
+        return t.sum(signed)
+    }
+    return t.reduce_sum(signed, core.read_span([1, 2]))
+}
+public func dpo(_ t: inout l.Tape, policy: l.Value, reference: l.Value, beta: f32)
+    -> Result<l.Value, l.Error> {
+    if !(beta > 0) || policy.size != reference.size || policy.size.rank > 1 {
+        return .err(.invalid_data)
+    }
+    let fixed = t.unary(l.op_detach, reference)?
+    let negative = t.affine(fixed, -1)?
+    let difference = t.add(policy, negative)?
+    let reward = t.affine(difference, beta)?
+    let likelihood = t.unary(l.op_log_sigmoid, reward)?
+    let total = if likelihood.size.rank == 0 { likelihood } else { t.sum(likelihood)? }
+    return t.affine(total, -1.0 / f32(policy.size.count()))
+}
+
+public struct Evaluation {
+    public var count: Int = 0
+    public var preferred: Int = 0
+    public var sum: f64 = 0
+    public mutating func observe(_ margin: f32) -> Result<(), l.Error> {
+        if !core.is_finite(margin) {
+            return .err(.invalid_data)
+        }
+        self.count += 1
+        if margin > 0 {
+            self.preferred += 1
+        }
+        self.sum += f64(margin)
+        return .ok(())
+    }
+}

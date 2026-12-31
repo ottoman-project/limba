@@ -1,0 +1,82 @@
+import core
+import system
+import limba as l
+import limba_nn as nn
+
+public struct Training<M: nn.TrainableModel, S: l.Session> {
+    public var definition: nn.ModelGraph<M>
+    public var trainer: Trainer
+    public var session: S
+    public mutating func step<D: TrainTask>(_ task: inout D) -> Result<Metrics, l.Error>
+        uses system.Clock {
+        return self.trainer.train_step(&self.session, &task)
+    }
+    public mutating func fit<D: TrainTask>(_ task: inout D) -> Result<Metrics, l.Error>
+        uses system.Clock {
+        var last = self.step(&task)?
+        while !self.trainer.done() {
+            last = self.step(&task)?
+        }
+        return .ok(last)
+    }
+    public func snapshot() -> Result<nn.ModelState, l.Error> {
+        return .ok(self.definition.graph.parameters.snapshot(self.session)?.named())
+    }
+    public func save() -> Result<core.Array<u8>, l.Error> {
+        return self.trainer.save(self.session)
+    }
+    public mutating func resume(_ bytes: ReadSpan<u8>) -> Result<(), l.Error> {
+        return self.trainer.resume(&self.session, bytes)
+    }
+}
+
+public func compile<M: nn.TrainableModel>(
+    _ d: inout nn.ModelGraph<M>,
+    config: TrainConfig,
+    identity: u64,
+    microbatches_per_epoch: Int = 0,
+    training_loss: Optional<l.Value> = .none
+) -> Result<Trainer, l.Error> {
+    if d.graph.mode != .training {
+        return .err(.invalid_binding)
+    }
+    return Trainer.create(
+        &d.graph.tape,
+        d.graph.parameters,
+        d.model.objective(),
+        config: config,
+        identity: identity,
+        microbatches_per_epoch: microbatches_per_epoch,
+        training_loss: training_loss
+    )
+}
+
+public func prepare<M: nn.TrainableModel,
+    B: l.Backend>(
+        _ definition: nn.ModelGraph<M>,
+        _ backend: borrowing B,
+        config: TrainConfig,
+        identity: u64,
+        microbatches_per_epoch: Int = 0,
+        state: Optional<nn.ModelState> = .none
+    ) -> Result<Training<M, B.Engine>, l.Error> {
+    var d = consume definition
+    if d.graph.mode != .training {
+        return .err(.invalid_binding)
+    }
+    if let weights = state {
+        d.graph.parameters.initialize(weights)?
+    }
+    var trainer = compile(
+        &d,
+        config: config,
+        identity: identity,
+        microbatches_per_epoch: microbatches_per_epoch
+    )?
+    var session = backend.prepare(trainer.plan())?
+    trainer.initialize(&session, d.graph.parameters)?
+    return .ok(
+        Training<M,
+            B.Engine>(definition: consume d, trainer: consume trainer, session: consume session)
+    )
+}

@@ -1,0 +1,496 @@
+import core
+import limba as l
+import limba_metal as metal
+
+func exact(_ a: l.Matrix, _ b: l.Matrix) {
+    assert(a.size == b.size)
+    let x = a.dense()
+    let y = b.dense()
+    for i in 0..<x.count() {
+        assert(core.bit_pattern32(x[i]) == core.bit_pattern32(y[i]))
+    }
+}
+
+// Pairs of positions with zero scores have weights [1] and [1/2, 1/2].
+// With a unit seed their value gradients alternate between 1.5 and 0.5.
+@test func direct_packed_gradients() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let size = l.shape([1, 96, 64])?
+    let q = t.input(size, trainable: true)?
+    let k = t.input(size, trainable: true)?
+    let v = t.input(size, trainable: true)?
+    let dy = t.input(size)?
+    let starts = t.input(l.matrix_shape(1, 96), dtype: .int32)?
+    let y = t.projected_attention(q, k, v, starts: starts, head: 64)?
+    let grad = t.vjp(y, seed: dy)?
+    let dq = grad.get(q)?
+    let dk = grad.get(k)?
+    let dv = grad.get(v)?
+    let plan = t.plan(core.read_span([dq, dk, dv]))?
+    var s = metal.Metal(flash: true).prepare(plan)?
+    let zero = l.full(size, 0)?
+    for input in [q, k, v] {
+        s.upload(input, zero)?
+    }
+    s.upload(dy, l.full(size, 1)?)?
+    var ids = core.buffer<i32>(capacity: 96)
+    for i in 0..<96 {
+        ids.append(i32(i / 2 * 2))
+    }
+    s.upload_indices(starts, l.Indices.from(starts.size, consume ids)?)?
+    assert(s.dispatch_count() == 1)
+    s.run(.replay)?
+    for out in [dq, dk] {
+        for x in s.download(out)?.dense() {
+            assert(x == 0)
+        }
+    }
+    let values = s.download(dv)?.dense()
+    for i in 0..<values.count() {
+        assert(values[i] == (if i / 64 % 2 == 0 { 1.5 } else { 0.5 }))
+    }
+    return .ok(())
+}
+
+@test func packed_gradient_placement() -> Result<(), l.Error> {
+    for spare in [false, true] {
+        var t = l.Tape.create()
+        let size = l.shape([1, 96, 64])?
+        let x = t.input(size, trainable: true)?
+        let dy = t.input(size)?
+        let starts = t.input(l.matrix_shape(1, 96), dtype: .int32)?
+        let q = t.affine(x, 0.5)?
+        let k = t.affine(x, 0.75)?
+        let v = t.affine(x, -1)?
+        let y = t.projected_attention(q, k, v, starts: starts, head: 64)?
+        var seed = dy
+        if spare {
+            let a = t.affine(dy, 0.5)?
+            let b = t.affine(dy, 0.25)?
+            let c = t.affine(dy, -0.25)?
+            seed = t.add(t.add(a, b)?, c)?
+        }
+        let grad = t.vjp(y, seed: seed)?
+        let outputs = [grad.get(q)?, grad.get(k)?, grad.get(v)?]
+        let plan = t.plan(core.read_span(outputs))?
+        var s = metal.Metal(flash: true).prepare(plan)?
+        var ref = metal.Metal(fused: false, flash: true).prepare(plan)?
+        var rng = l.Key(state: 182)
+        for input in [x, dy] {
+            let data = rng.matrix(size, scale: 0.5)?
+            s.upload(input, data)?
+            ref.upload(input, data)?
+        }
+        var ids = core.buffer<i32>(capacity: 96)
+        for i in 0..<96 {
+            ids.append(i32(i / 3 * 3))
+        }
+        let origins = l.Indices.from(starts.size, consume ids)?
+        s.upload_indices(starts, origins)?
+        ref.upload_indices(starts, origins)?
+        assert(s.storage().plan_bytes == ref.storage().plan_bytes)
+        assert(s.dispatch_count() + (if spare { 3 } else { 0 }) == ref.dispatch_count())
+        ref.run(.replay)?
+        s.run(.eager)?
+        for output in outputs {
+            exact(s.download(output)?, ref.download(output)?)
+        }
+    }
+    return .ok(())
+}
+
+func qkv_count(_ plan: l.Plan) -> Result<Int, l.Error> {
+    let s = metal.Metal().prepare(plan)?
+    return .ok(s.dispatch_count())
+}
+
+@test func qkv_placement() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let size = l.matrix_shape(256, 256)
+    let x = t.input(size)?
+    let other = t.input(size)?
+    let w = t.input(size)?
+    let b = t.input(l.matrix_shape(1, 256))?
+    let product = t.mm(x, w)?
+    let q = t.add(product, b)?
+    let k = t.add(t.mm(x, w)?, b)?
+    let different = t.add(t.mm(other, w)?, b)?
+    let dependent = t.add(t.mm(x, q)?, b)?
+    let v = t.add(t.mm(x, w)?, b)?
+    assert(qkv_count(t.plan(core.read_span([q, k, v]))?)? == 1)
+    assert(qkv_count(t.plan(core.read_span([product, q, k, v]))?)? == 4)
+    for middle in [different, dependent] {
+        assert(qkv_count(t.plan(core.read_span([q, middle, v]))?)? == 3)
+    }
+    for inner in [256, 288] {
+        let cols = if inner == 256 { 288 } else { 256 }
+        let a = t.input(l.matrix_shape(256, inner))?
+        let weight = t.input(l.matrix_shape(inner, cols))?
+        let bias = t.input(l.matrix_shape(1, cols))?
+        let first = t.add(t.mm(a, weight)?, bias)?
+        let second = t.add(t.mm(a, weight)?, bias)?
+        let third = t.add(t.mm(a, weight)?, bias)?
+        assert(qkv_count(t.plan(core.read_span([first, second, third]))?)? == 3)
+    }
+    return .ok(())
+}
+
+@test func reduction_fusion() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(33, 43))?
+    let b = t.input(l.matrix_shape(1, 43))?
+    let base = t.input(l.scalar())?
+    let initial = t.add(base, t.sum(t.mul(x, x)?)?)?
+    let total = t.add(initial, t.sum(t.mul(b, b)?)?)?
+    let plan = t.plan(core.read_span([initial, total]))?
+    var fused = metal.Metal().prepare(plan)?
+    var plain = metal.Metal(fused: false).prepare(plan)?
+    let serial = metal.Metal(ordered_sums: true).prepare(plan)?
+    assert(plain.dispatch_count() == 8 && fused.dispatch_count() == 3)
+    assert(fused.storage().folded_values == 5 && plain.storage().folded_values == 0)
+    assert(fused.storage().plan_bytes < plain.storage().plan_bytes)
+    assert(serial.dispatch_count() == plain.dispatch_count())
+    var key = l.Key(state: 345)
+    for mode in [l.Mode.eager, l.Mode.replay] {
+        var expected: f64 = 0.75
+        for slot in [x, b, base] {
+            let input = if slot.id ==
+                base.id {
+                l.full(base.size, 0.75)?
+            } else { key.matrix(slot.size, scale: 0.125)? }
+            fused.upload(slot, input)?
+            plain.upload(slot, input)?
+            if slot.id != base.id {
+                for z in input.dense() {
+                    expected += f64(z) * f64(z)
+                }
+            }
+        }
+        fused.run(mode)?
+        plain.run(mode)?
+        exact(fused.download(initial)?, plain.download(initial)?)
+        let result = fused.download(total)?
+        exact(result, plain.download(total)?)
+        assert(core.abs(f64(result.get(0, 0)?) - expected) < 0.00001)
+    }
+    let square = t.mul(x, x)?
+    let partial = t.sum_cols(square)?
+    let other = t.sum_rows(square)?
+    for keep in [square, other] {
+        let p = t.plan(core.read_span([keep, partial]))?
+        let s = metal.Metal().prepare(p)?
+        assert(s.dispatch_count() == p.calls.count())
+    }
+    return .ok(())
+}
+
+@test func adjacent_layout_fusion() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(5, 35))?
+    let row = t.input(l.matrix_shape(1, 35))?
+    let small = t.input(l.matrix_shape(5, 23))?
+    let scale = t.mul(row, x)?
+    let bias = t.add(scale, row)?
+    let y = t.add(t.pad(small, start: 7, width: 35)?, bias)?
+    let plan = t.plan(core.read_span([scale, bias, y]))?
+    var s = metal.Metal().prepare(plan)?
+    assert(s.dispatch_count() == 3)
+    var key = l.Key(state: 9)
+    let data = key.matrix(x.size, scale: 1)?
+    let a = key.matrix(row.size, scale: 1)?
+    let p = key.matrix(small.size, scale: 1)?
+    s.upload(x, data)?
+    s.upload(row, a)?
+    s.upload(small, p)?
+    s.run(.replay)?
+    let values = s.download(y)?.dense()
+    for i in 0..<values.count() {
+        let col = i % 35
+        let z = f64(a.get(0, col)?)
+        var expected = f64(data.get(i / 35, col)?) * z + z
+        if col >= 7 && col < 30 {
+            expected += f64(p.get(i / 35, col - 7)?)
+        }
+        assert(core.abs(f64(values[i]) - expected) < 0.000001)
+    }
+    return .ok(())
+}
+
+@test func fused_moments_prefix() -> Result<(), l.Error> {
+    for recycle in [false, true] {
+        var t = l.Tape.create()
+        let size = l.matrix_shape(3, 47)
+        let w = t.input(size)?
+        let x = t.input(size)?
+        let m = t.input(size)?
+        let v = t.input(size)?
+        let clip = t.input(l.scalar())?
+        let step = t.input(l.matrix_shape(1, 3))?
+        let g = if recycle { t.affine(x, 0.5)? } else { x }
+        let (nw, nm, nv) = t.adam_step(
+            w,
+            gradient: g,
+            first: m,
+            second: v,
+            scale: clip,
+            correction: step,
+            shrink: 0.99
+        )?
+        let plan = t.plan(core.read_span([nw, nm, nv]))?
+        var s = metal.Metal().prepare(plan)?
+        var ref = metal.Metal(fused: false).prepare(plan)?
+        assert(s.dispatch_count() + 2 == ref.dispatch_count())
+        assert((plan.storage[nw.id] == plan.storage[g.id]) == recycle)
+        var key = l.Key(state: 13)
+        for input in [w, x, m, v, clip, step] {
+            var a = key.matrix(input.size, scale: 0.125)?
+            if input.id == step.id {
+                a = l.Matrix.of(step.size, [-0.01, 2, 0.98])?
+            } else if input.id == v.id || input.id == clip.id {
+                a = l.full(input.size, 0.5)?
+            }
+            s.upload(input, a)?
+            ref.upload(input, a)?
+        }
+        ref.run(.replay)?
+        s.run_prefix(through: nm, mode: .replay)?
+        exact(s.download(nm)?, ref.download(nm)?)
+        if case .ok(_) = s.download(nv) {
+            return .err(.invalid_data)
+        }
+        s.run_prefix(through: nv, mode: .eager)?
+        exact(s.download(nv)?, ref.download(nv)?)
+        let prefix = s.profile(.eager, through: .some(nv))?
+        assert(prefix.samples.count() == plan.calls.count() - 1)
+        assert(prefix.samples[prefix.samples.count() - 1].op == l.op_adam_second)
+        if case .ok(_) = s.download(nw) {
+            return .err(.invalid_binding)
+        }
+        exact(s.download(nv)?, ref.download(nv)?)
+        for m in [l.Mode.replay, l.Mode.eager] {
+            let capture = s.profile(m)?
+            assert(capture.dispatches == s.dispatch_count())
+            if m == .eager {
+                assert(capture.samples.count() == s.dispatch_count())
+                let last = capture.samples[capture.samples.count() - 1]
+                assert(last.kernel == "adamw" && last.folded == l.op_adam_first)
+            } else {
+                assert(capture.samples.count() == 1)
+                if recycle {
+                    assert(capture.samples[0].op == -1)
+                }
+            }
+            if let time = capture.device_us() {
+                assert(time >= 0)
+            }
+            exact(s.download(nw)?, ref.download(nw)?)
+        }
+        for mode in [l.Mode.replay, l.Mode.eager] {
+            s.run(mode)?
+            for output in [nw, nm, nv] {
+                exact(s.download(output)?, ref.download(output)?)
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func transpose_products() -> Result<(), l.Error> {
+    for left in [false, true] {
+        var t = l.Tape.create()
+        let a = t.input(l.matrix_shape(32, 32))?
+        let tr = t.matrix_transpose(a)?
+        let y = if left { t.mm(tr, a)? } else { t.mm(a, tr)? }
+        let plan = t.plan(core.read_span([y]))?
+        var s = metal.Metal().prepare(plan)?
+        var ref = metal.Metal(fused: false).prepare(plan)?
+        assert(s.dispatch_count() == 1 && ref.dispatch_count() == 2)
+        let estimate = metal.Metal().storage(plan)?
+        assert(estimate.slots == 2 && estimate.eliminated_bytes() == 4096)
+        assert(estimate.reserved_bytes() == s.storage().reserved_bytes())
+        assert(ref.storage().plan_bytes == plan.bytes && plan.bytes == 12288)
+        var key = l.Key(state: 32)
+        let x = key.matrix(a.size, scale: 0.5)?
+        s.upload(a, x)?
+        ref.upload(a, x)?
+        let capture = s.profile(.replay)?
+        assert(capture.memory.peak_live_bytes == 8192 && capture.memory.plan_bytes == 8192)
+        assert(capture.memory.eliminated_bytes == 4096 && capture.memory.reused == 0)
+        ref.run(.replay)?
+        exact(s.download(y)?, ref.download(y)?)
+    }
+    return .ok(())
+}
+
+@test func transpose_source_lifetime() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(l.matrix_shape(32, 32))?
+    let x = t.affine(a, 2)?
+    let tr = t.matrix_transpose(x)?
+    let y = t.mm(a, tr)?
+    let plan = t.plan(core.read_span([y]))?
+    assert(plan.storage[x.id] == plan.storage[y.id])
+    var s = metal.Metal().prepare(plan)?
+    assert(s.dispatch_count() == 3)
+    s.upload(a, l.full(a.size, 0.25)?)?
+    s.run(.replay)?
+    assert(s.download(y)?.get(31, 31)? == 4)
+    return .ok(())
+}
+
+func shared_product(_ plan: l.Plan, _ x: l.Value, _ y: l.Value, _ w: l.Value)
+    -> Result<metal.MetalSession, l.Error> {
+    let device = metal.Metal()
+    let data = l.Matrix.of(w.size, [1, 2, 3, 4])?
+    let weight = device.freeze(data.transposed())?
+    let binding = l.WeightBinding<metal.MetalWeight>(input: w, weight: weight)
+    var first = device.prepare_shared(plan, core.read_span([binding]))?
+    var second = device.prepare_shared(plan, core.read_span([binding]))?
+    first.upload(x, l.full(x.size, 2)?)?
+    second.upload(x, l.full(x.size, 1)?)?
+    first.run(.eager)?
+    second.run(.replay)?
+    if case .ok(_) = first.upload(w, data) {
+        return .err(.invalid_binding)
+    }
+    if case .ok(_) = first.advance(w, y) {
+        return .err(.invalid_binding)
+    }
+    exact(first.download(y)?, l.Matrix.of(y.size, [6, 14, 6, 14])?)
+    first.advance(x, y)?
+    first.run(.replay)?
+    exact(second.download(y)?, l.Matrix.of(y.size, [3, 7, 3, 7])?)
+    return .ok(consume second)
+}
+
+@test func frozen_device_storage_outlives_owner() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(2, 2))?
+    let w = t.input(x.size)?
+    let y = t.mm(x, w)?
+    let plan = t.plan(core.read_span([y]))?
+    var session = shared_product(plan, x, y, w)?
+    assert(session.storage().shared_bytes == 16)
+    session.advance(x, y)?
+    session.run(.replay)?
+    exact(session.download(y)?, l.Matrix.of(y.size, [17, 37, 17, 37])?)
+    return .ok(())
+}
+
+@test func batched_decode_strides_and_paused_rows() -> Result<(), l.Error> {
+    for capacity in [4, 64] {
+        var t = l.Tape.create()
+        let x = t.input(l.shape([5, 1, 2])?)?
+        let matrix = t.input(l.matrix_shape(64, 2))?
+        let q = t.input(l.shape([5, 1, 64])?)?
+        let positions = t.input(l.matrix_shape(5, 1), dtype: .int32)?
+        let v = t.vector_product(x, matrix)?
+        let cache = t.cache_row(v, position: positions, capacity: capacity)?
+        let out = t.projected_attention(
+            q,
+            cache,
+            cache,
+            starts: positions,
+            head: 64,
+            cached: true
+        )?
+        var s = metal.Metal().prepare(t.plan(core.read_span([out, cache]))?)?
+        s.upload(q, l.full(q.size, 0)?)?
+        s.upload(matrix, l.full(matrix.size, 1)?)?
+        s.upload(x, l.Matrix.of(x.size, [1, 0, 2, 0, 3, 0, 4, 0, 5, 0])?)?
+        s.upload_indices(positions, l.Indices.of(positions.size, [0, 0, 0, 0, 0])?)?
+        s.run(.replay)?
+        s.upload(x, l.full(x.size, 4)?)?
+        s.upload_indices(positions, l.Indices.of(positions.size, [1, -1, 1, 1, 1])?)?
+        s.run(.eager)?
+        let result = s.download(out)?
+        let saved = s.download(cache)?
+        for row in 0..<5 {
+            assert(saved.get(row * capacity, 0)? == f32(row + 1))
+            if row != 1 {
+                assert(result.get(row, 63)? == (f32(row + 1) + 8) / 2)
+            }
+        }
+        s.upload_indices(positions, l.Indices.of(positions.size, [2, 1, 2, 2, 2])?)?
+        s.run(.replay)?
+        assert(s.download(out)?.get(1, 0)? == 5)
+    }
+    return .ok(())
+}
+
+@test func short_projection_tiles() -> Result<(), l.Error> {
+    var rng = l.Key(state: 511)
+    for rows in [1, 4, 7, 8, 9] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(rows, 64))?
+        let w = t.input(l.matrix_shape(64, 64))?
+        let y = t.mm(x, w)?
+        let plan = t.plan(core.read_span([y]))?
+        let extra = if rows < 8 { (8 - rows) * 64 * 4 } else { 0 }
+        let estimate = metal.Metal().storage(plan)?
+        var s = metal.Metal().prepare(plan)?
+        let bytes = plan.metadata.count() * 8 + extra
+        assert(estimate.workspace_bytes == bytes && s.storage().workspace_bytes == bytes)
+        let weights = rng.matrix(w.size, scale: 0.125)?
+        s.upload(w, weights)?
+        let b = weights.dense()
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let input = rng.matrix(x.size, scale: 0.125)?
+            s.upload(x, input)?
+            let trace = s.profile(mode)?
+            assert(trace.samples.count() == 1)
+            let kernel = trace.samples[0].kernel
+            assert(kernel == (if rows <= 8 { "strip_gemm" } else { "gemm" }))
+            let out = s.download(y)?.dense()
+            let a = input.dense()
+            for i in 0..<out.count() {
+                var sum: f64 = 0
+                for j in 0..<64 {
+                    sum += f64(a[i / 64 * 64 + j]) * f64(b[j * 64 + i % 64])
+                }
+                assert(core.abs(sum - f64(out[i])) < 0.000001)
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func short_projection_storage() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(1, 64))?
+    let w = t.input(l.matrix_shape(64, 64))?
+    let a = t.mm(x, w)?
+    let b = t.mm(x, w)?
+    let next = t.affine(x, 2)?
+    let plan = t.plan(core.read_span([a, b, next]))?
+    let backend = metal.Metal()
+    let input = l.full(x.size, 1)?
+    let weights = l.full(w.size, 0.25)?
+    var s = backend.prepare(plan)?
+    s.upload(w, weights)?
+    s.upload(x, input)?
+    let metadata = plan.metadata.count() * 8
+    for step in [1, 2, 4] {
+        let trace = s.profile(.eager)?
+        let kernel = if step == 2 { "row_gemm" } else { "strip_gemm" }
+        assert(trace.samples[0].kernel == kernel && trace.samples[1].kernel == kernel)
+        s.run(.replay)?
+        assert(s.storage().workspace_bytes == metadata + 7 * 64 * 4)
+        let expected = l.full(a.size, f32(step) * 16)?
+        exact(s.download(a)?, expected)
+        exact(s.download(b)?, expected)
+        exact(s.download(next)?, l.full(x.size, f32(step) * 2)?)
+        s.advance(x, next)?
+    }
+    let binding = l.WeightBinding<metal.MetalWeight>(input: x, weight: backend.freeze(input)?)
+    var frozen = backend.prepare_shared(plan, core.read_span([binding]))?
+    assert(frozen.storage().workspace_bytes == metadata)
+    assert(frozen.storage().shared_bytes == 64 * 4)
+    frozen.upload(w, weights)?
+    let trace = frozen.profile(.eager)?
+    assert(trace.samples[0].kernel == "row_gemm" && trace.samples[1].kernel == "row_gemm")
+    exact(frozen.download(a)?, l.full(a.size, 16)?)
+    frozen.run(.replay)?
+    exact(frozen.download(a)?, l.full(a.size, 16)?)
+    return .ok(())
+}

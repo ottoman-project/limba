@@ -1,0 +1,34 @@
+import core
+import limba as l
+import limba_cpu as backend
+
+@test func retained_boundary() -> Result<(), l.Error> {
+    var tape = l.Tape.create()
+    let x = tape.input(l.matrix_shape(1, 1))?
+    let temp = tape.affine(x, 2)?
+    let sum = tape.affine(temp, 1, 1)?
+    let final = tape.affine(sum, 2)?
+    var s = backend.Cpu().prepare(tape.plan(core.read_span([sum, final]))?)?
+    s.upload(x, l.full(x.size, 2)?)?
+    s.run(.replay)?
+    assert(s.download(final)?.get(0, 0)? == 10)
+    if case .ok(_) = s.run_prefix(through: x, mode: .eager) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = s.run_prefix(through: temp, mode: .eager) {
+        return .err(.invalid_data)
+    }
+    s.run_prefix(through: sum, mode: .replay)?
+    if case .ok(_) = s.download(final) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = s.advance(x, final) {
+        return .err(.invalid_data)
+    }
+    s.advance(x, sum)?
+    s.run_prefix(through: sum, mode: .eager)?
+    assert(s.download(sum)?.get(0, 0)? == 11)
+    s.run(.replay)?
+    assert(s.download(final)?.get(0, 0)? == 22)
+    return .ok(())
+}

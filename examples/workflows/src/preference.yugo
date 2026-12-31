@@ -1,0 +1,143 @@
+import core
+import io
+import limba as l
+import limba_cpu as cpu
+import limba_nn as nn
+import limba_train as train
+import limba_models as models
+import limba_text as tokens
+import limba_align as align
+
+func pair(_ distractor: u8, _ flag: u8) -> align.Preference {
+    let correct: u8 = if flag == 1 { 4 } else { 3 }
+    let wrong: u8 = if flag == 1 { 3 } else { 4 }
+    return align.Preference(
+        chosen: core.array_from([distractor, flag, correct]),
+        rejected: core.array_from([distractor, flag, wrong]),
+        prompt: 2
+    )
+}
+
+@test func preferences() -> Result<(), l.Error> {
+    let c = models.Config(vocabulary: 8, sequence: 2, width: 8, heads: 2, layers: 1, batch: 2)
+    var registry = nn.Registry.create(seed: 67)
+    let spec = models.LocalTransformer.create(&registry, c)?
+    var definition = nn.build(spec, registry, mode: .training)?
+    let model = definition.model
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    definition.graph.detach(&t, &p)
+    let labels = t.input(model.input.size, dtype: .int32)?
+    let signs = t.input(l.matrix_shape(2, 2))?
+    let direction = align.signs(sequence: c.sequence)?
+    let margin = align.margin(&t, model.logits, labels, signs)?
+    let reference = t.input(l.scalar())?
+    let a = pair(0, 1)
+    let b = pair(0, 2)
+    let sft_batch = tokens.collate(
+        core.read_span([a.chosen, b.chosen]),
+        sequence: 2,
+        vocabulary: 8,
+        prompt: 2
+    )?
+    let loss = align.supervised(&t, model.logits, labels, sft_batch)?
+    let sft = train.adamw(&t, p, loss, rate: 0.015)?
+    var initial = cpu.Cpu().prepare(sft.plan)?
+    sft.initialize(&initial, p)?
+    model.bind(&initial, sft_batch)?
+    initial.upload_indices(labels, sft_batch.targets)?
+    let start = sft.step(&initial, 1)?
+    var end = start
+    for i in 2..<11 {
+        end = sft.step(&initial, i)?
+    }
+    assert(end < start)
+    let score_plan = t.plan(core.read_span([margin]))?
+    var frozen = cpu.Cpu().prepare(score_plan)?
+    let objective = align.dpo(&t, policy: margin, reference: reference, beta: 0.5)?
+    let dpo = train.adamw(&t, p, objective, rate: 0.005)?
+    var policy = cpu.Cpu().prepare(dpo.plan)?
+    dpo.initialize(&policy, p)?
+    let snapshot = p.snapshot(initial)?.named()
+    p.load_named(&frozen, snapshot)?
+    p.load_named(&policy, snapshot)?
+    frozen.upload(signs, direction)?
+    policy.upload(signs, direction)?
+    var before: f32 = 0
+    var after: f32 = 0
+    for i in 0..<20 {
+        let example = pair(0, u8(i % 2 + 1))
+        let sample = example.batch(sequence: 2, vocabulary: 8)?
+        model.bind(&frozen, sample)?
+        frozen.upload_indices(labels, sample.targets)?
+        frozen.run(.replay)?
+        let fixed = frozen.download(margin)?
+        model.bind(&policy, sample)?
+        policy.upload_indices(labels, sample.targets)?
+        policy.upload(reference, fixed)?
+        let nll = dpo.step(&policy, i + 1)?
+        if i == 0 {
+            before = nll
+        }
+        after = nll
+    }
+    var evaluate = cpu.Cpu().prepare(score_plan)?
+    evaluate.upload(signs, direction)?
+    for item in p.items() {
+        assert(max_change(initial.download(item.value)?, frozen.download(item.value)?) == 0)
+        evaluate.upload(item.value, policy.download(item.value)?)?
+    }
+    var held = align.Evaluation()
+    var gain: f32 = 0
+    for code in 0..<6 {
+        for flag in 1..<3 {
+            let example = pair(if code == 0 { u8(0) } else { u8(code + 2) }, u8(flag))
+            let sample = example.batch(sequence: 2, vocabulary: 8)?
+            model.bind(&evaluate, sample)?
+            evaluate.upload_indices(labels, sample.targets)?
+            evaluate.run(.replay)?
+            let result = evaluate.download(margin)?
+            let gap = result.get(0, 0)?
+            if code == 0 {
+                model.bind(&frozen, sample)?
+                frozen.upload_indices(labels, sample.targets)?
+                frozen.run(.replay)?
+                let prior = frozen.download(margin)?
+                gain += gap - prior.get(0, 0)?
+            } else {
+                held.observe(gap)?
+            }
+        }
+    }
+    print("SFT \(start) -> \(end), DPO \(before) -> \(after), mean margin gain \(gain / 2)")
+    print("Held-out access-policy choices \(held.preferred)/\(held.count)")
+    assert(after < before && gain > 0 && held.count == 10 && held.preferred == 10)
+    return .ok(())
+}
+
+@test func independent_preferences() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let logits = t.input(l.shape([4, 1, 2])?, trainable: true)?
+    let ids = t.input(l.matrix_shape(4, 1), dtype: .int32)?
+    let signs = t.input(l.matrix_shape(2, 1))?
+    let score = align.margin(&t, logits, ids, signs)?
+    assert(score.size == l.shape([2])?)
+    let reference = t.input(score.size, trainable: true)?
+    let objective = align.dpo(&t, policy: score, reference: reference, beta: 1)?
+    let grads = t.backward(objective)?
+    let dx = grads.get(score)?
+    if case .ok(_) = grads.get(reference) {
+        return .err(.invalid_data)
+    }
+    var s = cpu.Cpu().prepare(t.plan(core.read_span([score, objective, dx]))?)?
+    s.upload(logits, l.Matrix.of(logits.size, [1, 0, 1, 0, 0, 2, 0, 2])?)?
+    s.upload_indices(ids, l.Indices.of(ids.size, [0, 1, 0, 1])?)?
+    s.upload(signs, align.signs(sequence: 1)?)?
+    s.upload(reference, l.Matrix.of(reference.size, [1, -2])?)?
+    s.run(.replay)?
+    assert(core.abs(s.download(score)?.get(0, 0)? - 1) < 1e-5)
+    assert(core.abs(s.download(score)?.get(0, 1)? + 2) < 1e-5)
+    assert(core.abs(s.download(objective)?.get(0, 0)? - 0.69314718) < 1e-5)
+    assert(core.abs(s.download(dx)?.get(0, 1)? + 0.25) < 1e-5)
+    return .ok(())
+}

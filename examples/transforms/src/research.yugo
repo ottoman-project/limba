@@ -1,0 +1,85 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_cpu as cpu
+import limba_rl as rl
+import limba_align as align
+import limba_sae as sae
+
+func cells<B: l.Backend>(_ backend: borrowing B) -> Result<(), l.Error> {
+    for gates in [1, 3, 4] {
+        var registry = nn.Registry.create(seed: 67)
+        let name = nn.Path.root("cell")
+        let weights: nn.CellWeights
+        if gates == 1 {
+            weights = nn.RNNCell.create(&registry, name, input: 2, hidden: 2)?.weights
+        } else if gates == 3 {
+            weights = nn.GRUCell.create(&registry, name, input: 2, hidden: 2)?.weights
+        } else {
+            weights = nn.LSTMCell.create(&registry, name, input: 2, hidden: 2)?.weights
+        }
+        var g = nn.Graph.create(registry, mode: .inspection)?
+        let x = g.tape.input(l.matrix_shape(1, 2), trainable: true)?
+        let h = weights.initial(&g, batch: 1)?
+        let y: l.Value
+        if gates == 1 {
+            y = nn.RNNCell(weights: weights).forward(&g, x, h)?
+        } else if gates == 3 {
+            y = nn.GRUCell(weights: weights).forward(&g, x, h)?
+        } else {
+            y = nn.LSTMCell(weights: weights).forward(&g, x, nn.LSTMState(hidden: h, cell: h))?.hidden
+        }
+        let loss = g.tape.sum(y)?
+        let test = Probe.create(&g.tape, loss, x)?
+        let program = g.tape.plan(test.outputs().span())?
+        var s = backend.prepare(program)?
+        g.bind(&s, program)?
+        s.upload(h, l.Matrix.of(h.size, [0.1, -0.2])?)?
+        test.check(
+            &s,
+            l.Matrix.of(x.size, [0.3, -0.7])?,
+            if gates == 1 { "rnn" } else { if gates == 3 { "gru" } else { "lstm" } }
+        )?
+    }
+    return .ok(())
+}
+
+func research<B: l.Backend>(_ backend: borrowing B) -> Result<(), l.Error> {
+    cells(backend)?
+    var t = l.Tape.create()
+    let x = t.input(l.shape([2])?, trainable: true)?
+    let ref = t.input(x.size)?
+    let loss = align.dpo(&t, policy: x, reference: ref, beta: 0.6)?
+    let dpo = Probe.create(&t, loss, x)?
+    var policy = backend.prepare(t.plan(dpo.outputs().span())?)?
+    policy.upload(ref, l.full(ref.size, 0.1)?)?
+    dpo.check(&policy, l.Matrix.of(x.size, [0.6, -0.5])?, "dpo")?
+
+    let z = t.input(l.shape([1, 2, 2])?, trainable: true)?
+    let batch = rl.rollout(&t, z.size)?
+    let values = t.input(batch.returns.size)?
+    let objective = rl.ppo(&t, logits: z, values: values, batch: batch)?
+    let ppo = Probe.create(&t, objective, z)?
+    var agent = backend.prepare(t.plan(ppo.outputs().span())?)?
+    agent.upload_indices(batch.actions, l.Indices.of(batch.actions.size, [i32(0), 1])?)?
+    agent.upload(batch.advantage, l.Matrix.of(values.size, [0.5, -0.2])?)?
+    agent.upload(batch.returns, l.full(values.size, 0.1)?)?
+    agent.upload(values, l.full(values.size, 0.2)?)?
+    agent.upload(batch.old_logp, l.full(values.size, -0.7)?)?
+    ppo.check(&agent, l.Matrix.of(z.size, [0.5, 0.3, 0.1, -0.8])?, "ppo")?
+
+    let registry = nn.Registry.create(seed: 67)
+    let spec = sae.Dictionary(shape: l.matrix_shape(2, 2), features: 3, penalty: 0.05)
+    var model = nn.build(spec, registry, mode: .inspection)?
+    let dict = model.graph.parameters.items()[2]
+    let test = Probe.create(&model.graph.tape, model.model.loss, dict.value)?
+    let plan = model.graph.tape.plan(test.outputs().span())?
+    var session = backend.prepare(plan)?
+    model.graph.bind(&session, plan)?
+    model.model.feed(&session, l.Matrix.of(spec.shape, [1, 0.5, 0.25, -1])?)?
+    return test.check(&session, dict.initial, "sae")
+}
+
+@test func research_checks() -> Result<(), l.Error> {
+    return research(cpu.Cpu())
+}

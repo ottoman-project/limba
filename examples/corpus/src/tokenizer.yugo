@@ -1,0 +1,250 @@
+import core
+import text
+import system
+import io
+import limba as l
+import limba_io as codec
+import limba_data as data
+import limba_text as tokens
+import limba_eval as evaluation
+
+func special_policy(_ value: core.Array<u8>) -> Result<tokens.SpecialPolicy, l.Error> {
+    if same(value, "allow") {
+        return .ok(.allow)
+    }
+    if same(value, "reject") {
+        return .ok(.reject)
+    }
+    if same(value, "literal") {
+        return .ok(.literal)
+    }
+    return .err(.invalid_data)
+}
+
+func tokenizer_help() {
+    print("model tokenizer train --input FILE --output NEW_DIR [prepare options]")
+    print(
+        "  [--pretokenizer raw|words|gpt|code|digits|grouped] [--normalize none|nfc|nfd|nfkc|nfkd]"
+    )
+    print("  [--special-token TEXT ...] [--sampling prefix|reservoir] [--input-weight N ...]")
+    print("  [--language-weight CODE=N ...] [--language-quota CODE=BYTES ...]")
+    print(
+        "model tokenizer evaluate --tokenizer DIR [--tokenizer DIR ...] --input FILE.jsonl [--output FILE]"
+    )
+    print(
+        "model tokenizer encode --tokenizer DIR --text TEXT [--text TEXT ...] [--offsets] [--special literal|allow|reject]"
+    )
+    print("model tokenizer decode --tokenizer DIR --ids 97,98,99")
+    print("model tokenizer chat --tokenizer DIR --input MESSAGES.jsonl [--no-reply]")
+    print("model tokenizer export --tokenizer DIR --output NEW_DIR [--format huggingface]")
+}
+
+func load_text_model(_ path: core.Array<u8>) -> Result<tokens.TokenizerModel, l.Error>
+    uses system.Files {
+    let dir = data.directory(path.span())?
+    if case .ok(_) = codec.open(dir, literal("manifest")) {
+        let corpus = data.Corpus.open(path)?
+        if let imported = corpus.external {
+            return .ok(.imported(imported))
+        }
+        return .ok(.local(corpus.tokenizer))
+    }
+    if case .ok(_) = codec.open(dir, literal("tokenizer")) {
+        return .ok(.local(data.load_tokenizer(dir)?))
+    }
+    return tokens.TokenizerModel.parse(codec.load(dir, "tokenizer.json")?)
+}
+
+func parse_ids(_ value: core.Array<u8>) -> Result<core.Array<i32>, l.Error> {
+    var ids = core.buffer<i32>(capacity: 16)
+    let s = value.span()
+    var start = 0
+    for i in 0..<s.count + 1 {
+        if i == s.count || s[i] == 44 {
+            if start == i {
+                return .err(.invalid_data)
+            }
+            let id = integer(data.copy_bytes(s[start..<i]))?
+            if id > 2147483647 {
+                return .err(.bounds)
+            }
+            ids.append(i32(id))
+            start = i + 1
+        }
+    }
+    return .ok(core.freeze(consume ids))
+}
+
+func token_record(
+    _ out: inout core.Buffer<u8>,
+    _ model: tokens.TokenizerModel,
+    _ ids: core.Array<i32>,
+    _ encoding: Optional<tokens.Encoding> = .none
+) -> Result<(), l.Error> {
+    codec.append(&out, "{\"ids\":")
+    token_list(&out, ids)
+    let decoded = model.decode_ids(ids.span())?
+    codec.append(&out, ",\"text\":")
+    if case .ok(_) = text.validate(decoded.span()) {
+        codec.json_text(&out, decoded)
+    } else {
+        codec.append(&out, "null,\"bytes\":[")
+        for j in 0..<decoded.count() {
+            if j > 0 {
+                out.append(44)
+            }
+            codec.decimal(&out, Int(decoded[j]))
+        }
+        out.append(93)
+    }
+    if let item = encoding {
+        codec.append(&out, ",\"normalized\":")
+        codec.json_text(&out, item.normalized)
+        codec.append(&out, ",\"offsets\":[")
+        for j in 0..<item.offsets.count() {
+            if j > 0 {
+                out.append(44)
+            }
+            let p = item.offsets[j]
+            append_json(&out, "[\(p.start),\(p.end),\(p.char_start),\(p.char_end)]")?
+        }
+        out.append(93)
+    }
+    codec.append(&out, "}\n")
+    return .ok(())
+}
+
+func chat_ids(_ local: tokens.Bpe, _ input: core.Array<u8>, _ reply: Bool)
+    -> Result<core.Array<i32>, l.Error> uses system.Files {
+    var reader = data.TextSource.open(input.span(), separator: literal(""))?
+    var messages = core.buffer<tokens.ChatMessage>(capacity: 8)
+    while let row = reader.next()? {
+        let obj = codec.Json.parse(row.body)?
+        messages.append(
+            tokens.ChatMessage(
+                role: obj.str_field("role")?,
+                content: obj.str_field("content")?
+            )
+        )
+    }
+    if messages.count() == 0 {
+        return .err(.invalid_data)
+    }
+    return tokens.ChatTemplate.chatml().encode(local, messages.span(), reply: reply)
+}
+
+func tokenizer_command(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Clock, system.Entropy {
+    if args.count() == 2 || (args.count() == 3 && same(args[2], "--help")) {
+        tokenizer_help()
+        return .ok(())
+    }
+    let op = args[2]
+    if same(op, "train") {
+        return prepare(args, tokenizer_only: true)
+    }
+    let encode = same(op, "encode")
+    let decode = same(op, "decode")
+    let chat = same(op, "chat")
+    let evaluate = same(op, "evaluate")
+    let export_hf = same(op, "export")
+    if !encode && !decode && !chat && !evaluate && !export_hf {
+        return .err(.invalid_data)
+    }
+    var paths = core.buffer<core.Array<u8>>(capacity: 2)
+    var fields = core.buffer<core.Array<u8>>(capacity: 4)
+    var input = literal("")
+    var output = literal("")
+    var offsets = false
+    var reply = true
+    var special = tokens.SpecialPolicy.literal
+    var i = 3
+    while i < args.count() {
+        let k = args[i]
+        i += 1
+        if encode && same(k, "--offsets") {
+            offsets = true
+            continue
+        }
+        if chat && same(k, "--no-reply") {
+            reply = false
+            continue
+        }
+        if i >= args.count() {
+            return .err(.invalid_data)
+        }
+        let value = args[i]
+        i += 1
+        if same(k, "--tokenizer") {
+            paths.append(value)
+        } else if (encode && same(k, "--text")) || (decode && same(k, "--ids")) {
+            fields.append(value)
+        } else if (evaluate || chat) && same(k, "--input") {
+            input = value
+        } else if same(k, "--output") {
+            output = value
+        } else if encode && same(k, "--special") {
+            special = special_policy(value)?
+        } else if !(export_hf && same(k, "--format") && same(value, "huggingface")) {
+            return .err(.invalid_data)
+        }
+    }
+    if paths.count() == 0 || (!evaluate && paths.count() != 1) || (
+        (encode || decode) && fields.count() == 0
+    ) || ((chat || evaluate) && input.count() == 0) || (export_hf && output.count() == 0) {
+        return .err(.invalid_data)
+    }
+    var out = core.buffer<u8>(capacity: 1024)
+    if evaluate {
+        codec.append(&out, "{\"version\":1,\"results\":[")
+        var hash: u64 = 0
+        for j in 0..<paths.count() {
+            if j > 0 {
+                out.append(44)
+            }
+            let model = load_text_model(paths[j])?
+            let current = evaluation.tokenizer_report(&out, model, paths[j], input)?
+            if j > 0 && hash != current {
+                return .err(.invalid_data)
+            }
+            hash = current
+        }
+        codec.append(&out, "]}\n")
+    } else {
+        let model = load_text_model(paths[0])?
+        if export_hf || chat || offsets {
+            guard case .local(let local) = model else {
+                return .err(.unsupported)
+            }
+            if export_hf {
+                let dir = new_directory(output)?
+                return local.export_hf(dir)
+            }
+            if chat {
+                token_record(&out, model, chat_ids(local, input, reply)?)?
+            } else {
+                for field in fields.span() {
+                    let item = local.encode_offsets(field.span(), special: special)?
+                    token_record(&out, model, item.ids, .some(item))?
+                }
+            }
+        } else {
+            for field in fields.span() {
+                let ids = if encode {
+                    model.tokenize(field.span(), special: special)?
+                } else { parse_ids(field)? }
+                token_record(&out, model, ids)?
+            }
+        }
+    }
+    if output.count() > 0 {
+        let path = data.Path.resolve(output.span())?
+        var file = codec.create(path.parent, path.name)?
+        return codec.write(&file, out.span())
+    }
+    var stdout = io.stdout()
+    if case .err(_) = stdout.write_all(out.span()) {
+        return .err(.device)
+    }
+    return .ok(())
+}

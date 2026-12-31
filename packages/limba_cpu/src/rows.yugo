@@ -1,0 +1,272 @@
+import core
+import math
+import simd
+
+typealias Float4 = simd.Vector<f32, 4>
+
+func splat<const N: Int>(_ x: f32) -> simd.Vector<f32, N> {
+    return [x; N]
+}
+
+func gelu(_ x: simd.Vector<f32, 8>, _ b: ReadSpan<f32>, _ i: Int, _ grad: Bool) -> simd.Vector<f32,
+    8> {
+    let one = splat<8>(1)
+    let u = (x * 0.7978845608) * (one + (x * 0.044715) * x)
+    let t = splat<8>(2) / (one + exp_lanes(u * -2.0)) - one
+    if !grad {
+        return (x * 0.5) * (one + t)
+    }
+    let dt = ((one - t * t) * 0.7978845608) * (one + (x * 0.134145) * x)
+    return (simd.load<f32, 8>(b, at: i) * 0.5) * (one + t + x * dt)
+}
+
+// SIMD adaptation of Yugo math.exp's binary32 range reduction and polynomial
+// (stdlib/math/math.yugo at 712972c, see YUGO-LICENSE-MIT). Keep its exact
+// arithmetic order. Use the library for extremes, infinities and NaNs.
+func exp_lanes<const N: Int>(_ input: simd.Vector<f32, N>) -> simd.Vector<f32, N> {
+    if !simd.all_lanes(simd.lanes_less_equal(core.abs(input), splat<N>(86))) {
+        return math.exp(input)
+    }
+    let one = splat<N>(1)
+    // Round x/log(2) to an integer k in the low mantissa bits.
+    let offset = splat<N>(12582912)
+    let rounded = core.fma(input, splat<N>(1.44269502), offset)
+    let k = rounded - offset
+    let hi = core.fma(k, splat<N>(-0.693147182), input)
+    let lo = k * 1.90465421e-09
+    let r = hi + lo
+    var p = core.fma(r, splat<N>(0.000198578113), splat<N>(0.001393363))
+    p = core.fma(r, p, splat<N>(0.00833336078))
+    p = core.fma(r, p, splat<N>(0.0416664667))
+    p = core.fma(r, p, splat<N>(0.166666672))
+    p = core.fma(r, p, splat<N>(0.5))
+    let rem = core.fma(r * r, p, lo)
+    let sum = one + hi
+    // The input bound keeps k between -124 and 124. Shift the biased
+    // exponent into place to obtain 2^k without a scalar conversion.
+    var scale = one
+    for lane in 0..<N {
+        let bits = core.bit_pattern32(rounded.lanes[lane]) + 127
+        scale.lanes[lane] = core.f32_from_bits(bits << 23)
+    }
+    return (sum + (one - sum + hi + rem)) * scale
+}
+
+func exp4(_ x: Float4) -> Float4 {
+    return exp_lanes(x)
+}
+
+func normalize(_ x: ReadSpan<f32>, _ b: ReadSpan<f32>, _ y: WriteSpan<f32>, _ grad: Bool) {
+    let w = x.count
+    var mean: f32 = 0
+    for v in x {
+        mean += v
+    }
+    mean /= f32(w)
+    var variance: f32 = 0
+    var g: f32 = 0
+    var cross: f32 = 0
+    for j in 0..<w {
+        let v = x[j] - mean
+        variance += v * v
+        if grad {
+            g += b[j]
+            cross += b[j] * v
+        }
+    }
+    let inv = 1.0 / core.sqrt(variance / f32(w) + 0.00001)
+    apply_norm(x, b, consume y, grad, mean, inv, g, cross)
+}
+
+func normalize_four(
+    _ x: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    _ w: Int,
+    _ grad: Bool
+) {
+    let a0 = x[0..<w]
+    let a1 = x[w..<2 * w]
+    let a2 = x[2 * w..<3 * w]
+    let a3 = x[3 * w..<4 * w]
+    let b0 = b[0..<w]
+    let b1 = b[w..<2 * w]
+    let b2 = b[2 * w..<3 * w]
+    let b3 = b[3 * w..<4 * w]
+    var mean: Float4 = [0.0; 4]
+    var variance = mean
+    var g = mean
+    var cross = mean
+    for j in 0..<w {
+        let v: Float4 = [a0[j], a1[j], a2[j], a3[j]]
+        mean = mean + v
+    }
+    mean = mean / f32(w)
+    for j in 0..<w {
+        let v: Float4 = [a0[j], a1[j], a2[j], a3[j]]
+        let delta = v - mean
+        variance = variance + delta * delta
+        if grad {
+            let u: Float4 = [b0[j], b1[j], b2[j], b3[j]]
+            g = g + u
+            cross = cross + u * delta
+        }
+    }
+    let inv = splat<4>(1) / core.sqrt(variance / f32(w) + splat<4>(0.00001))
+    for lane in 0..<4 {
+        let i = lane * w
+        let end = i + w
+        apply_norm(
+            x[i..<end],
+            b[i..<end],
+            inout y[i..<end],
+            grad,
+            mean.lanes[lane],
+            inv.lanes[lane],
+            g.lanes[lane],
+            cross.lanes[lane]
+        )
+    }
+}
+
+func apply_norm(
+    _ x: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    _ grad: Bool,
+    _ mean: f32,
+    _ inv: f32,
+    _ g: f32,
+    _ cross: f32
+) {
+    let w = x.count
+    for j in 0..<w {
+        let z = (x[j] - mean) * inv
+        y[j] = if grad { inv * (b[j] - (g + z * cross * inv) / f32(w)) } else { z }
+    }
+}
+
+func softmax_grad_four(_ x: ReadSpan<f32>, _ b: ReadSpan<f32>, _ y: WriteSpan<f32>, _ w: Int) {
+    let x0 = x[0..<w]
+    let x1 = x[w..<2 * w]
+    let x2 = x[2 * w..<3 * w]
+    let x3 = x[3 * w..<4 * w]
+    let b0 = b[0..<w]
+    let b1 = b[w..<2 * w]
+    let b2 = b[2 * w..<3 * w]
+    let b3 = b[3 * w..<4 * w]
+    var dot: Float4 = [0.0; 4]
+    for j in 0..<w {
+        let v: Float4 = [x0[j], x1[j], x2[j], x3[j]]
+        let u: Float4 = [b0[j], b1[j], b2[j], b3[j]]
+        dot = dot + u * v
+    }
+    for lane in 0..<4 {
+        let i = lane * w
+        apply_softmax_grad(x[i..<i + w], b[i..<i + w], inout y[i..<i + w], dot.lanes[lane])
+    }
+}
+
+func apply_softmax_grad(_ x: ReadSpan<f32>, _ b: ReadSpan<f32>, _ y: WriteSpan<f32>, _ dot: f32) {
+    for i in 0..<x.count {
+        y[i] = x[i] * (b[i] - dot)
+    }
+}
+
+func softmax_grad(_ x: ReadSpan<f32>, _ b: ReadSpan<f32>, _ y: WriteSpan<f32>, _ log: Bool) {
+    var dot: f32 = 0
+    for i in 0..<x.count {
+        dot += if log { b[i] } else { b[i] * x[i] }
+    }
+    if !log {
+        apply_softmax_grad(x, b, consume y, dot)
+        return
+    }
+    var j = 0
+    while j + 4 <= x.count {
+        let z = simd.load<f32, 4>(b, at: j) - exp4(simd.load<f32, 4>(x, at: j)) * dot
+        simd.store(z, into: inout y[j..<j + 4], at: 0)
+        j += 4
+    }
+    for i in j..<x.count {
+        y[i] = b[i] - math.exp(x[i]) * dot
+    }
+}
+
+func softmax(_ x: ReadSpan<f32>, _ y: WriteSpan<f32>, _ start: Int, _ end: Int, _ log: Bool) {
+    var top = x[start]
+    for j in start..<end {
+        top = core.maximum(top, x[j])
+    }
+    var sum: f32 = 0
+    var j = start
+    while j + 4 <= end {
+        let e = exp4(simd.load<f32, 4>(x, at: j) - splat<4>(top))
+        if !log {
+            simd.store(e, into: inout y[j..<j + 4], at: 0)
+        }
+        for lane in 0..<4 {
+            sum += e.lanes[lane]
+        }
+        j += 4
+    }
+    for i in j..<end {
+        let v = math.exp(x[i] - top)
+        if !log {
+            y[i] = v
+        }
+        sum += v
+    }
+    for i in 0..<start {
+        y[i] = 0
+    }
+    if log {
+        let total = math.log(sum)
+        for i in start..<end {
+            y[i] = x[i] - top - total
+        }
+    } else {
+        for i in start..<end {
+            y[i] = y[i] / sum
+        }
+    }
+    for i in end..<x.count {
+        y[i] = 0
+    }
+}
+
+// Only the active interval is initialized by a masked score product.
+// Read it before writing the exact zero outside each document's prefix.
+func scaled_causal(_ y: WriteSpan<f32>, _ start: Int, _ end: Int, _ factor: f32, _ bias: f32) {
+    var top = y[start] * factor + bias
+    for j in start..<end {
+        let v = y[j] * factor + bias
+        y[j] = v
+        top = core.maximum(top, v)
+    }
+    var sum: f32 = 0
+    var j = start
+    while j + 4 <= end {
+        let input: Float4 = [y[j], y[j + 1], y[j + 2], y[j + 3]]
+        let e = exp4(input - splat<4>(top))
+        simd.store(e, into: inout y[j..<j + 4], at: 0)
+        for lane in 0..<4 {
+            sum += e.lanes[lane]
+        }
+        j += 4
+    }
+    for i in j..<end {
+        let v = math.exp(y[i] - top)
+        y[i] = v
+        sum += v
+    }
+    for i in 0..<start {
+        y[i] = 0
+    }
+    for i in start..<end {
+        y[i] = y[i] / sum
+    }
+    for i in end..<y.count {
+        y[i] = 0
+    }
+}

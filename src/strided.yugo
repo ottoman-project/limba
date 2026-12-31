@@ -1,0 +1,138 @@
+import core
+
+// Device allocations are arrays of 32-bit words. Index and mask words are
+// bit-copied, never rounded through a floating-point conversion.
+public func read_index(_ x: f32) -> Int {
+    return Int(i32(truncating: core.bit_pattern32(x)))
+}
+func address(_ i: Int, _ info: ReadSpan<Int>, _ base: Int) -> Int {
+    var pos = info[base]
+    var j = i
+    var n = info[base + 1]
+    while n > 0 {
+        n -= 1
+        let axis = base + 2 + n * 2
+        let length = info[axis]
+        pos += (j % length) * info[axis + 1]
+        j /= length
+    }
+    return pos
+}
+func random_word(_ counter: u32) -> u32 {
+    var x = counter
+    x = (x ^ (x >> 16)) &* 0x7feb352d
+    x = (x ^ (x >> 15)) &* 0x846ca68b
+    return x ^ (x >> 16)
+}
+public func rank_point(
+    _ op: Int,
+    _ i: Int,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ info: ReadSpan<Int>,
+    _ start: Int,
+    _ w: Int,
+    _ k: Int,
+    _ arg: Int
+) -> f32 {
+    if op == op_literal {
+        if arg < 0 {
+            return if arg == -1 { 1 } else { 0 }
+        }
+        let width = info[start]
+        return if i % width == arg + i / width { 1 } else { 0 }
+    }
+    if op == op_join {
+        return if i < arg { a[i] } else { b[i - arg] }
+    }
+    if op == op_labels {
+        let id = a[i / w]
+        return if arg >= 2 {
+            if index_matches(id, -1, arg == 3) { 0 } else { 1 }
+        } else { if index_matches(id, i % w, arg == 1) { 1 } else { 0 } }
+    }
+    if op == op_dropout {
+        if read_index(b[2]) == 0 {
+            return a[i]
+        }
+        let stream = random_word(core.bit_pattern32(b[0]) &+ u32(truncating: arg))
+        let draw = random_word((stream &+ u32(truncating: i)) ^ core.bit_pattern32(b[1]))
+        if Int(draw >> 8) < info[start] {
+            return 0
+        }
+        return a[i] * core.f32_from_bits(u32(truncating: info[start + 1]))
+    }
+    if op == op_pack {
+        return a[address(i, info, start)]
+    }
+    if op == op_stride_pair {
+        let x = a[address(i, info, start)]
+        let y = b[address(i, info, start + 2 + 2 * info[start + 1])]
+        if arg == op_add {
+            return x + y
+        }
+        if arg == op_multiply {
+            return x * y
+        }
+        return core.minimum(x, y)
+    }
+    if op == op_bmm {
+        let batch = i / w / arg
+        let row = info[start + 1 + batch * 2] + (i / w % arg) * k
+        let col = info[start + 2 + batch * 2] + i % w
+        var sum: f32 = 0
+        for j in 0..<k {
+            sum += a[row + j] * b[col + j * w]
+        }
+        return sum
+    }
+    if op == op_peak || op == op_peak_grad {
+        let row = if op == op_peak { i } else { i / k }
+        var best = row * k
+        for j in 1..<k {
+            let index = row * k + j
+            if a[index] > a[best] {
+                best = index
+            }
+        }
+        if op == op_peak {
+            return a[best]
+        }
+        return if best == i { b[row] } else { 0 }
+    }
+    if op == op_pick {
+        return if read_index(c[i]) != 0 { a[i] } else { b[i] }
+    }
+    if op == op_index_values {
+        let id = read_index(a[i])
+        if id < -16777216 || id > 16777216 {
+            return core.f32_from_bits(0x7fc00000)
+        }
+        return f32(id)
+    }
+    if op == op_take {
+        let id = read_index(b[i / arg])
+        if id < 0 || id >= a.count / arg {
+            return core.f32_from_bits(0x7fc00000)
+        }
+        return a[id * arg + i % arg]
+    }
+    var total: f32 = 0
+    for j in 0..<b.count {
+        if read_index(b[j]) == i / arg {
+            total += a[j * arg + i % arg]
+        }
+    }
+    return total
+}
+
+extension Tape {
+    public mutating func index_values(_ x: Value) -> Result<Value, Error> {
+        if x.dtype == .float32 {
+            return .err(.shape)
+        }
+        let v = self.contiguous(x)?
+        return self.raw(op_index_values, v, v, v.size)
+    }
+}

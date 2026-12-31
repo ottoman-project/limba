@@ -1,0 +1,120 @@
+import core
+import io
+import limba as l
+import limba_cpu as cpu
+import limba_metal as metal
+import limba_models as models
+import limba_interp as inspect
+import system
+
+func check_grad(_ actual: l.Matrix, _ expected: l.Matrix) -> Result<f32, l.Error> {
+    let x = actual.dense()
+    let y = expected.dense()
+    var peak: f32 = 0
+    for i in 0..<x.count() {
+        let delta = core.abs(x[i] - y[i])
+        if !(delta <= 0.0001 * (1 + core.abs(y[i]))) {
+            print("index \(i) observed \(x[i]) expected \(y[i])")
+            return .err(.invalid_data)
+        }
+        peak = core.max(peak, delta)
+    }
+    return .ok(peak)
+}
+func backward<B: l.Backend>(_ device: B, _ rows: Int, _ measure: Bool) -> Result<(), l.Error>
+    uses system.Clock {
+    let c = models.LlamaConfig(
+        vocabulary: 49152,
+        width: 576,
+        hidden: 1536,
+        layers: 30,
+        heads: 9,
+        kv_heads: 3,
+        context: 8192,
+        epsilon: 1e-5,
+        theta: 100000,
+        tied: true,
+        bos: 0,
+        eos: 0
+    )
+    var t = l.Tape.create()
+    let q = t.input(l.matrix_shape(rows, c.width), trainable: true)?
+    let k = t.input(l.matrix_shape(rows, c.kv()), trainable: true)?
+    let v = t.input(k.size, trainable: true)?
+    let starts = t.input(l.matrix_shape(rows, 1))?
+    let seed = t.input(q.size)?
+    let y = t.projected_attention(q, k, v, starts: starts, head: c.head())?
+    let rematerialize = !measure && rows == 96
+    if rematerialize {
+        t.recompute(y, after: seed)?
+    }
+    let incoming = if rematerialize { t.affine(seed, 0.5)? } else { seed }
+    let g = t.vjp(y, seed: incoming)?
+    let dq = g.get(q)?
+    let dk = g.get(k)?
+    let dv = g.get(v)?
+    let plan = t.plan(core.read_span([dq, dk, dv]))?
+    var hooks = inspect.Pass()
+    let ref = models.explicit_attention(&t, &hooks, 0, c, q, k, v, starts)?
+    let r = t.vjp(ref, seed: incoming)?
+    let rq = r.get(q)?
+    let rk = r.get(k)?
+    let rv = r.get(v)?
+    let other = t.plan(core.read_span([rq, rk, rv]))?
+    var a = device.prepare(plan)?
+    var b = device.prepare(other)?
+    var key = l.Key(state: 678)
+    let x = key.matrix(q.size, scale: 1)?
+    let keys = key.matrix(k.size, scale: 1)?
+    let values = key.matrix(v.size, scale: 1)?
+    let grad = key.matrix(seed.size, scale: 1)?
+    a.upload(q, x)?
+    b.upload(q, x)?
+    a.upload(k, keys)?
+    b.upload(k, keys)?
+    a.upload(v, values)?
+    b.upload(v, values)?
+    a.upload(seed, grad)?
+    b.upload(seed, grad)?
+    if rows % 32 == 0 && plan.calls.count() != (if rematerialize { 5 } else { 4 }) {
+        return .err(.invalid_data)
+    }
+    for packed in [false, true] {
+        var indices = core.buffer<f32>(capacity: rows)
+        let segment = if !measure && rows == 32 { 7 } else { 37 }
+        for j in 0..<rows {
+            indices.append(if packed { f32(j / segment * segment) } else { 0 })
+        }
+        let origins = l.Matrix.from(starts.size, consume indices)?
+        a.upload(starts, origins)?
+        b.upload(starts, origins)?
+        b.run(.replay)?
+        a.run(if packed && !measure { .eager } else { .replay })?
+        if rows == 32 && !measure {
+            reference_backward(
+                x,
+                keys,
+                values,
+                grad,
+                origins,
+                a.download(dq)?,
+                a.download(dk)?,
+                a.download(dv)?
+            )?
+        }
+        let eq = check_grad(a.download(dq)?, b.download(rq)?)?
+        let ek = check_grad(a.download(dk)?, b.download(rk)?)?
+        let ev = check_grad(a.download(dv)?, b.download(rv)?)?
+        print(
+            "backward \(rows) packed \(packed) calls \(plan.calls.count()) bytes \(plan.bytes) max_error \(eq) \(ek) \(ev)"
+        )
+        if measure {
+            a.run(.replay)?
+            for _ in 0..<5 {
+                let elapsed = time(&a)?
+                print("backward \(rows) packed \(packed) us \(elapsed)")
+            }
+        }
+    }
+    return .ok(())
+}

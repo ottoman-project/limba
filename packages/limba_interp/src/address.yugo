@@ -1,0 +1,120 @@
+import core
+import limba as l
+import limba_io as codec
+
+public struct Address: core.Equatable {
+    public let module: core.Array<u8>
+    public let invocation: Int
+    public let point: core.Array<u8>
+    public let coordinate: Int = -1
+
+    public static func named(
+        _ module: StaticString,
+        _ point: StaticString,
+        invocation: Int = 0,
+        coordinate: Int = -1
+    ) -> Address {
+        return Address(
+            module: codec.bytes(module),
+            invocation: invocation,
+            point: codec.bytes(point),
+            coordinate: coordinate
+        )
+    }
+    public static func transformer(_ site: Site, blocks: Int) -> Result<Address, l.Error> {
+        if blocks <= 0 || site.layer < 0 || site.head < -1 {
+            return .err(.bounds)
+        }
+        let point: StaticString
+        switch site.kind {
+            case .pre_norm:
+                point = "pre_norm"
+            case .post_norm:
+                point = "post_norm"
+            case .rotary_key:
+                point = "rotary_key"
+            case .rotary_query:
+                point = "rotary_query"
+            case .gate:
+                point = "gate"
+            case .residual:
+                point = "residual"
+            case .query:
+                point = "query"
+            case .key:
+                point = "key"
+            case .kv_value:
+                point = "kv_value"
+            case .value:
+                point = "value"
+            case .pattern:
+                point = "pattern"
+            case .head:
+                point = "head"
+            case .attention:
+                point = "attention"
+            case .mlp:
+                point = "mlp"
+            case .final_norm:
+                return .ok(Address.named("readout", "final_norm"))
+            case .logits:
+                return .ok(Address.named("readout", "logits"))
+        }
+        var path = core.buffer<u8>(capacity: 24)
+        codec.append(&path, "layers.")
+        codec.decimal(&path, site.layer % blocks)
+        return .ok(
+            Address(
+                module: core.freeze(consume path),
+                invocation: site.layer /
+                    blocks,
+                point: codec.bytes(point),
+                coordinate: site.head
+            )
+        )
+    }
+}
+
+public struct NamedSelection: Hooks {
+    public let target: Address
+    public let limit: Int
+    public let action: Action = .observe
+    public let differentiable: Bool = false
+    public let blocks: Int = 0
+    public var captured: Optional<l.Value> = .none
+    public var patch: Optional<l.Value> = .none
+    public var mask: Optional<l.Value> = .none
+    public func inspect_heads() -> Bool {
+        return self.target.coordinate >= 0
+    }
+    public mutating func visit(_ t: inout l.Tape, _ site: Site, _ x: l.Value) -> Result<l.Value,
+        l.Error> {
+        return self.observe(&t, Address.transformer(site, blocks: self.blocks)?, x)
+    }
+    public mutating func observe(_ t: inout l.Tape, _ address: Address, _ x: l.Value)
+        -> Result<l.Value, l.Error> {
+        if address.invocation < 0 || address.coordinate < -1 || address.module.count() == 0 ||
+            address.point.count() == 0 {
+            return .err(.invalid_data)
+        }
+        if address != self.target {
+            return .ok(x)
+        }
+        return lower(
+            &t,
+            x,
+            self.limit,
+            self.action,
+            self.differentiable,
+            &self.captured,
+            &self.mask,
+            &self.patch
+        )
+    }
+    public func output() -> Result<l.Value, l.Error> {
+        guard let value = self.captured else {
+            return .err(.invalid_binding)
+        }
+        return .ok(value)
+    }
+}

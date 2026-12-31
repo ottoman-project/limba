@@ -1,0 +1,191 @@
+import core
+import limba as l
+
+struct Lifetime: core.Columnar {
+    // -1 means unread, -2 means multiple distinct readers.
+    var reader: Int
+    var overwrite: Int
+    var sequence: Int = 0
+}
+
+struct Instruction {
+    let index: Int
+    var a: Int
+    var b: Int
+    var folded: Int = 0
+    var mask: OperandMask = OperandMask()
+    var producer: Int = -1
+    var left: Bool = false
+    var right: Bool = false
+}
+
+func folds_expansion(_ producer: Int, _ consumer: Int) -> Bool {
+    if producer == l.op_pad {
+        return consumer == l.op_add
+    }
+    return producer == l.op_expand_rows && (consumer == l.op_add || consumer == l.op_multiply)
+}
+
+func schedule(_ plan: l.Plan, native: Bool) -> core.Array<Instruction> {
+    let count = plan.calls.count()
+    var result = core.buffer<Instruction>(capacity: count)
+    for j in 0..<count {
+        let d = plan.calls[j]
+        result.append(Instruction(index: j, a: d.a, b: d.b))
+    }
+    let region = core.region()
+    var life = region.columns<Lifetime>(capacity: plan.slots.count())
+    for _ in 0..<plan.slots.count() {
+        life.append(Lifetime(reader: -1, overwrite: count))
+    }
+    var scale = -1
+    var i = count
+    while i > 0 {
+        i -= 1
+        let d = plan.calls[i]
+        let use = life[d.out].reader
+        var skip = false
+        if !native && !d.retained && use == i + 1 {
+            let next = plan.calls[use]
+            if d.op == l.op_affine && next.op == l.op_softmax && next.arg > 0 {
+                scale = i
+            } else if use == scale && packs_product(d) {
+                result[i].folded = l.op_softmax
+            }
+        }
+        // Moving a read into its consumer requires a single observer and
+        // a source slot that stays live through the destination write.
+        if !d.retained && use >= 0 && life[d.a].overwrite > use && result[use].a >= 0 {
+            let consumer = plan.calls[use]
+            if d.op == l.op_transpose && consumer.op == l.op_mm && (
+                native || packs_product(consumer)
+            ) {
+                if consumer.a == d.out {
+                    result[use].a = d.a
+                    result[use].left = true
+                }
+                if consumer.b == d.out {
+                    result[use].b = d.a
+                    result[use].right = true
+                }
+                skip = true
+            } else if d.op == l.op_multiply && d.a == d.b && consumer.op == l.op_sum_cols {
+                result[use].a = d.a
+                result[use].b = d.a
+                result[use].folded = l.op_multiply
+                skip = true
+            } else if consumer.a != consumer.b && result[use].folded == 0 &&
+                folds_expansion(d.op, consumer.op) {
+                result[use].producer = i
+                result[use].a = if consumer.a == d.out { consumer.b } else { consumer.a }
+                result[use].b = d.a
+                result[use].folded = d.op
+                skip = true
+            }
+        }
+        life[d.out].reader = -1
+        life[d.out].overwrite = i
+        for slot in [d.a, d.b, d.c, d.d, d.seed] {
+            if slot < 0 {
+                continue
+            }
+            let prior = life[slot].reader
+            life[slot].reader = if prior == -1 || prior == i { i } else { -2 }
+        }
+        if skip {
+            result[i].a = -1
+        }
+    }
+    var kept = 0
+    for j in 0..<count {
+        var entry = result[j]
+        // A new write invalidates the previous mask. Shortening the dot product
+        // also requires finite operands at execution time.
+        let call = plan.calls[j]
+        var sequence = 0
+        if call.op == l.op_softmax {
+            sequence = call.arg
+        } else if call.op == l.op_softmax_grad || (call.op == l.op_affine && call.bias == 0) {
+            sequence = life[call.a].sequence
+        } else if !native && entry.folded == 0 && packs_product(call) {
+            let from_left = life[entry.a].sequence
+            let from_right = life[entry.b].sequence
+            if from_left > 0 {
+                entry.mask = OperandMask(sequence: from_left, suffix: entry.left)
+            } else if from_right > 0 {
+                entry.mask = OperandMask(sequence: from_right, right: true, suffix: !entry.right)
+            }
+        }
+        life[call.out].sequence = sequence
+        if entry.folded == l.op_softmax {
+            // Folding a transpose can expose an input that shares the output slot.
+            let out = plan.calls[j + 2].out
+            if out == entry.a || out == entry.b {
+                entry.folded = 0
+            } else {
+                result[j + 1].a = -1
+                result[j + 2].a = -1
+            }
+        }
+        if entry.a >= 0 {
+            result[kept] = entry
+            kept += 1
+        }
+    }
+    result.truncate(count: kept)
+    return core.freeze(consume result)
+}
+
+func attention_call(_ calls: core.Array<l.Dispatch>, _ index: Int) -> l.Dispatch {
+    let product = calls[index]
+    let scale = calls[index + 1]
+    let probability = calls[index + 2]
+    return l.Dispatch(
+        op: l.op_mm,
+        a: probability.a,
+        b: probability.b,
+        retained: probability.retained,
+        out: probability.out,
+        size: product.size,
+        source: product.source,
+        arg: probability.arg,
+        factor: scale.factor,
+        bias: scale.bias
+    )
+}
+
+func prepare_code(_ original: l.Plan, native: Bool) -> Result<(l.Plan, core.Array<Instruction>),
+    l.Error> {
+    if original.physical {
+        return .err(.invalid_binding)
+    }
+    let raw = schedule(original, native: native)
+    var uses = core.buffer_repeating(
+        l.StorageUse(omitted: true),
+        count: original.calls.count()
+    )
+    for e in raw {
+        let index = if e.folded == l.op_softmax { e.index + 2 } else { e.index }
+        uses[index] = if e.folded != 0 || e.left ||
+            e.right { l.StorageUse(a: e.a, b: e.b) } else { l.StorageUse() }
+    }
+    let plan = original.placed(uses.span(), fuse_updates: true)?
+    var result = core.buffer<Instruction>(capacity: raw.count())
+    for e in raw {
+        var entry = e
+        let i = e.index
+        let d = plan.calls[if e.folded == l.op_softmax { i + 2 } else { i }]
+        entry.a = d.a
+        entry.b = d.b
+        if d.op == l.op_adam_weight && i >= 2 && l.can_fuse_adam(
+            plan.calls[i - 2],
+            plan.calls[i - 1],
+            d
+        ) {
+            result.truncate(count: result.count() - 2)
+            entry.folded = l.op_adam_first
+        }
+        result.append(entry)
+    }
+    return .ok((plan, core.freeze(consume result)))
+}

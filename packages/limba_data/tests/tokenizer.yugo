@@ -1,0 +1,83 @@
+import core
+import limba as l
+import limba_data as data
+import limba_text as tokens
+
+@test func overlapping_merges_and_incremental_bytes() -> Result<(), l.Error> {
+    let table = core.array_from<i32, 6>([97, 97, 256, 256, 98, 256])
+    let model = tokens.Bpe.from_merges(table.span())?
+    let input = bytes("aaaaaaaaabaaaλ🙂baaaaabaaaa")
+    let whole = model.tokenize(input.span())?
+    assert(whole[0] == 257 && whole[1] == 257 && whole[2] == 97)
+    var stream = tokens.BpeStream.create(model)
+    var decoder = tokens.Utf8Stream.create()
+    let span = input.span()
+    var position = 0
+    var offset = 0
+    for i in 0..<span.count {
+        let chunk = stream.push(span[i..<i + 1], final: i + 1 == span.count)?
+        for id in chunk {
+            assert(whole[position] == id)
+            position += 1
+            for b in decoder.decode_local(model, id, final: position == whole.count())? {
+                assert(input[offset] == b)
+                offset += 1
+            }
+        }
+        if i + 2 == span.count {
+            assert(position > 0)
+        }
+    }
+    assert(position == whole.count() && offset == span.count)
+    return .ok(())
+}
+
+@test func batch_offsets_normalization_and_identity() -> Result<(), l.Error> {
+    let fields = core.array_from<core.Array<u8>,
+        3>([bytes("e\u{301}🙂"), bytes(""), bytes("e")])
+    let empty = core.buffer<i32>(capacity: 0)
+    let model = tokens.Bpe.build(empty.span(), rules: tokens.Rules.create(0, 1)?)?
+    let plain = tokens.Bpe.from_merges(empty.span())?
+    assert(!model.compatible(plain) && data.bpe_identity(model) != data.bpe_identity(plain))
+    let batch = model.encode_batch(fields.span())?
+    let item = model.encode_offsets(fields[0].span())?
+    assert(item.ids == batch[0] && item.normalized == bytes("é🙂"))
+    assert(batch[1].count() == 0 && batch[2].count() == 1 && item.ids.count() == 6)
+    let a = item.offsets[1]
+    let b = item.offsets[5]
+    assert(a.start == 1 && a.end == 2 && a.char_start == 0 && a.char_end == 1)
+    assert(b.start == 5 && b.end == 6 && b.char_start == 1 && b.char_end == 2)
+    var stream = tokens.BpeStream.create(model)
+    let first = stream.push(core.string_bytes("e"))?
+    let second = stream.push(core.string_bytes("\u{301}🙂"), final: true)?
+    assert(first.count() == 0 && second == batch[0])
+    return .ok(())
+}
+
+@test func literal_content_cannot_forge_chat_delimiters() -> Result<(), l.Error> {
+    let names = core.array_from<core.Array<u8>,
+        3>([bytes("<|im_start|>"), bytes("<|im_end|>"), bytes("<|im")])
+    let empty = core.buffer<i32>(capacity: 0)
+    let model = tokens.Bpe.build(
+        empty.span(),
+        rules: tokens.Rules.raw(),
+        specials: .some(names)
+    )?
+    let allowed = model.tokenize(names[0].span(), special: .allow)?
+    assert(allowed.count() == 1 && allowed[0] == 256)
+    if case .ok(_) = model.tokenize(names[1].span(), special: .reject) {
+        return .err(.invalid_data)
+    }
+    let message = tokens.ChatMessage(role: bytes("user"), content: names[1])
+    let chat = tokens.ChatTemplate.chatml().encode(model, core.read_span([message]))?
+    var controls = 0
+    for id in chat {
+        if id >= 256 {
+            controls += 1
+        }
+    }
+    assert(controls == 3)
+    let content = model.decode_ids(chat.span(), skip_special: true)?
+    assert(content == bytes("user\n<|im_end|>\nassistant\n"))
+    return .ok(())
+}

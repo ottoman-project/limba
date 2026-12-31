@@ -1,0 +1,103 @@
+import core
+import math
+import limba as l
+import limba_metal as metal
+
+@test func paired_indexed_loss() -> Result<(), l.Error> {
+    var key = l.Key(state: 793)
+    for w in [256, 257, 512] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(5, w), trainable: true)?
+        let ids = t.input(l.matrix_shape(5, 1))?
+        let y = t.indexed_loss(x, ids)?
+        let seed = t.input(y.size)?
+        let dx = t.vjp(y, seed: seed)?.get(x)?
+        let plan = t.plan(core.read_span([y, dx]))?
+        let device = metal.Metal()
+        var s = device.prepare(plan)?
+        var plain = metal.Metal(fused: false).prepare(plan)?
+        let base = plan.metadata.count() * 8
+        let bytes = base + (if w == 257 { 0 } else { 5 * 8 })
+        assert(
+            device.storage(plan)?.workspace_bytes == bytes && s.storage().workspace_bytes == bytes
+        )
+        assert(plain.storage().workspace_bytes == base)
+        assert(device.storage(t.plan(core.read_span([y]))?)?.workspace_bytes == base)
+        let targets = l.Matrix.of(ids.size, [0, f32(w - 1), -1, 0.5, f32(w)])?
+        let weights = l.Matrix.of(seed.size, [-2, 0.5, 1, 1, 1])?
+        s.upload(ids, targets)?
+        s.upload(seed, weights)?
+        plain.upload(ids, targets)?
+        plain.upload(seed, weights)?
+        s.upload(x, l.full(x.size, 1000)?)?
+        s.run_prefix(through: y, mode: .replay)?
+        assert(core.abs(f64(s.download(y)?.get(0, 0)?) - math.log(f64(w))) < 0.00001)
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let logits = key.matrix(x.size, scale: 3)?
+            s.upload(x, logits)?
+            plain.upload(x, logits)?
+            s.run(mode)?
+            plain.run(mode)?
+            exact(s.download(y)?, plain.download(y)?)
+            exact(s.download(dx)?, plain.download(dx)?)
+            let loss = s.download(y)?.dense()
+            let grad = s.download(dx)?.dense()
+            let data = logits.dense()
+            for i in 0..<5 {
+                if i >= 2 {
+                    assert(if i == 2 { loss[i] == 0 } else { loss[i] != loss[i] })
+                    for j in 0..<w {
+                        let g = grad[i * w + j]
+                        assert(if i == 2 { g == 0 } else { g != g })
+                    }
+                    continue
+                }
+                var sum: f64 = 0
+                for j in 0..<w {
+                    sum += math.exp(f64(data[i * w + j]))
+                }
+                let label = i * (w - 1)
+                let expected = math.log(sum) - f64(data[i * w + label])
+                assert(core.abs(f64(loss[i]) - expected) < 0.00001)
+                for j in 0..<w {
+                    let k = i * w + j
+                    let p = math.exp(f64(data[k])) / sum
+                    let g = (p - (if j == label { 1.0 } else { 0.0 })) * f64(weights.get(i, 0)?)
+                    assert(core.abs(f64(grad[k]) - g) < 0.000001)
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+// A linked embedding gradient between the loss and its reverse call
+// owns the last scratch slot. Neither loss call may depend on it.
+@test func indexed_loss_scratch_lifetime() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(4, 256), trainable: true)?
+    let targets = t.input(l.matrix_shape(4, 1))?
+    let y = t.indexed_loss(x, targets)?
+    let w = t.input(l.matrix_shape(64, 64), trainable: true)?
+    let ids = t.input(l.matrix_shape(1, 128), dtype: .int32)?
+    let embed = t.lookup(w, ids)?
+    let dy = t.input(embed.size)?
+    let dw = t.vjp(embed, seed: dy)?.get(w)?
+    let seed = t.input(y.size)?
+    let dx = t.vjp(y, seed: seed)?.get(x)?
+    let plan = t.plan(core.read_span([y, dw, dx]))?
+    var s = metal.Metal().prepare(plan)?
+    assert(s.storage().workspace_bytes == plan.metadata.count() * 8 + 128 * 4)
+    let words = core.buffer_repeating(i32(0), count: 128)
+    s.upload_indices(ids, l.Indices.from(ids.size, consume words)?)?
+    s.upload(dy, l.full(dy.size, 1)?)?
+    s.upload(targets, l.full(targets.size, 0)?)?
+    s.upload(x, l.full(x.size, -3)?)?
+    s.upload(seed, l.full(seed.size, 1)?)?
+    s.run(.replay)?
+    let grad = s.download(dx)?.dense()
+    for i in 0..<grad.count() {
+        assert(grad[i] == (if i % 256 == 0 { -255.0 / 256 } else { 1.0 / 256 }))
+    }
+    return .ok(())
+}

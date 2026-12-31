@@ -1,0 +1,267 @@
+import core
+import limba as l
+import simd
+import sync
+
+func product(
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    _ m: Int,
+    _ n: Int,
+    _ k: Int
+) {
+    var column = 0
+    while column < n {
+        let limit = core.min(n, column + 64)
+        var row = 0
+        while row + 4 <= m && column + 16 <= limit {
+            let base = row * k
+            let a0 = a[base..<base + k]
+            let a1 = a[base + k..<base + 2 * k]
+            let a2 = a[base + 2 * k..<base + 3 * k]
+            let a3 = a[base + 3 * k..<base + 4 * k]
+            var j = column
+            while j + 16 <= limit {
+                var s0: simd.Vector<f32, 16> = [0.0; 16]
+                var s1 = s0
+                var s2 = s0
+                var s3 = s0
+                for p in 0..<k {
+                    let v = simd.load<f32, 16>(b, at: p * n + j)
+                    let x0: simd.Vector<f32, 16> = [a0[p]; 16]
+                    let x1: simd.Vector<f32, 16> = [a1[p]; 16]
+                    let x2: simd.Vector<f32, 16> = [a2[p]; 16]
+                    let x3: simd.Vector<f32, 16> = [a3[p]; 16]
+                    s0 = core.fma(v, x0, s0)
+                    s1 = core.fma(v, x1, s1)
+                    s2 = core.fma(v, x2, s2)
+                    s3 = core.fma(v, x3, s3)
+                }
+                let out = row * n + j
+                simd.store(s0, into: inout y[0..<y.count], at: out)
+                simd.store(s1, into: inout y[0..<y.count], at: out + n)
+                simd.store(s2, into: inout y[0..<y.count], at: out + 2 * n)
+                simd.store(s3, into: inout y[0..<y.count], at: out + 3 * n)
+                j += 16
+            }
+            row += 4
+        }
+        let tail = column + (limit - column) / 16 * 16
+        let first = if tail == limit { row } else { 0 }
+        for i in first..<m {
+            var j = if i < row { tail } else { column }
+            while j + 8 <= limit {
+                var sum: simd.Vector<f32, 8> = [0.0; 8]
+                for p in 0..<k {
+                    let x: simd.Vector<f32, 8> = [a[i * k + p]; 8]
+                    sum = core.fma(x, simd.load<f32, 8>(b, at: p * n + j), sum)
+                }
+                simd.store(sum, into: inout y[0..<y.count], at: i * n + j)
+                j += 8
+            }
+            while j < limit {
+                var sum: f32 = 0
+                for p in 0..<k {
+                    sum = core.fma(a[i * k + p], b[p * n + j], sum)
+                }
+                y[i * n + j] = sum
+                j += 1
+            }
+        }
+        column = limit
+    }
+}
+
+func parallel_rows(_ d: l.Dispatch, _ workers: Int) -> Int {
+    let m = d.size.rows
+    if workers <= 1 || m < workers {
+        return 0
+    }
+    let threshold = if d.op == l.op_mm { 65536 / d.source.cols } else { 16384 }
+    if m * d.size.cols <= threshold {
+        return 0
+    }
+    if m >= 32 * workers && m % (8 * workers) == 0 {
+        return m / (2 * workers)
+    }
+    return (m + workers - 1) / workers
+}
+
+struct WorkerSpace {
+    let lhs: Int
+    let serial: Int
+    let rhs: Int
+    func bytes(_ workers: Int) -> Int {
+        return self.rhs * 64 + (core.max(self.serial, self.lhs) + (workers - 1) * self.lhs) * 16
+    }
+    static func measure(_ plan: l.Plan, _ workers: Int, native: Bool) -> WorkerSpace {
+        var lhs = 0
+        var serial = 0
+        var rhs = 0
+        for d in plan.calls {
+            rhs = core.max(rhs, vector_panels(d))
+            if d.op == l.op_group_vjp {
+                rhs = core.max(
+                    rhs,
+                    2 * (d.source.rows / 16) * (d.source.cols / Int(d.factor))
+                )
+            }
+            if packable(d) {
+                rhs = core.max(
+                    rhs,
+                    ((d.size.rows + 15) / 16) * (d.size.cols / Int(d.factor))
+                )
+            }
+            if !row_operation(d.op) || (native && d.op == l.op_mm) {
+                continue
+            }
+            let rows = parallel_rows(d, workers)
+            if packs_product(d) {
+                let k = d.source.cols
+                rhs = core.max(rhs, k * (d.size.cols / 16))
+                if rows == 0 {
+                    serial = core.max(serial, core.min(d.size.rows / 4, panel_groups) * k)
+                } else {
+                    lhs = core.max(lhs, core.min(rows / 4, panel_groups) * k)
+                }
+            }
+        }
+        return WorkerSpace(lhs: lhs, serial: serial, rhs: rhs)
+    }
+}
+
+struct WorkerPool {
+    let pool: RowPool
+    let bytes: Int
+    var panels: core.Buffer<Panel>
+    var scratch: core.Buffer<sync.Lock<core.Buffer<Float4>>>
+
+    static func create(_ plan: l.Plan, _ workers: Int, native: Bool, active_wait: Bool)
+        -> Result<WorkerPool, l.Error> {
+        let space = WorkerSpace.measure(plan, workers, native: native)
+        let lhs = space.lhs
+        let serial = space.serial
+        let rhs = space.rhs
+        let zero: Panel = [0.0; 16]
+        let allocator = core.system_allocator()
+        guard let panels = core.try_buffer_repeating(zero, count: rhs, allocator: allocator) else {
+            return .err(.exhausted)
+        }
+        let z: Float4 = [0.0; 4]
+        var blocks = core.buffer<sync.Lock<core.Buffer<Float4>>>(capacity: workers)
+        for i in 0..<workers {
+            let size = if i == 0 { core.max(serial, lhs) } else { lhs }
+            guard let scratch = core.try_buffer_repeating(z, count: size, allocator: allocator) else {
+                return .err(.exhausted)
+            }
+            blocks.append(sync.lock(consume scratch))
+        }
+        return .ok(
+            WorkerPool(
+                pool: RowPool.create(workers, active_wait: active_wait),
+                bytes: space.bytes(workers),
+                panels: consume panels,
+                scratch: consume blocks
+            )
+        )
+    }
+
+    mutating func run(
+        _ d: l.Dispatch,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ y: WriteSpan<f32>,
+        left: Bool,
+        right: Bool,
+        mask: OperandMask
+    ) {
+        let m = d.size.rows
+        let n = d.size.cols
+        let count = self.pool.threads()
+        let tile_count = if packs_product(d) { d.source.cols * (n / 16) } else { 0 }
+        if tile_count > 0 && mask.sequence == 0 && d.arg == 0 && !right && d.source.cols >= 64 &&
+            m >= 64 && n >= 64 &&
+            one_hot_product(a, b, inout y[0..<y.count], m, d.source.cols, n, left) {
+            return
+        }
+        // The dense path must still evaluate zero times infinity or NaN.
+        let limit = if mask.sequence > 0 && finite_matrix(a) &&
+            finite_matrix(b) { mask } else { OperandMask() }
+        if tile_count > 0 {
+            let k = d.source.cols
+            let storage = self.panels.mutable_span()
+            let slice = inout storage[0..<tile_count]
+            // Below 128 KiB per worker, a second join can cost more than
+            // parallel packing saves.
+            if count > 1 && tile_count >= 2048 * count && n / 16 >= count {
+                let grain = ((n / 16 + count - 1) / count) * k
+                write_chunks(
+                    self.pool,
+                    consume slice,
+                    grain: grain,
+                    reverse: false,
+                    { [b, k, n, right] (part: WriteSpan<Panel>, offset: Int, worker: Int) -> () in
+                        pack_rhs(b, consume part, k, n, right, offset / k)
+                        return ()
+                    }
+                )
+            } else {
+                pack_rhs(b, consume slice, k, n, right, 0)
+            }
+        }
+        let storage = self.panels.span()
+        let tiles = storage[0..<tile_count]
+        let rows = parallel_rows(d, count)
+        if rows == 0 {
+            let block = self.scratch[0].value_mut()
+            rows_kernel(
+                d,
+                a,
+                b,
+                tiles,
+                block.pointee.mutable_span(),
+                left,
+                limit,
+                consume y,
+                0,
+                m
+            )
+            return
+        }
+        assert(y.count == m * n)
+        // For one causal sequence the last rows have the longest prefixes.
+        let reverse = d.op == l.op_mm && d.arg == m
+        let grain = rows * n
+        write_chunks(
+            self.pool,
+            consume y,
+            grain: grain,
+            reverse: reverse,
+            { [a, b, tiles, left, limit, d, n, parts = borrow self.scratch]
+                (dst: WriteSpan<f32>, offset: Int, worker: Int) -> () in
+                let first = offset / n
+                let last = first + dst.count / n
+                parts.pointee.at(worker).pointee.with(
+                    { [a, b, tiles, left, limit, first, last, d, out = consume dst]
+                        consuming (lhs: inout core.Buffer<Float4>) -> () in
+                        rows_kernel(
+                            d,
+                            a,
+                            b,
+                            tiles,
+                            lhs.mutable_span(),
+                            left,
+                            limit,
+                            consume out,
+                            first,
+                            last
+                        )
+                        return ()
+                    }
+                )
+                return ()
+            }
+        )
+    }
+}

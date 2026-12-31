@@ -1,0 +1,279 @@
+import core
+
+struct Symbol {
+    var id: i32
+    var left: i32
+    var right: i32
+    var pair: i32 = -1
+    var older: i32 = -1
+    var newer: i32 = -1
+}
+struct Frequency {
+    let key: u64
+    var count: Int = 0
+    var head: i32 = -1
+    var dirty: Bool = false
+}
+struct Choice {
+    let key: u64
+    let count: Int
+    let slot: Int
+}
+
+struct Pairs {
+    var index: core.HashMap<u64, Int>
+    var pairs: core.Buffer<Frequency>
+    var changed: core.Buffer<Int>
+    var nodes: core.Buffer<Symbol>
+
+    mutating func adjust(_ slot: Int, _ delta: Int) {
+        self.pairs[slot].count += delta
+        if !self.pairs[slot].dirty {
+            self.changed.append(slot)
+            self.pairs[slot].dirty = true
+        }
+    }
+
+    mutating func link(_ pos: Int) {
+        if pos < 0 {
+            return
+        }
+        let a = self.nodes[pos]
+        if a.id < 0 || a.right < 0 {
+            return
+        }
+        let b = self.nodes[Int(a.right)].id
+        if b < 0 {
+            return
+        }
+        let key = (u64(a.id) << 32) | u64(b)
+        let slot: Int
+        if let found = self.index.get(key) {
+            slot = found.pointee
+        } else {
+            slot = self.pairs.count()
+            let _ = self.index.insert(key, slot)
+            self.pairs.append(Frequency(key: key))
+        }
+        let head = self.pairs[slot].head
+        self.nodes[pos].pair = i32(slot)
+        self.nodes[pos].newer = -1
+        self.nodes[pos].older = head
+        if head >= 0 {
+            self.nodes[Int(head)].newer = i32(pos)
+        }
+        self.pairs[slot].head = i32(pos)
+        self.adjust(slot, 1)
+    }
+
+    mutating func unlink(_ pos: Int) {
+        if pos < 0 || self.nodes[pos].pair < 0 {
+            return
+        }
+        let a = self.nodes[pos]
+        let slot = Int(a.pair)
+        if a.newer >= 0 {
+            self.nodes[Int(a.newer)].older = a.older
+        } else {
+            self.pairs[slot].head = a.older
+        }
+        if a.older >= 0 {
+            self.nodes[Int(a.older)].newer = a.newer
+        }
+        self.nodes[pos].pair = -1
+        self.adjust(slot, -1)
+    }
+
+    mutating func replace(_ pos: Int, _ id: i32) {
+        let a = self.nodes[pos]
+        let right = Int(a.right)
+        let after = self.nodes[right].right
+        self.unlink(Int(a.left))
+        self.unlink(pos)
+        self.unlink(right)
+        self.nodes[pos].id = id
+        self.nodes[pos].right = after
+        self.nodes[right].id = -1
+        if after >= 0 {
+            self.nodes[Int(after)].left = i32(pos)
+        }
+        self.link(Int(a.left))
+        self.link(pos)
+    }
+}
+
+func learn_pairs(_ ids: ReadSpan<i32>, _ vocabulary: Int) -> core.Array<i32> {
+    if vocabulary == 256 {
+        return core.freeze(core.buffer<i32>(capacity: 0))
+    }
+    var nodes = core.buffer<Symbol>(capacity: ids.count)
+    for i in 0..<ids.count {
+        nodes.append(
+            Symbol(
+                id: ids[i],
+                left: i32(i - 1),
+                right: if i + 1 < ids.count { i32(i + 1) } else { -1 }
+            )
+        )
+    }
+    let cap = core.min(65536, ids.count)
+    var work = Pairs(
+        index: core.hash_map<u64,
+            Int>(capacity: cap),
+        pairs: core.buffer<Frequency>(capacity: cap),
+        changed: core.buffer<Int>(capacity: cap),
+        nodes: consume nodes
+    )
+    for i in 0..<ids.count {
+        work.link(i)
+    }
+    let before = { [] (a: borrowing Choice, b: borrowing Choice)
+            -> Bool in
+        return a.count > b.count || (a.count == b.count && a.key < b.key)
+    }
+    var heap = core.priority_queue(capacity: cap, before: before)
+    var table = core.buffer<i32>(capacity: 2 * (vocabulary - 256))
+    var positions = core.buffer<Int>(capacity: 64)
+    for id in 256..<vocabulary {
+        for slot in work.changed.span() {
+            let f = work.pairs[slot]
+            if f.count >= 2 {
+                heap.push(Choice(key: f.key, count: f.count, slot: slot))
+            }
+            work.pairs[slot].dirty = false
+        }
+        work.changed.clear()
+        var selected = -1
+        while let item = heap.pop() {
+            if item.count == work.pairs[item.slot].count {
+                selected = item.slot
+                break
+            }
+        }
+        if selected < 0 {
+            break
+        }
+        let pair = work.pairs[selected]
+        let left = i32(pair.key >> 32)
+        let right = i32(pair.key & 0xffffffff)
+        table.append(left)
+        table.append(right)
+        positions.clear()
+        var at = pair.head
+        while at >= 0 {
+            positions.append(Int(at))
+            at = work.nodes[Int(at)].older
+        }
+        // Only identical neighbors can overlap (aaa must become aa,a).
+        if left == right {
+            var earlier = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+            core.sort(positions.mutable_span(), &earlier)
+        }
+        for pos in positions.span() {
+            if Int(work.nodes[pos].pair) == selected {
+                work.replace(pos, i32(id))
+            }
+        }
+    }
+    return core.freeze(consume table)
+}
+
+struct Merge {
+    let left: Int = -1
+    let right: Int = -1
+    let target: Int = -1
+    let rank: Int = Int.max_value
+}
+func locate(_ a: Int, _ b: Int, _ table: ReadSpan<Merge>) -> Int {
+    var i = Int(
+        ((u64(a) &* 11400714819323198485) ^ (u64(b) &* 16777619)) % u64(table.count)
+    )
+    while table[i].left >= 0 && (table[i].left != a || table[i].right != b) {
+        i = (i + 1) % table.count
+    }
+    return i
+}
+
+struct Candidate {
+    let rank: Int
+    let pos: Int
+}
+func combine(_ ids: inout core.Buffer<Int>, _ table: ReadSpan<Merge>) {
+    if ids.count() < 2 || table.count == 1 {
+        return
+    }
+    if ids.count() <= 16 {
+        while ids.count() > 1 {
+            var best = Merge()
+            var pos = 0
+            for i in 1..<ids.count() {
+                let pair = table[locate(ids[i - 1], ids[i], table)]
+                if pair.rank < best.rank {
+                    best = pair
+                    pos = i
+                }
+            }
+            if pos == 0 {
+                return
+            }
+            ids[pos - 1] = best.target
+            for i in pos + 1..<ids.count() {
+                let value = ids[i]
+                ids[i - 1] = value
+            }
+            let _ = ids.pop()
+        }
+        return
+    }
+    let before = { [] (a: borrowing Candidate, b: borrowing Candidate) -> Bool in
+        return a.rank < b.rank || (a.rank == b.rank && a.pos < b.pos)
+    }
+    var heap = core.priority_queue(capacity: core.min(ids.count(), 256), before: before)
+    var prev = core.buffer<i32>(capacity: ids.count())
+    var next = core.buffer<i32>(capacity: ids.count())
+    for i in 0..<ids.count() {
+        prev.append(i32(i - 1))
+        next.append(i32(i + 1))
+        if i > 0 {
+            let pair = table[locate(ids[i - 1], ids[i], table)]
+            if pair.left >= 0 {
+                heap.push(Candidate(rank: pair.rank, pos: i - 1))
+            }
+        }
+    }
+    while let item = heap.pop() {
+        let i = item.pos
+        let j = Int(next[i])
+        if ids[i] < 0 || j == ids.count() {
+            continue
+        }
+        let pair = table[locate(ids[i], ids[j], table)]
+        if pair.rank != item.rank {
+            continue
+        }
+        ids[i] = pair.target
+        ids[j] = -1
+        let after = next[j]
+        next[i] = after
+        if Int(after) < ids.count() {
+            prev[Int(after)] = i32(i)
+        }
+        for p in [Int(prev[i]), i] {
+            if p >= 0 && Int(next[p]) < ids.count() {
+                let adjacent = table[locate(ids[p], ids[Int(next[p])], table)]
+                if adjacent.left >= 0 {
+                    heap.push(Candidate(rank: adjacent.rank, pos: p))
+                }
+            }
+        }
+    }
+    var n = 0
+    for i in 0..<ids.count() {
+        let value = ids[i]
+        if value >= 0 {
+            ids[n] = value
+            n += 1
+        }
+    }
+    ids.truncate(count: n)
+}

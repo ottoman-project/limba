@@ -1,0 +1,233 @@
+import limba_data as data
+import core
+import io
+import system
+import limba as l
+import limba_io as codec
+import limba_train as train
+
+func emit<F: ?Owned & core.Format>(_ dest: inout core.Buffer<u8>, _ value: F) -> Result<(),
+    l.Error> {
+    let bytes = train.formatted(consume value)?
+    codec.push(&dest, bytes.span())
+    return .ok(())
+}
+
+func labels(
+    _ out: inout core.Buffer<u8>,
+    _ task: Task,
+    _ lang: core.Array<u8>,
+    _ category: core.Array<u8>
+) {
+    codec.append(&out, "\"task\":\"")
+    codec.append(&out, task.name())
+    codec.append(&out, "\"")
+    if lang.count() != 0 {
+        codec.append(&out, ",\"language\":")
+        codec.json_text(&out, lang)
+    }
+    if category.count() != 0 {
+        codec.append(&out, ",\"category\":")
+        codec.json_text(&out, category)
+    }
+}
+
+extension Accuracy {
+    func json(_ out: inout core.Buffer<u8>, _ n: Int) -> Result<(), l.Error> {
+        return emit(
+            &out,
+            "{\"wins\":\(self.wins),\"ties\":\(self.ties),\"accuracy\":\(f64(self.wins)/f64(n)),\"mean_margin\":\(self.margin/f64(n))}"
+        )
+    }
+}
+extension Group {
+    func json(_ out: inout core.Buffer<u8>) -> Result<(), l.Error> {
+        let a = self.metrics
+        out.append(123)
+        labels(&out, self.task, self.language, self.category)
+        emit(&out, ",\"examples\":\(a.count),\"tokens\":\(a.tokens),\"bytes\":\(a.bytes)")?
+        if self.task == .text || self.task == .continuation {
+            emit(&out, ",\"nll\":\(a.nll),\"mean_nll\":\(a.nll/f64(a.tokens)),\"perplexity\":")?
+            if let p = a.perplexity() {
+                emit(&out, p)?
+            } else {
+                codec.append(&out, "null")
+            }
+            guard let bpb = a.bits_per_byte() else {
+                return .err(.invalid_data)
+            }
+            emit(&out, ",\"bits_per_byte\":\(bpb)")?
+        } else {
+            codec.append(&out, ",\"sum\":")
+            a.sum.json(&out, a.count)?
+            codec.append(&out, ",\"mean\":")
+            a.mean.json(&out, a.count)?
+        }
+        out.append(125)
+        return .ok(())
+    }
+}
+
+extension ChoiceResult {
+    func json(_ out: inout core.Buffer<u8>, _ answer: Int) -> Result<(), l.Error> {
+        codec.append(&out, "{\"prediction\":")
+        if self.prediction < 0 {
+            codec.append(&out, "null")
+        } else {
+            codec.decimal(&out, self.prediction)
+        }
+        return emit(
+            &out,
+            ",\"correct\":\(self.prediction == answer),\"tie\":\(self.prediction < 0),\"margin\":\(self.margin)}"
+        )
+    }
+}
+
+public struct ResultWriter {
+    var results: system.File
+    var summary: system.File
+    var trajectory: system.File
+    var details: core.Buffer<system.File>
+    var first: Bool = true
+
+    public static func create(_ dest: borrowing system.Directory, tokens: Bool = false)
+        -> Result<ResultWriter, l.Error> {
+        var summary = codec.create(dest, codec.bytes("summary.json"))?
+        codec.write(&summary, core.string_bytes("{\"version\":1,\"checkpoints\":["))?
+        var extra = core.buffer<system.File>(capacity: 1)
+        if tokens {
+            extra.append(codec.create(dest, codec.bytes("tokens.jsonl"))?)
+        }
+        return .ok(
+            ResultWriter(
+                results: codec.create(dest, codec.bytes("results.jsonl"))?,
+                summary: consume summary,
+                trajectory: codec.create(dest, codec.bytes("trajectory.jsonl"))?,
+                details: consume extra
+            )
+        )
+    }
+
+    mutating func record(
+        _ step: Int,
+        _ row: Example,
+        _ sequences: ReadSpan<Sequence>,
+        _ scores: Scores,
+        _ comparison: Optional<PairResult>
+    ) -> Result<(), l.Error> {
+        var out = core.buffer<u8>(capacity: 512)
+        emit(&out, "{\"step\":\(step),\"line\":\(row.line),\"id\":")?
+        codec.json_text(&out, row.id)
+        out.append(44)
+        labels(&out, row.task, row.language, row.category)
+        codec.append(&out, ",\"candidates\":[")
+        var at = 0
+        var detail = core.buffer<u8>(capacity: 0)
+        for i in 0..<scores.candidates.count() {
+            let score = scores.candidates[i]
+            if i > 0 {
+                out.append(44)
+            }
+            emit(
+                &out,
+                "{\"logp\":\(score.logp),\"mean_logp\":\(score.mean()),\"tokens\":\(score.tokens),\"bytes\":\(score.bytes)}"
+            )?
+            if self.details.count() > 0 {
+                let seq = sequences[i]
+                for j in 0..<score.tokens {
+                    let id = seq.ids[seq.prompt + j + 1]
+                    emit(&detail, "{\"step\":\(step),\"id\":")?
+                    codec.json_text(&detail, row.id)
+                    emit(
+                        &detail,
+                        ",\"candidate\":\(i),\"position\":\(j),\"token\":\(id),\"logp\":\(f64(scores.logps[at]))}\n"
+                    )?
+                    at += 1
+                    if detail.count() >= 65536 {
+                        codec.write(&self.details[0], detail.span())?
+                        detail.clear()
+                    }
+                }
+            }
+        }
+        if detail.count() > 0 {
+            codec.write(&self.details[0], detail.span())?
+        }
+        out.append(93)
+        if let pair = comparison {
+            emit(&out, ",\"answer\":\(row.answer),\"sum\":")?
+            pair.sum.json(&out, row.answer)?
+            codec.append(&out, ",\"mean\":")
+            pair.mean.json(&out, row.answer)?
+        }
+        codec.append(&out, "}\n")
+        return codec.write(&self.results, out.span())
+    }
+
+    mutating func aggregate(_ report: borrowing Report, _ step: Int, _ count: Int) -> Result<(),
+        l.Error> {
+        if !self.first {
+            codec.write(&self.summary, core.string_bytes(","))?
+        }
+        self.first = false
+        for overall in [false, true] {
+            var out = core.buffer<u8>(capacity: 1024)
+            emit(&out, "{\"step\":\(step),\"examples\":\(count),\"groups\":[")?
+            var included = false
+            for group in report.groups() {
+                if overall && (group.language.count() > 0 || group.category.count() > 0) {
+                    continue
+                }
+                if included {
+                    out.append(44)
+                }
+                included = true
+                group.json(&out)?
+            }
+            codec.append(&out, "]}\n")
+            if overall {
+                codec.write(&self.trajectory, out.span())?
+            } else {
+                codec.write(&self.summary, out.span())?
+            }
+        }
+        return .ok(())
+    }
+
+    public mutating func evaluate<S: l.Session,
+        M: data.LanguageModel>(
+            _ scorer: borrowing ModelScorer<M>,
+            _ session: inout S,
+            _ path: core.Array<u8>,
+            _ tokenizer: Encoder,
+            _ config: ScoringConfig,
+            fingerprint: u64,
+            step: Int
+        ) -> Result<(), l.Error> uses system.Files {
+        var report = Report.create()
+        var source = DatasetReader.open(path)?
+        while let item = source.next()? {
+            var sequences = core.buffer<Sequence>(capacity: item.candidates.count())
+            for target in item.candidates {
+                sequences.append(
+                    Sequence.encode(tokenizer, item.prompt, target, separate: config.separate)?
+                )
+            }
+            guard case .ok(let scores) = scorer.score(&session, sequences.span(), config: config) else {
+                io.eprint_line("Scoring failed at line \(item.line), step \(step).")
+                return .err(.invalid_data)
+            }
+            let pair = report.observe(item, scores.candidates.span())?
+            self.record(step, item, sequences.span(), scores, pair)?
+        }
+        if source.fingerprint != fingerprint || source.count == 0 {
+            io.eprint_line("The dataset changed during evaluation.")
+            return .err(.invalid_data)
+        }
+        return self.aggregate(report, step, source.count)
+    }
+
+    public mutating func finish() -> Result<(), l.Error> {
+        return codec.write(&self.summary, core.string_bytes("]}\n"))
+    }
+}

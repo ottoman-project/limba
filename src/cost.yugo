@@ -1,0 +1,15 @@
+extension Plan {
+    public func product_flops() -> f64 {
+        var total: f64 = 0
+        for d in self.calls {
+            if d.op == op_mm || d.op == op_bmm || d.op == op_vector {
+                total += 2.0 * f64(d.size.count()) * f64(d.source.cols)
+            } else if d.op == op_grouped {
+                total += 4.0 * f64(d.size.count()) * f64(d.sequence)
+            } else if d.op == op_group_vjp {
+                total += 10.0 * f64(d.source.count()) * f64(d.sequence)
+            }
+        }
+        return total
+    }
+}

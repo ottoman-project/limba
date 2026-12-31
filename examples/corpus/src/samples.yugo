@@ -1,0 +1,152 @@
+import core
+import system
+import text
+import io
+import limba as l
+import limba_models as models
+import limba_text as tokens
+import limba_train as train
+import limba_nn as nn
+import limba_io as codec
+
+struct SampleSettings {
+    var every: Int = 0
+    var requested: Bool = false
+    var prompts: core.Array<core.Array<u8>>
+    var opt: ModelOptions
+
+    static func create() -> SampleSettings {
+        let empty = literal("")
+        return SampleSettings(
+            prompts: core.freeze(core.buffer<core.Array<u8>>(capacity: 0)),
+            opt: ModelOptions(path: empty, output: empty, device: empty, adapter: empty)
+        )
+    }
+    mutating func parse(_ key: core.Array<u8>, _ value: core.Array<u8>) -> Result<(), l.Error> {
+        self.requested = true
+        if same(key, "--sample-every") {
+            self.every = integer(value)?
+        } else if same(key, "--sample-prompt") {
+            var prompts = core.copy_to_buffer(self.prompts)
+            prompts.append(value)
+            self.prompts = core.freeze(consume prompts)
+        } else if same(key, "--sample-max-new-tokens") {
+            self.opt.count = integer(value)?
+        } else if same(key, "--sample-temperature") {
+            self.opt.temperature = f32(real(value)?)
+        } else if same(key, "--sample-top-k") {
+            self.opt.top_k = integer(value)?
+        } else if same(key, "--sample-top-p") {
+            self.opt.top_p = f32(real(value)?)
+        } else if same(key, "--sample-seed") {
+            self.opt.seed = integer(value)?
+        } else {
+            return .err(.invalid_data)
+        }
+        return .ok(())
+    }
+    func texts() -> core.Array<core.Array<u8>> {
+        if self.prompts.count() == 0 {
+            return core.array_from<core.Array<u8>, 1>([literal("")])
+        }
+        return self.prompts
+    }
+    func json(_ out: inout core.Buffer<u8>) -> Result<(), l.Error> {
+        let opt = self.opt
+        append_json(
+            &out,
+            "{\"every\":\(self.every),\"max_new_tokens\":\(opt.count),\"seed\":\(opt.seed),\"temperature\":\(opt.temperature),\"top_k\":\(opt.top_k),\"top_p\":\(opt.top_p)}"
+        )?
+        return .ok(())
+    }
+}
+
+struct TrainingSampler<S: l.Session> {
+    let config: SampleSettings
+    let prompts: core.Array<core.Array<i32>>
+    let tokenizer: tokens.Bpe
+    let source: nn.StateDict
+    let params: nn.StateDict
+    var session: models.DecoderGenerationSession<S>
+
+    mutating func generate<T: l.Session>(
+        _ state: train.TrainState,
+        _ training: borrowing T,
+        _ dir: borrowing system.Directory
+    ) -> Result<(), l.Error> uses system.Clock, system.Entropy {
+        if state.step % self.config.every != 0 {
+            return .ok(())
+        }
+        let start = now()?
+        self.session.refresh(training, self.source, self.params)?
+        let result = decode_local(&self.session, self.prompts, self.config.opt, self.tokenizer)?
+        let texts = self.config.texts()
+        var out = core.buffer<u8>(capacity: 512)
+        for i in 0..<texts.count() {
+            let ids = result.tokens[i].span()
+            let bytes = self.tokenizer.decode_ids(ids, skip_special: true)?
+            var stream = tokens.Utf8Stream.create()
+            let completion = stream.push(bytes.span(), final: true)
+            let eos = Int(ids[ids.count - 1]) == self.tokenizer.vocabulary() + 1
+            append_json(
+                &out,
+                "{\"step\":\(state.step),\"training_tokens\":\(state.tokens),\"index\":\(i),\"sampling\":"
+            )?
+            self.config.json(&out)?
+            codec.append(&out, ",\"prompt\":")
+            codec.json_text(&out, texts[i])
+            codec.append(&out, ",\"text\":")
+            codec.json_text(&out, completion)
+            codec.append(&out, ",\"tokens\":[")
+            for j in 0..<ids.count {
+                if j > 0 {
+                    out.append(44)
+                }
+                codec.decimal(&out, Int(ids[j]))
+            }
+            codec.append(&out, "],\"finish_reason\":")
+            codec.append(&out, if eos { "\"eos\"}\n" } else { "\"length\"}\n" })
+            var preview = core.buffer<u8>(capacity: 128)
+            codec.json_text(&preview, texts[i])
+            codec.append(&preview, " -> ")
+            codec.json_text(&preview, completion)
+            if case .ok(let value) = text.validate(preview.span()) {
+                print("sample step \(state.step) index \(i) \(value)")
+            }
+        }
+        let name = train.step_file(state.step, suffix: ".jsonl")
+        train.save(dir, name: name.span(), bytes: out.span())?
+        print("sampling step \(state.step) ms \(elapsed(start, now()?))")
+        return .ok(())
+    }
+}
+
+struct SampleLogger<S: l.Session>: train.Callback {
+    var logger: train.RunLogger
+    var sampler: TrainingSampler<S>
+    let dir: system.Directory
+
+    func managed() -> Bool {
+        return true
+    }
+    func profile(_ update: Int) -> Optional<l.Mode> {
+        return self.logger.profile(update)
+    }
+    mutating func notify(_ event: train.Event) -> Result<train.Request, l.Error> {
+        return self.logger.notify(event)
+    }
+    mutating func snapshot<T: l.Session>(
+        _ trainer: borrowing train.Trainer,
+        _ session: borrowing T,
+        best: Bool
+    ) -> Result<(), l.Error> uses system.Entropy {
+        return self.logger.snapshot(trainer, session, best: best)
+    }
+    func samples(_ step: Int) -> Bool {
+        return step % self.sampler.config.every == 0
+    }
+    mutating func after_update<T: l.Session>(_ state: train.TrainState, _ session: borrowing T)
+        -> Result<(), l.Error> uses system.Clock, system.Entropy {
+        return self.sampler.generate(state, session, self.dir)
+    }
+}

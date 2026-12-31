@@ -1,0 +1,785 @@
+import core
+import system
+import limba as l
+import simd
+
+public protocol MatrixKernel {
+    func name() -> StaticString
+    func multiply(
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ y: WriteSpan<f32>,
+        _ m: Int,
+        _ n: Int,
+        _ k: Int,
+        left: Bool,
+        right: Bool
+    ) -> Result<(), l.Error>
+}
+
+public struct CpuWeight: l.FrozenWeight {
+    let size: l.Shape
+    let data: core.Array<f32>
+    public func shape() -> l.Shape {
+        return self.size
+    }
+}
+
+enum CpuSlot {
+    case local(core.Buffer<f32>)
+    case frozen(core.Array<f32>)
+
+    func span() -> ReadSpan<f32> from self {
+        switch borrow self {
+            case .local(let data):
+                return data.pointee.span()
+            case .frozen(let data):
+                return data.pointee.span()
+        }
+    }
+    mutating func mutable_span() -> WriteSpan<f32> from self {
+        switch inout self {
+            case .local(let data):
+                return data.pointee.mutable_span()
+            case .frozen(_):
+                core.panic("attempted write to a frozen weight")
+        }
+    }
+}
+
+public struct Cpu: l.WeightBackend {
+    public let workers: Int = 1
+    public let active_wait: Bool = true
+    public let matrix: Optional<Shared<any MatrixKernel>> = .none
+    public typealias Engine = CpuSession
+    public func name() -> StaticString {
+        if let provider = self.matrix {
+            return provider.pointee.name()
+        }
+        return "limba.cpu"
+    }
+    public func supports(_ op: Int) -> Bool {
+        return op >= l.op_input && op <= l.op_labels
+    }
+    public func storage(_ original: l.Plan) -> Result<l.StorageEstimate, l.Error> {
+        if self.workers < 1 || self.workers > 64 {
+            return .err(.invalid_data)
+        }
+        let native = if let _ = self.matrix { true } else { false }
+        let (plan, _) = prepare_code(original, native: native)?
+        let space = WorkerSpace.measure(plan, self.workers, native: native)
+        return .ok(plan.estimate(workspace: space.bytes(self.workers)))
+    }
+    public typealias Weight = CpuWeight
+    public func shared_host_bytes(_ matrix: l.Matrix) -> Int {
+        return if matrix.is_dense() { matrix.size.count() * 4 } else { 0 }
+    }
+    public func freeze(_ matrix: l.Matrix) -> Result<CpuWeight, l.Error> {
+        return .ok(CpuWeight(size: matrix.size, data: matrix.dense()))
+    }
+    public func prepare(_ original: l.Plan) -> Result<CpuSession, l.Error> {
+        let empty = core.buffer<l.WeightBinding<CpuWeight>>(capacity: 0)
+        return self.prepare_shared(original, empty.span())
+    }
+    public func prepare_shared(
+        _ original: l.Plan,
+        _ weights: ReadSpan<l.WeightBinding<CpuWeight>>
+    ) -> Result<CpuSession, l.Error> {
+        if self.workers < 1 || self.workers > 64 {
+            return .err(.invalid_data)
+        }
+        let native = if let _ = self.matrix { true } else { false }
+        let (placed, code) = prepare_code(original, native: native)?
+        let plan = placed.with_weights(weights)?
+        var slots = core.buffer<CpuSlot>(capacity: plan.slots.count())
+        for i in 0..<plan.slots.count() {
+            let index = plan.weight_index(i)
+            if index >= 0 {
+                slots.append(.frozen(weights[index].weight.data))
+                continue
+            }
+            let size = plan.slots[i]
+            guard let data = core.try_buffer_zeroed<f32>(
+                count: size.count(),
+                allocator: core.system_allocator()
+            ) else {
+                return .err(.exhausted)
+            }
+            slots.append(.local(consume data))
+        }
+        for call in plan.calls {
+            if !self.supports(call.op) {
+                return .err(.unsupported)
+            }
+        }
+        return .ok(
+            CpuSession(
+                code_: code,
+                state_: l.Bindings.create(plan),
+                matrix_: self.matrix,
+                workers_: WorkerPool.create(
+                    plan,
+                    self.workers,
+                    native: native,
+                    active_wait: self.active_wait && !native
+                )?,
+                slots_: consume slots
+            )
+        )
+    }
+}
+
+public struct CpuSession: l.Session {
+    let code_: core.Array<Instruction>
+    public func storage() -> l.StorageEstimate {
+        return self.state_.program.estimate(workspace: self.workers_.bytes)
+    }
+    public func inspect(json: Bool = false) {
+        let plan = self.state_.program
+        plan.inspect(
+            "cpu",
+            workspace: self.workers_.bytes,
+            dispatches: self.code_.count(),
+            json: json
+        )
+        for e in self.code_ {
+            let d = if e.folded ==
+                l.op_softmax { attention_call(plan.calls, e.index) } else { plan.calls[e.index] }
+            let name = self.kernel(d, e.folded)
+            let fold = if e.left || e.right { l.op_transpose } else { e.folded }
+            d.report(name, e.index, folded: fold, json: json)
+        }
+    }
+    func kernel(_ d: l.Dispatch, _ folded: Int) -> StaticString {
+        if folded == l.op_adam_first {
+            return "adamw"
+        }
+        var name: StaticString = "element"
+        if d.op == l.op_mm {
+            if let _ = self.matrix_ {
+                name = "provider"
+            } else {
+                name = if packs_product(d) { "packed_product" } else { "product" }
+            }
+        } else if d.op == l.op_grouped {
+            name = if packable(d) { "grouped_rows" } else { "attend" }
+        } else if d.op == l.op_group_vjp {
+            name = "reverse_head"
+        } else if d.op == l.op_bmm {
+            name = "batched_product"
+        } else if d.op >= l.op_pack {
+            name = "rank_point"
+        } else if row_operation(d.op) {
+            name = "rows_kernel"
+        } else if d.op >= l.op_lookup {
+            name = "transformer"
+        } else if d.op >= l.op_adam_first {
+            name = "adam"
+        }
+        return name
+    }
+    public func dispatch_count() -> Int {
+        return self.code_.count()
+    }
+    var state_: l.Bindings
+    let matrix_: Optional<Shared<any MatrixKernel>>
+    var workers_: WorkerPool
+    var slots_: core.Buffer<CpuSlot>
+    public mutating func upload_words(_ input: l.Value, _ tensor: l.Matrix) -> Result<(), l.Error> {
+        let i = self.state_.bind(input, tensor.size)?
+        let values = tensor.dense()
+        if !core.copy_elements(self.slots_[i].mutable_span(), from: values.span()) {
+            return .err(.shape)
+        }
+        return .ok(())
+    }
+    public mutating func seed_cache(
+        _ index: Int, from source: borrowing CpuSession,
+        value: l.Value
+    ) -> Result<(), l.Error> {
+        let dest = self.state_.program.cache_slot(index, value.size)?
+        let origin = source.state_.read(value)?
+        let input = source.slots_[origin].span()
+        let target = self.slots_[dest].mutable_span()
+        return self.state_.seed(value, input, consume target)
+    }
+    public func download_words(_ output: l.Value) -> Result<l.Matrix, l.Error> {
+        let i = self.state_.read(output)?
+        return output.snapshot(self.slots_[i].span())
+    }
+    public mutating func advance(_ input: l.Value, _ output: l.Value) -> Result<(), l.Error> {
+        let pair = self.state_.move(input, output)?
+        core.swap_at(self.slots_.mutable_span(), pair.0, pair.1)
+        return .ok(())
+    }
+    public mutating func run(_ mode: l.Mode) -> Result<(), l.Error> {
+        let end = self.state_.program.calls.count()
+        return self.execute(mode, end)
+    }
+    public mutating func run_prefix(through output: l.Value, mode: l.Mode) -> Result<(), l.Error> {
+        let end = self.state_.prefix_end(output)?
+        return self.execute(mode, end)
+    }
+    // Prefixes may end on either retained moment. Expand just that last
+    // triplet, leaving the prepared schedule intact for normal replays.
+    func commands(_ count: Int) -> core.Array<Instruction> {
+        let calls = self.state_.program.calls
+        if count == 0 || count == calls.count() {
+            return self.code_
+        }
+        let op = calls[count - 1].op
+        if op != l.op_adam_first && op != l.op_adam_second {
+            return self.code_
+        }
+        var code = core.buffer<Instruction>(capacity: self.code_.count() + 1)
+        for e in self.code_ {
+            if e.index >= count {
+                if e.folded == l.op_adam_first && e.index - 2 < count {
+                    for i in e.index - 2..<count {
+                        code.append(Instruction(index: i, a: calls[i].a, b: calls[i].b))
+                    }
+                }
+                break
+            }
+            code.append(e)
+        }
+        return core.freeze(consume code)
+    }
+    mutating func execute(_ mode: l.Mode, _ count: Int) -> Result<(), l.Error> {
+        self.state_.begin()?
+        let program = self.state_.program.calls
+        let code = self.commands(count)
+        for entry in code {
+            let index = entry.index
+            if index >= count {
+                break
+            }
+            self.invoke(entry, program)?
+        }
+        if count == self.state_.program.calls.count() {
+            self.state_.finish()
+        } else {
+            self.state_.finish_prefix(count)
+        }
+        return .ok(())
+    }
+    mutating func invoke(_ entry: Instruction, _ program: core.Array<l.Dispatch>) -> Result<(),
+        l.Error> {
+        let index = entry.index
+        if entry.folded == l.op_adam_first {
+            fused_adam(
+                self.workers_.pool,
+                program[index - 2],
+                program[index - 1],
+                program[index],
+                self.slots_.mutable_span()
+            )
+            return .ok(())
+        }
+        let call = if entry.folded ==
+            l.op_softmax { attention_call(program, index) } else { program[index] }
+        let (before, rest) = core.split_write(self.slots_.mutable_span(), at: call.out)
+        let (dest, after) = core.split_write(consume rest, at: 1)
+        let low = core.read_only(consume before)
+        let high = core.read_only(consume after)
+        let a = if entry.a < call.out {
+            low[entry.a].span()
+        } else { high[entry.a - call.out - 1].span() }
+        let b = if entry.b < call.out {
+            low[entry.b].span()
+        } else { high[entry.b - call.out - 1].span() }
+        if call.op >= l.op_pack {
+            let info = self.state_.program.metadata.span()
+            let c = if call.c < call.out {
+                low[call.c].span()
+            } else { high[call.c - call.out - 1].span() }
+            if call.op == l.op_bmm {
+                let m = call.arg
+                let n = call.size.cols
+                let k = call.source.cols
+                let start = call.meta
+                write_chunks(
+                    self.workers_.pool,
+                    dest[0].mutable_span(),
+                    grain: m *
+                        n,
+                    reverse: false,
+                    { [a, b, info, m, n, k, start] (out: WriteSpan<f32>, offset: Int, worker: Int)
+                            -> () in
+                        let at = start + 1 + 2 * (offset / (m * n))
+                        let left = info[at]
+                        let right = info[at + 1]
+                        product(
+                            a[left..<left + m * k],
+                            b[right..<right + k * n],
+                            consume out,
+                            m,
+                            n,
+                            k
+                        )
+                        return ()
+                    }
+                )
+            } else {
+                let out = dest[0].mutable_span()
+                for j in 0..<out.count {
+                    out[j] = l.rank_point(
+                        call.op,
+                        j,
+                        a,
+                        b,
+                        c,
+                        info,
+                        call.meta,
+                        call.size.cols,
+                        call.source.cols,
+                        call.arg
+                    )
+                }
+            }
+            return .ok(())
+        }
+        if call.op == l.op_mm {
+            if let provider = self.matrix_ {
+                provider.pointee.multiply(
+                    a,
+                    b,
+                    dest[0].mutable_span(),
+                    call.size.rows,
+                    call.size.cols,
+                    call.source.cols,
+                    left: entry.left,
+                    right: entry.right
+                )?
+                return .ok(())
+            }
+        }
+        if call.op >= l.op_adam_first && call.op <= l.op_group_reduce {
+            let c = if call.c < call.out {
+                low[call.c].span()
+            } else { high[call.c - call.out - 1].span() }
+            let d = if call.d < call.out {
+                low[call.d].span()
+            } else { high[call.d - call.out - 1].span() }
+            if call.op == l.op_group_vjp {
+                let seed = if call.seed <
+                    call.out {
+                    low[call.seed].span()
+                } else { high[call.seed - call.out - 1].span() }
+                self.workers_.reverse_group(call, a, b, c, d, seed, dest[0].mutable_span())?
+            } else if call.op == l.op_group_reduce {
+                collapse_heads(call, a, dest[0].mutable_span())
+            } else if vector_panels(call) > 0 {
+                self.workers_.vectors(call, a, b, dest[0].mutable_span())
+            } else if packable(call) {
+                self.workers_.grouped(call, a, b, c, d, dest[0].mutable_span())?
+            } else if call.op >= l.op_lookup {
+                transformer(self.workers_.pool, call, a, b, c, d, dest[0].mutable_span())?
+            } else {
+                update(self.workers_.pool, call, a, b, c, d, dest[0].mutable_span())
+            }
+        } else if row_operation(call.op) {
+            self.workers_.run(
+                call,
+                a,
+                b,
+                dest[0].mutable_span(),
+                left: entry.left,
+                right: entry.right,
+                mask: entry.mask
+            )
+        } else if call.op == l.op_sum_cols {
+            let threads = self.workers_.pool.threads()
+            let rows = call.source.rows
+            let cols = call.source.cols
+            let square = entry.folded == l.op_multiply
+            if threads > 1 && rows >= 4 * threads && a.count / threads >= 8192 {
+                let grain = ((rows - 1) / (4 * threads) + 1) * 4
+                write_chunks(
+                    self.workers_.pool,
+                    dest[0].mutable_span(),
+                    grain: grain,
+                    reverse: false,
+                    { [a, cols, square] (out: WriteSpan<f32>, offset: Int, worker: Int) -> () in
+                        let first = offset * cols
+                        let end = first + out.count * cols
+                        reduce_rows(a[first..<end], consume out, cols, square)
+                        return ()
+                    }
+                )
+            } else {
+                reduce_rows(a, dest[0].mutable_span(), cols, square)
+            }
+        } else if entry.folded == l.op_pad {
+            add_padded(program[entry.producer], a, b, dest[0].mutable_span())
+        } else {
+            dispatch(call, a, b, dest[0].mutable_span(), entry.folded)
+        }
+        return .ok(())
+    }
+    public mutating func profile(_ mode: l.Mode, through: Optional<l.Value> = .none)
+        -> Result<l.Profile, l.Error> uses system.Clock {
+        let plan = self.state_.program
+        let count = if let stop = through {
+            self.state_.prefix_end(stop)?
+        } else { plan.calls.count() }
+        self.state_.begin()?
+        let code = self.commands(count)
+        var recorder = l.Recorder.begin(capacity: code.count())?
+        var dispatches = 0
+        for e in code {
+            if e.index >= count {
+                break
+            }
+            let start = l.profile_clock()?
+            self.invoke(e, plan.calls)?
+            let end = l.profile_clock()?
+            let d = if e.folded ==
+                l.op_softmax { attention_call(plan.calls, e.index) } else { plan.calls[e.index] }
+            let fold = if e.left || e.right { l.op_transpose } else { e.folded }
+            recorder.record(
+                d,
+                index: e.index,
+                kernel: self.kernel(d, e.folded),
+                folded: fold, from: start,
+                to: end
+            )
+            dispatches += 1
+        }
+        let end = l.profile_clock()?
+        self.state_.finish_prefix(count)
+        return .ok(
+            recorder.finish(
+                plan,
+                "cpu",
+                mode,
+                calls: count,
+                dispatches: dispatches,
+                workspace: self.workers_.bytes,
+                end: end
+            )
+        )
+    }
+}
+
+func update(
+    _ pool: borrowing RowPool,
+    _ call: l.Dispatch,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ d: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) {
+    let threads = pool.threads()
+    if threads > 1 && y.count / threads >= 8192 {
+        let grain = (y.count - 1) / (2 * threads) + 1
+        write_chunks(
+            pool,
+            consume y,
+            grain: grain,
+            reverse: false,
+            { [call, a, b, c, d] (part: WriteSpan<f32>, start: Int, worker: Int) -> () in
+                let end = start + part.count
+                let v = if call.op == l.op_adam_weight { c[start..<end] } else { c }
+                update_chunk(call, a[start..<end], b[start..<end], v, d, consume part)
+                return ()
+            }
+        )
+    } else {
+        update_chunk(call, a, b, c, d, consume y)
+    }
+}
+
+func update_chunk(
+    _ call: l.Dispatch,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ d: ReadSpan<f32>,
+    _ y: WriteSpan<f32>
+) {
+    let x = a[0..<y.count]
+    let z = b[0..<y.count]
+    if call.op == l.op_adam_weight {
+        let v = c[0..<y.count]
+        let step = d[0]
+        let correction = d[1]
+        let shrink = if d.count == 3 { d[2] } else { call.factor }
+        for i in 0..<y.count {
+            y[i] = l.adam_weight(x[i], z[i], v[i], step, correction, shrink)
+        }
+    } else {
+        let clip = c[0]
+        if call.op == l.op_adam_first {
+            for i in 0..<y.count {
+                y[i] = l.first_moment(x[i], z[i] * clip)
+            }
+        } else {
+            for i in 0..<y.count {
+                y[i] = l.second_moment(x[i], z[i] * clip)
+            }
+        }
+    }
+}
+
+func row_operation(_ op: Int) -> Bool {
+    return op == l.op_mm || op == l.op_transpose || op == l.op_gelu || op == l.op_gelu_grad ||
+        (op >= l.op_log_probs && op <= l.op_norm_grad)
+}
+
+func rows_kernel(
+    _ d: l.Dispatch,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ tiles: ReadSpan<Panel>,
+    _ scratch: WriteSpan<Float4>,
+    _ left: Bool,
+    _ mask: OperandMask,
+    _ y: WriteSpan<f32>,
+    _ first: Int,
+    _ last: Int
+) {
+    let w = d.size.cols
+    if d.op >= l.op_log_probs && d.op <= l.op_norm_grad {
+        var start_row = first
+        if d.op == l.op_norm || d.op == l.op_norm_grad || d.op == l.op_softmax_grad {
+            while start_row + 4 <= last {
+                let offset = start_row * w
+                let dst = (start_row - first) * w
+                let x = a[offset..<offset + 4 * w]
+                let dy = b[offset..<offset + 4 * w]
+                let out = inout y[dst..<dst + 4 * w]
+                if d.op == l.op_softmax_grad {
+                    softmax_grad_four(x, dy, consume out, w)
+                } else {
+                    normalize_four(x, dy, consume out, w, d.op == l.op_norm_grad)
+                }
+                start_row += 4
+            }
+        }
+        for r in start_row..<last {
+            let offset = r * w
+            let dst = (r - first) * w
+            let x = a[offset..<offset + w]
+            let row = inout y[dst..<dst + w]
+            if d.op == l.op_norm || d.op == l.op_norm_grad {
+                normalize(x, b[offset..<offset + w], consume row, d.op == l.op_norm_grad)
+            } else if d.op == l.op_log_grad || d.op == l.op_softmax_grad {
+                softmax_grad(x, b[offset..<offset + w], consume row, d.op == l.op_log_grad)
+            } else {
+                let start = if d.arg > 0 { r - r % d.arg } else { 0 }
+                let end = if d.arg > 0 { r + 1 } else { w }
+                softmax(x, consume row, start, end, d.op == l.op_log_probs)
+            }
+        }
+        return
+    }
+    if d.op == l.op_mm {
+        let k = d.source.cols
+        if tiles.count > 0 {
+            packed_product(
+                a,
+                tiles,
+                consume scratch,
+                inout y[0..<y.count],
+                first,
+                last,
+                d,
+                left,
+                mask
+            )
+            if d.arg > 0 {
+                for r in first..<last {
+                    let offset = (r - first) * w
+                    let row = inout y[offset..<offset + w]
+                    scaled_causal(consume row, r - r % d.arg, r + 1, d.factor, d.bias)
+                }
+            }
+        } else {
+            product(a[first * k..<last * k], b, consume y, last - first, w, k)
+        }
+    } else if d.op == l.op_transpose {
+        var r = first
+        while r + 4 <= last {
+            let out = (r - first) * w
+            let (y0, rest) = core.split_write(inout y[out..<out + 4 * w], at: w)
+            let (y1, pair) = core.split_write(consume rest, at: w)
+            let (y2, y3) = core.split_write(consume pair, at: w)
+            for j in 0..<w {
+                let v = simd.load<f32, 4>(a, at: j * d.source.cols + r)
+                y0[j] = v.lanes[0]
+                y1[j] = v.lanes[1]
+                y2[j] = v.lanes[2]
+                y3[j] = v.lanes[3]
+            }
+            r += 4
+        }
+        for row in r..<last {
+            for j in 0..<w {
+                y[(row - first) * w + j] = a[j * d.source.cols + row]
+            }
+        }
+    } else {
+        let start = first * w
+        let end = (last - first) * w
+        var j = 0
+        while j + 8 <= end {
+            let x = simd.load<f32, 8>(a, at: start + j)
+            let z = gelu(x, b, start + j, d.op == l.op_gelu_grad)
+            simd.store(z, into: inout y[j..<j + 8], at: 0)
+            j += 8
+        }
+        for item in j..<end {
+            y[item] = l.point(d.op, start + item, a, b, w, w, 0, 1, 0)
+        }
+    }
+}
+
+// Outside the head, adding +0 turns -0 into +0 just as dense padding would.
+func add_padded(_ pad: l.Dispatch, _ a: ReadSpan<f32>, _ b: ReadSpan<f32>, _ y: WriteSpan<f32>) {
+    let w = pad.size.cols
+    let offset = pad.arg
+    let cols = pad.source.cols
+    for r in 0..<pad.size.rows {
+        let base = r * w
+        let src = a[base..<base + w]
+        let dst = inout y[base..<base + w]
+        let extra = b[r * cols..<r * cols + cols]
+        for i in 0..<offset {
+            dst[i] = src[i] + 0
+        }
+        for i in 0..<cols {
+            dst[offset + i] = src[offset + i] + extra[i]
+        }
+        for i in offset + cols..<w {
+            dst[i] = src[i] + 0
+        }
+    }
+}
+
+func dispatch(
+    _ d: l.Dispatch,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: WriteSpan<f32>,
+    _ folded: Int
+) {
+    let w = d.size.cols
+    if folded == l.op_expand_rows {
+        let z = b[0..<w]
+        for r in 0..<d.size.rows {
+            let start = r * w
+            let src = a[start..<start + w]
+            let dst = inout y[start..<start + w]
+            if d.op == l.op_add {
+                for j in 0..<w {
+                    dst[j] = src[j] + z[j]
+                }
+            } else {
+                for j in 0..<w {
+                    dst[j] = src[j] * z[j]
+                }
+            }
+        }
+    } else if d.op == l.op_detach || d.op == l.op_custom {
+        let copied = core.copy_elements(consume y, from: a)
+        assert(copied)
+    } else if d.op == l.op_add {
+        let x = a[0..<y.count]
+        let z = b[0..<y.count]
+        for i in 0..<y.count {
+            y[i] = x[i] + z[i]
+        }
+    } else if d.op == l.op_multiply {
+        let x = a[0..<y.count]
+        let z = b[0..<y.count]
+        for i in 0..<y.count {
+            y[i] = x[i] * z[i]
+        }
+    } else if d.op == l.op_affine {
+        let x = a[0..<y.count]
+        for i in 0..<y.count {
+            y[i] = x[i] * d.factor + d.bias
+        }
+    } else if d.op == l.op_adam_inverse {
+        for i in 0..<y.count {
+            y[i] = 1.0 / (core.sqrt(a[i]) + 1e-8)
+        }
+    } else if d.op == l.op_sum_rows {
+        let dst = inout y[0..<w]
+        for j in 0..<w {
+            dst[j] = 0
+        }
+        for r in 0..<d.source.rows {
+            let first = r * w
+            let row = a[first..<first + w]
+            for j in 0..<w {
+                dst[j] += row[j]
+            }
+        }
+    } else if d.op == l.op_expand_cols {
+        for r in 0..<d.size.rows {
+            let v = a[r]
+            let first = r * w
+            for j in 0..<w {
+                y[first + j] = v
+            }
+        }
+    } else if d.op == l.op_expand_rows {
+        for r in 0..<d.size.rows {
+            let first = r * w
+            for j in 0..<w {
+                y[first + j] = a[j]
+            }
+        }
+    } else if d.op == l.op_slice || d.op == l.op_pad {
+        let pad = d.op == l.op_pad
+        if pad {
+            for i in 0..<y.count {
+                y[i] = 0
+            }
+        }
+        let src = if pad { 0 } else { d.arg }
+        let dst = if pad { d.arg } else { 0 }
+        let length = core.min(w, d.source.cols)
+        for r in 0..<d.size.rows {
+            let first = r * d.source.cols + src
+            let target = r * w + dst
+            let ok = core.copy_elements(
+                inout y[target..<target + length], from: a[first..<first + length]
+            )
+            assert(ok)
+        }
+    } else {
+        for i in 0..<y.count {
+            y[i] = l.point(d.op, i, a, b, w, d.source.cols, d.arg, d.factor, d.bias)
+        }
+    }
+}
+
+func reduce_rows(_ a: ReadSpan<f32>, _ y: WriteSpan<f32>, _ cols: Int, _ square: Bool) {
+    var r = 0
+    while r + 4 <= y.count {
+        let first = r * cols
+        let a0 = a[first..<first + cols]
+        let a1 = a[first + cols..<first + 2 * cols]
+        let a2 = a[first + 2 * cols..<first + 3 * cols]
+        let a3 = a[first + 3 * cols..<first + 4 * cols]
+        var sum: Float4 = [0.0; 4]
+        for j in 0..<cols {
+            let v: Float4 = [a0[j], a1[j], a2[j], a3[j]]
+            sum = sum + (if square { v * v } else { v })
+        }
+        simd.store(sum, into: inout y[r..<r + 4], at: 0)
+        r += 4
+    }
+    for row in r..<y.count {
+        var sum: f32 = 0
+        let first = row * cols
+        for v in a[first..<first + cols] {
+            sum += if square { v * v } else { v }
+        }
+        y[row] = sum
+    }
+}

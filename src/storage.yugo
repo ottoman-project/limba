@@ -1,0 +1,252 @@
+import core
+
+public struct StorageUse {
+    public let omitted: Bool = false
+    public let prefer_free_before: Int = -1
+    public let a: Int = -1
+    public let b: Int = -1
+    public let c: Int = -1
+    public let d: Int = -1
+}
+
+public struct StorageEstimate {
+    public let logical_bytes: Int
+    public let plan_bytes: Int
+    public var shared_bytes: Int = 0
+    public let workspace_bytes: Int
+    public let slots: Int
+    public let folded_values: Int
+    public func eliminated_bytes() -> Int {
+        return self.logical_bytes - self.plan_bytes
+    }
+    public func reserved_bytes() -> Int {
+        return self.plan_bytes + self.workspace_bytes
+    }
+}
+
+struct Placement: core.Columnar {
+    var reader: Int = -1
+    var physical: Int = -1
+}
+struct Interval: core.Columnar {
+    var end: Int
+    var next: Int = -1
+}
+extension Dispatch {
+    func mapped(_ x: Int, _ y: Int, _ z: Int, _ w: Int, _ gradient: Int, _ target: Int)
+        -> Dispatch {
+        return Dispatch(
+            op: self.op,
+            a: x,
+            b: y,
+            c: z,
+            d: w,
+            seed: gradient,
+            retained: self.retained,
+            out: target,
+            size: self.size,
+            source: self.source,
+            arg: self.arg,
+            factor: self.factor,
+            bias: self.bias,
+            meta: self.meta,
+            sequence: self.sequence,
+            index_words: self.index_words
+        )
+    }
+}
+
+extension Plan {
+    public func estimate(workspace: Int = 0) -> StorageEstimate {
+        return StorageEstimate(
+            logical_bytes: self.logical_bytes,
+            plan_bytes: self.bytes,
+            shared_bytes: self.shared_bytes(),
+            workspace_bytes: workspace,
+            slots: self.slots.count(),
+            folded_values: self.folded_values
+        )
+    }
+
+    // An omitted call keeps its index for prefix execution and profiling. Its
+    // out == -1 marks it as metadata only.
+    public func placed(_ uses: ReadSpan<StorageUse>, fuse_updates: Bool = false) -> Result<Plan,
+        Error> {
+        let n = self.calls.count()
+        let capacity = self.slots.count()
+        if let _ = self.frozen_ {
+            return .err(.invalid_binding)
+        }
+        if self.physical || uses.count != n {
+            return .err(.invalid_binding)
+        }
+        let region = core.region()
+        var life = region.columns<Placement>(capacity: capacity)
+        for _ in 0..<capacity {
+            life.append(Placement())
+        }
+        var end = core.buffer_repeating(-1, count: n)
+        var omitted = 0
+        var i = n
+        while i > 0 {
+            i -= 1
+            let d = self.calls[i]
+            let use = uses[i]
+            if use.omitted {
+                if d.retained || d.op == op_cache {
+                    return .err(.invalid_binding)
+                }
+                omitted += 1
+                continue
+            }
+            end[i] = if d.retained || d.op ==
+                op_cache { n } else { core.max(i, life[d.out].reader) }
+            life[d.out].reader = -1
+            if use.a >= 0 {
+                // A fused input may be the previous occupant of d.out. Close the
+                // new lifetime before marking that input live through this call.
+                if use.a >= capacity || use.b < 0 || use.b >= capacity || use.c < -1 || use.c >=
+                    capacity || use.d < -1 || use.d >= capacity || d.seed >= 0 {
+                    return .err(.invalid_binding)
+                }
+                for slot in [use.a, use.b, use.c, use.d] {
+                    if slot >= 0 && life[slot].reader < 0 {
+                        life[slot].reader = i
+                    }
+                }
+            } else {
+                for slot in [d.a, d.b, d.c, d.d, d.seed] {
+                    if slot >= 0 && life[slot].reader < 0 {
+                        life[slot].reader = i
+                    }
+                }
+            }
+        }
+
+        var pool = region.columns<Interval>(capacity: capacity)
+        var by_size = region.map<Int, Int>()
+        var sizes = core.buffer<Shape>(capacity: capacity)
+        var types = core.buffer<DType>(capacity: capacity)
+        var bytes = 0
+        if self.literals_ {
+            life[0].physical = 0
+            sizes.append(scalar())
+            types.append(.float32)
+            pool.append(Interval(end: n))
+            bytes = 4
+        }
+        for x in self.inputs {
+            let slot = self.storage[x.id]
+            life[slot].physical = sizes.count()
+            sizes.append(x.size)
+            types.append(x.dtype)
+            pool.append(Interval(end: n))
+            bytes += x.size.count() * x.dtype.bytes()
+        }
+        var calls = core.buffer<Dispatch>(capacity: n)
+        for j in 0..<n {
+            let d = self.calls[j]
+            let use = uses[j]
+            if use.omitted {
+                calls.append(d.mapped(-1, -1, -1, -1, -1, -1))
+                continue
+            }
+            let replaced = use.a >= 0
+            let a = life[if replaced { use.a } else { d.a }].physical
+            let b = life[if replaced { use.b } else { d.b }].physical
+            let c = if !replaced {
+                life[d.c].physical
+            } else if use.c >= 0 { life[use.c].physical } else { a }
+            let other = if !replaced {
+                life[d.d].physical
+            } else if use.d >= 0 { life[use.d].physical } else { b }
+            let seed = if d.seed < 0 { -1 } else { life[d.seed].physical }
+            if a < 0 || b < 0 || c < 0 || other < 0 || (d.seed >= 0 && seed < 0) {
+                return .err(.invalid_binding)
+            }
+            let size = self.slots[d.out]
+            let dtype = self.types[d.out]
+            let count = size.count()
+            var target = sizes.count()
+            let head = if let found = by_size.get(count) { found.pointee } else { -1 }
+            if d.op != op_cache {
+                var k = head
+                var preferred = false
+                while k >= 0 {
+                    if pool[k].end < j && types[k] == dtype {
+                        let early = pool[k].end < use.prefer_free_before
+                        if early || !preferred {
+                            target = k
+                            preferred = early
+                        }
+                    }
+                    k = pool[k].next
+                }
+            }
+            if target == sizes.count() {
+                let cost = count * dtype.bytes()
+                if target == capacity || cost > self.bytes - bytes {
+                    return .err(.exhausted)
+                }
+                sizes.append(size)
+                types.append(dtype)
+                pool.append(Interval(end: end[j], next: head))
+                if end[j] < n {
+                    by_size.insert(count, target)
+                }
+                bytes += cost
+            } else {
+                pool[target].end = end[j]
+            }
+            life[d.out].physical = target
+            calls.append(d.mapped(a, b, c, other, seed, target))
+        }
+
+        // Resolve every alias by its writer. Looking up the last occupant
+        // of a portable slot would mislabel earlier views after recycling.
+        var storage = core.buffer_repeating(-1, count: self.values.count())
+        var bindings = core.buffer_repeating(-1, count: self.values.count())
+        var retained_view = core.buffer_repeating(false, count: sizes.count())
+        for id in 0..<self.values.count() {
+            let old = self.storage[id]
+            if old < 0 {
+                continue
+            }
+            let ready = self.ready_[id]
+            let slot = if ready == 0 { life[old].physical } else { calls[ready - 1].out }
+            storage[id] = slot
+            if self.bindings_[id] >= 0 {
+                if slot < 0 {
+                    return .err(.invalid_binding)
+                }
+                bindings[id] = slot
+                retained_view[slot] = self.retained_view_[old]
+            }
+        }
+        return .ok(
+            Plan(
+                calls: core.freeze(consume calls),
+                slots: core.freeze(consume sizes),
+                inputs: self.inputs,
+                bytes: bytes,
+                logical_bytes: self.bytes,
+                folded_values: omitted,
+                physical: true,
+                fused_updates_: fuse_updates,
+                literals_: self.literals_,
+                graph_: self.graph_,
+                bindings_: core.freeze(consume bindings),
+                inputs_by_id_: self.inputs_by_id_,
+                ready_: self.ready_,
+                retained_view_: core.freeze(consume retained_view),
+                values: self.values,
+                operations: self.operations,
+                storage: core.freeze(consume storage),
+                types: core.freeze(consume types),
+                metadata: self.metadata,
+                aliases: self.aliases,
+                copied_bytes: self.copied_bytes
+            )
+        )
+    }
+}

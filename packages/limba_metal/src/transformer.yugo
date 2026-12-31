@@ -1,0 +1,675 @@
+import core
+import gpu
+import math
+import simd
+import limba as l
+
+@kernel
+func llama_point(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>,
+    _ op: Int,
+    _ w: Int,
+    _ h: Int,
+    _ factor: f32,
+    _ words: Bool
+) {
+    let i = Int(t.global_index.value)
+    if i < y.count() {
+        y.write(t.global_index, l.transformer_point(op, i, a, b, c, w, h, factor, words))
+    }
+}
+@kernel
+func llama_row(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ op: Int,
+    _ w: Int,
+    _ arg: Int,
+    _ epsilon: f32,
+    _ words: Bool
+) {
+    let lane = Int(t.local_index.value)
+    let row = Int(t.group_index.value)
+    let off = row * w
+    var j = lane
+    var partial: f32 = 0
+    if op == l.op_vector {
+        while j < w {
+            partial += a[j] * b[off + j]
+            j += 32
+        }
+        let dot = gpu.subgroup_sum(partial)
+        if lane == 0 {
+            unsafe {
+                y.write(row, dot)
+            }
+        }
+    } else if op == l.op_rms || op == l.op_rms_grad {
+        var cross: f32 = 0
+        while j < w {
+            let x = a[off + j]
+            partial += x * x
+            if op == l.op_rms_grad {
+                cross += x * b[j] * c[off + j]
+            }
+            j += 32
+        }
+        let inv = 1.0 / core.sqrt(gpu.subgroup_sum(partial) / f32(w) + epsilon)
+        let proj = gpu.subgroup_sum(cross) * inv * inv / f32(w)
+        j = lane
+        while j < w {
+            let i = off + j
+            let v = if op == l.op_rms_grad {
+                (c[i] * b[j] - a[i] * proj) * inv
+            } else { a[i] * inv * (if arg == 1 { b[j] } else { 1 }) }
+            unsafe {
+                y.write(i, v)
+            }
+            j += 32
+        }
+    } else {
+        let target = l.token_index(b[row], w, words)
+        var peak = core.f32_from_bits(0xff800000)
+        while j < w {
+            peak = core.maximum(peak, a[off + j])
+            j += 32
+        }
+        let top = gpu.subgroup_max(peak)
+        j = lane
+        while j < w {
+            partial += math.exp(a[off + j] - top)
+            j += 32
+        }
+        let z = gpu.subgroup_sum(partial)
+        let blank = if l.index_matches(b[row], -1, words) {
+            f32(0)
+        } else { core.f32_from_bits(0x7fc00000) }
+        if op == l.op_ce {
+            if lane == 0 {
+                let loss = if target >= 0 {
+                    (top - a[off + target]) + math.log(z)
+                } else { blank }
+                unsafe {
+                    y.write(row, loss)
+                }
+            }
+        } else {
+            j = lane
+            while j < w {
+                let label: f32 = if j == target { 1 } else { 0 }
+                let dx = if target >= 0 {
+                    (math.exp(a[off + j] - top) / z - label) * c[row]
+                } else { blank }
+                unsafe {
+                    y.write(off + j, dx)
+                }
+                j += 32
+            }
+        }
+    }
+}
+
+@kernel
+func saved_loss(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ ids: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ stats: gpu.UnsafeGridWrite<f32>,
+    _ w: Int,
+    _ words: Bool
+) {
+    let lane = Int(t.local_index.value)
+    let row = Int(t.group_index.value)
+    let off = row * w
+    var peak = core.f32_from_bits(0xff800000)
+    var j = lane
+    while j < w {
+        const for k in 0..<8 {
+            peak = core.maximum(peak, x[off + j + k * 32])
+        }
+        j += 256
+    }
+    let top = gpu.subgroup_max(peak)
+    var partial: f32 = 0
+    j = lane
+    while j < w {
+        const for k in 0..<8 {
+            partial += math.exp(x[off + j + k * 32] - top)
+        }
+        j += 256
+    }
+    let z = gpu.subgroup_sum(partial)
+    if lane == 0 {
+        let target = l.token_index(ids[row], w, words)
+        let loss = if target >= 0 {
+            (top - x[off + target]) +
+                math.log(z)
+        } else if l.index_matches(ids[row], -1, words) {
+            f32(0)
+        } else { core.f32_from_bits(0x7fc00000) }
+        unsafe {
+            y.write(row, loss)
+            stats.write(2 * row, top)
+            stats.write(2 * row + 1, z)
+        }
+    }
+}
+
+@kernel
+func saved_loss_grad(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ ids: ReadSpan<f32>,
+    _ dy: ReadSpan<f32>,
+    _ stats: ReadSpan<f32>,
+    _ dx: gpu.GridWrite<f32>,
+    _ words: Bool
+) {
+    let row = Int(t.position.y)
+    let target = l.token_index(ids[row], Int(t.grid_size.x), words)
+    let label: f32 = if Int(t.position.x) == target { 1 } else { 0 }
+    let top = stats[2 * row]
+    let z = stats[2 * row + 1]
+    let value = if target >= 0 {
+        (math.exp(x[Int(t.global_index.value)] - top) / z - label) *
+            dy[row]
+    } else if l.index_matches(ids[row], -1, words) {
+        f32(0)
+    } else { core.f32_from_bits(0x7fc00000) }
+    dx.write(t.global_index, value)
+}
+
+@kernel
+func append_kv(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ n: Int,
+    _ words: Bool
+) {
+    let i = Int(t.global_index.value)
+    if i < a.count {
+        let width = a.count / b.count
+        let stream = i / width
+        let row = l.token_index(b[stream], n, words)
+        if row >= 0 {
+            // Each stream owns n rows. A paused position (-1) writes nothing.
+            unsafe {
+                y.write((stream * n + row) * width + i % width, a[i])
+            }
+        }
+    }
+}
+
+@kernel
+func gqa(
+    _ t: gpu.ThreadInfo,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ w: Int,
+    _ h: Int,
+    _ replicas: Int,
+    _ cached: Bool,
+    _ sequence: Int,
+    _ words: Bool
+) {
+    let lane = Int(t.local_index.value)
+    let group = Int(t.group_index.value)
+    let stripes = (h + 63) / 64
+    let head = (group / stripes) % (w / h)
+    let row = (group / stripes) / (w / h)
+    let kv = w / replicas
+    let base = row * w + head * h
+    let pos = l.token_index(starts[row], sequence, words)
+    let first = if cached { row * sequence } else { row - row % sequence + pos }
+    let end = if cached { first + pos + 1 } else { row + 1 }
+    let scale = 1.0 / core.sqrt(f32(h))
+    let col = group % stripes * 64 + lane
+    var top = core.f32_from_bits(0xff800000)
+    var z: f32 = 0
+    var x: f32 = 0
+    var second: f32 = 0
+    if pos >= 0 && first < end {
+        for j in first..<end {
+            let offset = j * kv + (head / replicas) * h
+            var d = lane
+            var dot: f32 = 0
+            while d < h {
+                dot += q[base + d] * k[offset + d]
+                d += 32
+            }
+            let score = gpu.subgroup_sum(dot) * scale
+            let m = core.maximum(top, score)
+            let prev = math.exp(top - m)
+            let p = math.exp(score - m)
+            z = z * prev + p
+            top = m
+            if col < h {
+                x = x * prev + p * v[offset + col]
+            }
+            if col + 32 < h {
+                second = second * prev + p * v[offset + col + 32]
+            }
+        }
+    }
+    if col < h {
+        unsafe {
+            y.write(base + col, if cached && pos < 0 { 0 } else { x / z })
+        }
+    }
+    if col + 32 < h {
+        unsafe {
+            y.write(base + col + 32, if cached && pos < 0 { 0 } else { second / z })
+        }
+    }
+}
+
+// For a finite maximum the larger argument has weight one. The other
+// is below the maximum by the absolute gap. Keep exp(inf - inf) as NaN.
+func online_weights(_ top: f32, _ score: f32) -> (f32, f32, f32) {
+    let peak = core.maximum(top, score)
+    let weight = math.exp(-core.abs(score - top))
+    let unit = if core.is_finite(peak) { f32(1) } else { peak - peak }
+    let prior = if top == peak { unit } else { weight }
+    let prob = if score == peak { unit } else { weight }
+    return (peak, prior, prob)
+}
+
+@kernel
+func online64(
+    _ t: gpu.ThreadInfo,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ width: Int,
+    _ replicas: Int,
+    _ sequence: Int,
+    _ words: Bool
+) {
+    let lane = Int(t.subgroup_lane)
+    let group = Int(t.group_index.value) * Int(t.group_size.x / 32) + Int(t.subgroup_index)
+    let row = group / (width / 64)
+    let head = group % (width / 64)
+    let stride = width / replicas
+    let base = group * 64 + lane
+    let col = head / replicas * 64 + lane
+    let a = q[base]
+    let b = q[base + 32]
+    let pos = l.token_index(starts[row], row % sequence + 1, words)
+    var top = core.f32_from_bits(0xff800000)
+    var z: f32 = 0
+    var x0: f32 = 0
+    var x1: f32 = 0
+    if pos >= 0 {
+        let first = row - row % sequence + pos
+        var offset = first * stride
+        let last = row * stride
+        assert(
+            stride >= 64 && col + 32 < stride && last + stride <= k.count && k.count == v.count
+        )
+        while offset <= last {
+            let p = offset &+ col
+            var dot: f32 = 0
+            dot += a * k[p]
+            dot += b * k[p &+ 32]
+            let score = gpu.subgroup_sum(dot) * 0.125
+            let (m, prior, prob) = online_weights(top, score)
+            top = m
+            z = z * prior + prob
+            x0 = x0 * prior + prob * v[p]
+            x1 = x1 * prior + prob * v[p &+ 32]
+            offset = offset &+ stride
+        }
+    }
+    unsafe {
+        y.write(base, x0 / z)
+        y.write(base + 32, x1 / z)
+    }
+}
+
+@kernel
+func triple64(
+    _ t: gpu.ThreadInfo,
+    _ q: ReadSpan<f32>,
+    _ k: ReadSpan<f32>,
+    _ v: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ width: Int,
+    _ sequence: Int,
+    _ words: Bool
+) {
+    let lane = Int(t.local_index.value)
+    let group = Int(t.group_index.value)
+    let row = group / (width / 192)
+    let head = group % (width / 192)
+    let stride = width / 3
+    let base = group * 192 + lane
+    let col = head * 64 + lane
+    let pos = l.token_index(starts[row], row % sequence + 1, words)
+    let a0 = q[base + 0]
+    let b0 = q[base + 32]
+    var top0 = core.f32_from_bits(0xff800000)
+    var z0: f32 = 0
+    var x0: f32 = 0
+    var y0: f32 = 0
+    let a1 = q[base + 64]
+    let b1 = q[base + 96]
+    var top1 = core.f32_from_bits(0xff800000)
+    var z1: f32 = 0
+    var x1: f32 = 0
+    var y1: f32 = 0
+    let a2 = q[base + 128]
+    let b2 = q[base + 160]
+    var top2 = core.f32_from_bits(0xff800000)
+    var z2: f32 = 0
+    var x2: f32 = 0
+    var y2: f32 = 0
+    if pos >= 0 {
+        let first = row - row % sequence + pos
+        for j in first..<row + 1 {
+            let p = j * stride + col
+            let k0 = k[p]
+            let k1 = k[p + 32]
+            let v0 = v[p]
+            let v1 = v[p + 32]
+            let score0 = gpu.subgroup_sum(a0 * k0 + b0 * k1) * 0.125
+            let score1 = gpu.subgroup_sum(a1 * k0 + b1 * k1) * 0.125
+            let score2 = gpu.subgroup_sum(a2 * k0 + b2 * k1) * 0.125
+            let m0 = core.maximum(top0, score0)
+            let prior0 = math.exp(top0 - m0)
+            let prob0 = math.exp(score0 - m0)
+            top0 = m0
+            z0 = z0 * prior0 + prob0
+            x0 = x0 * prior0 + prob0 * v0
+            y0 = y0 * prior0 + prob0 * v1
+            let m1 = core.maximum(top1, score1)
+            let prior1 = math.exp(top1 - m1)
+            let prob1 = math.exp(score1 - m1)
+            top1 = m1
+            z1 = z1 * prior1 + prob1
+            x1 = x1 * prior1 + prob1 * v0
+            y1 = y1 * prior1 + prob1 * v1
+            let m2 = core.maximum(top2, score2)
+            let prior2 = math.exp(top2 - m2)
+            let prob2 = math.exp(score2 - m2)
+            top2 = m2
+            z2 = z2 * prior2 + prob2
+            x2 = x2 * prior2 + prob2 * v0
+            y2 = y2 * prior2 + prob2 * v1
+        }
+    }
+    // Each group owns 192 outputs, six distinct columns per lane.
+    unsafe {
+        y.write(base + 0, x0 / z0)
+        y.write(base + 32, y0 / z0)
+        y.write(base + 64, x1 / z1)
+        y.write(base + 96, y1 / z1)
+        y.write(base + 128, x2 / z2)
+        y.write(base + 160, y2 / z2)
+    }
+}
+
+typealias PartialHead = simd.Vector<f32, 4>
+@kernel
+func decode64(
+    _ t: gpu.ThreadInfo,
+    _ q: ReadSpan<f32>,
+    _ keys: ReadSpan<f32>,
+    _ values: ReadSpan<f32>,
+    _ starts: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ w: Int,
+    _ replicas: Int,
+    _ words: Bool,
+    _ scratch: gpu.GroupWrite<PartialHead, 256>
+) {
+    let local = Int(t.local_index.value)
+    let lane = local % 32
+    let group = Int(t.group_index.value)
+    let head = group % (w / 64)
+    let stream = group / (w / 64)
+    let kv = w / replicas
+    let capacity = keys.count / kv / starts.count
+    let end = l.token_index(starts[stream], capacity, words) + 1
+    let index = group * 64 + lane
+    let dest = stream * capacity * kv + head / replicas * 64 + lane
+    let q0 = q[index]
+    let q1 = q[index + 32]
+    // Paused streams still participate in the threadgroup barrier.
+    var top = if end == 0 { f32(0) } else { core.f32_from_bits(0xff800000) }
+    var total: f32 = 0
+    var x: f32 = 0
+    var y1: f32 = 0
+    var i = Int(t.subgroup_index)
+    assert(dest + 32 + (capacity - 1) * kv < keys.count && keys.count == values.count)
+    while i < end {
+        let p = i &* kv &+ dest
+        let dot = gpu.subgroup_sum(q0 * keys[p] + q1 * keys[p &+ 32]) * 0.125
+        let (peak, prior, beta) = online_weights(top, dot)
+        x = x * prior + values[p] * beta
+        y1 = y1 * prior + values[p &+ 32] * beta
+        total = total * prior + beta
+        top = peak
+        i += 8
+    }
+    let partial: PartialHead = [x, y1, top, total]
+    scratch.write(t.local_index, partial)
+    let parts = gpu.barrier(consume scratch)
+    if local < 32 {
+        var high = top
+        const for j in 1..<8 {
+            high = core.maximum(high, parts.read(j * 32 + local).lanes[2])
+        }
+        var a: f32 = 0
+        var b: f32 = 0
+        var weight: f32 = 0
+        const for j in 0..<8 {
+            let v = parts.read(j * 32 + local)
+            let scale = math.exp(v.lanes[2] - high)
+            a += v.lanes[0] * scale
+            b += v.lanes[1] * scale
+            weight += v.lanes[3] * scale
+        }
+        unsafe {
+            y.write(index, if end == 0 { 0 } else { a / weight })
+            y.write(index + 32, if end == 0 { 0 } else { b / weight })
+        }
+    }
+}
+
+@kernel
+func embedding_lookup(
+    _ t: gpu.ThreadInfo,
+    _ table: ReadSpan<f32>,
+    _ ids: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>,
+    _ rows: Int,
+    _ words: Bool
+) {
+    let row = l.token_index(ids[Int(t.position.y)], rows, words)
+    let value = if row >= 0 {
+        table[row * Int(t.grid_size.x) +
+                Int(t.position.x)]
+    } else { core.f32_from_bits(0x7fc00000) }
+    y.write(t.global_index, value)
+}
+
+// The first occurrence of an ID owns the row and sums later occurrences in input
+// order to preserve f32 rounding without atomics.
+@kernel
+func clear_embedding(_ t: gpu.ThreadInfo, _ y: gpu.GridWrite<f32>) {
+    if Int(t.global_index.value) < y.count() {
+        y.write(t.global_index, 0)
+    }
+}
+
+func link_scatter(_ d: l.Dispatch) -> Bool {
+    return d.op == l.op_scatter && d.index_words && d.source.rows >= 128 && d.source.rows <= 4096 &&
+        d.size.cols >= 64 && d.size.rows >= 64
+}
+
+@kernel
+func link_tokens(_ t: gpu.ThreadInfo, _ ids: ReadSpan<f32>, _ links: gpu.UnsafeGridWrite<f32>) {
+    let i = t.group_index.value
+    let id = core.bit_pattern32(ids[Int(i)])
+    let end = u32(ids.count)
+    var first = true
+    var next = end
+    var j = t.subgroup_lane
+    while j < end {
+        if core.bit_pattern32(ids[Int(j)]) == id {
+            if j > i {
+                next = j
+                break
+            }
+            if j < i {
+                first = false
+            }
+        }
+        j += 32
+    }
+    let owner = gpu.subgroup_all(first)
+    let target = f32(gpu.subgroup_min(next))
+    if t.subgroup_lane == 0 {
+        unsafe {
+            links.write(Int(i), if owner { target } else { -target })
+        }
+    }
+}
+
+// Signed links are exact in f32 for at most 4,096 tokens. The
+// positive link starts the row, and ids.count ends each chain.
+@kernel
+func linked_embedding(
+    _ t: gpu.ThreadInfo,
+    _ source: ReadSpan<f32>,
+    _ ids: ReadSpan<f32>,
+    _ links: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ rows: Int
+) {
+    let token = Int(t.position.y)
+    let row = l.token_index(ids[token], rows, true)
+    if row >= 0 && links[token] > 0 {
+        let col = Int(t.position.x)
+        let cols = Int(t.grid_size.x)
+        var sum: f32 = 0
+        var j = token
+        while j < ids.count {
+            sum += source[j * cols + col]
+            j = Int(core.abs(links[j]))
+        }
+        unsafe {
+            y.write(row * cols + col, sum)
+        }
+    }
+}
+
+@kernel
+func scatter_embedding(
+    _ t: gpu.ThreadInfo,
+    _ source: ReadSpan<f32>,
+    _ ids: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ cols: Int,
+    _ rows: Int,
+    _ words: Bool
+) {
+    let i = Int(t.global_index.value)
+    if i < source.count {
+        let token = i / cols
+        let col = i % cols
+        let id = ids[token]
+        let row = l.token_index(id, rows, words)
+        if row >= 0 {
+            var first = true
+            for j in 0..<token {
+                if l.index_matches(ids[j], row, words) {
+                    first = false
+                    break
+                }
+            }
+            if first {
+                var sum: f32 = 0
+                for j in token..<ids.count {
+                    if l.index_matches(ids[j], row, words) {
+                        sum += source[j * cols + col]
+                    }
+                }
+                unsafe {
+                    y.write(row * cols + col, sum)
+                }
+            }
+        }
+    }
+}
+
+@kernel
+func project_four(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ matrix: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>,
+    _ cols: Int,
+    _ width: Int,
+    _ batch: Int
+) {
+    let group = Int(t.group_index.value)
+    let col = group % cols
+    let row = group / cols * 4
+    let lane = Int(t.local_index.value)
+    var a: f32 = 0
+    var b: f32 = 0
+    var c: f32 = 0
+    var d: f32 = 0
+    var j = lane
+    while j < width {
+        let weight = matrix[col * width + j]
+        let i = row * width + j
+        a += x[i] * weight
+        if row + 1 < batch {
+            b += x[i + width] * weight
+        }
+        if row + 2 < batch {
+            c += x[i + 2 * width] * weight
+        }
+        if row + 3 < batch {
+            d += x[i + 3 * width] * weight
+        }
+        j += 32
+    }
+    let r0 = gpu.subgroup_sum(a)
+    let r1 = gpu.subgroup_sum(b)
+    let r2 = gpu.subgroup_sum(c)
+    let r3 = gpu.subgroup_sum(d)
+    if lane == 0 {
+        let index = row * cols + col
+        unsafe {
+            y.write(index, r0)
+            if row + 1 < batch {
+                y.write(index + cols, r1)
+            }
+            if row + 2 < batch {
+                y.write(index + 2 * cols, r2)
+            }
+            if row + 3 < batch {
+                y.write(index + 3 * cols, r3)
+            }
+        }
+    }
+}

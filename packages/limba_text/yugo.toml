@@ -1,0 +1,10 @@
+[package]
+name = "limba_text"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+limba = { path = "../.." }
+limba_io = { path = "../limba_io" }

@@ -1,0 +1,26 @@
+import gpu
+import core
+@kernel
+func update(_ t: gpu.ThreadInfo, _ y: gpu.GridWrite<f32>) {
+    y.write(t.global_index, 1.0)
+}
+func submit(_ batch: inout gpu.Batch, _ y: WriteSpan<gpu.DeviceBuffer<f32>>) {
+    batch.run(update, grid: (1, 1, 1), group: (1, 1, 1), y[0].write())
+}
+public func example() -> Int {
+    guard case .ok(let device) = gpu.Device.system() else {
+        return 1
+    }
+    guard case .ok(let output) = device.buffer<f32>(count: 1) else {
+        return 1
+    }
+    var buffers = core.buffer<gpu.DeviceBuffer<f32>>(capacity: 1)
+    buffers.append(consume output)
+    let work = device.submit { [slots = inout buffers] batch in
+        submit(&batch, slots.pointee.mutable_span())
+    }
+    if case .err(_) = gpu.wait(consume work) {
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,85 @@
+import core
+import gpu
+import io
+
+@kernel
+func columns<const Product: Bool,
+    const Steps: Int>(
+        _ t: gpu.ThreadInfo,
+        _ a: ReadSpan<f32>,
+        _ b: ReadSpan<f32>,
+        _ out: gpu.UnsafeGridWrite<f32>,
+        _ scratch: gpu.GroupWrite<f32, 512>
+    ) {
+    let width = u32(out.count())
+    assert(
+        width >= 16 && width % 16 == 0 && a.count == 1024 * Int(width) && a.count <= 67108864
+    )
+    assert(t.group_index.value < width / 16 && t.group_size.x == 512)
+    let base = t.group_index.value * 16
+    let local = t.local_index.value
+    let step = width * 32
+    var i = (local / 16) * width + base + local % 16
+    var sum: f32 = 0
+    while i < u32(a.count) {
+        const for j in 0..<Steps {
+            let k = Int(i &+ (u32(j) &* step))
+            sum += if Product { a[k] * b[k] } else { a[k] }
+        }
+        i = i &+ (step &* u32(Steps))
+    }
+    scratch.write(t.local_index, sum)
+    let partial = gpu.barrier(consume scratch)
+    let col = t.subgroup_index
+    let lane = t.subgroup_lane
+    let value = gpu.subgroup_sum(partial.read(Int(lane * 16 + col)))
+    if lane == 0 {
+        unsafe {
+            out.write(Int(base + col), value)
+        }
+    }
+}
+
+func probe<const Product: Bool, const Steps: Int>(_ device: borrowing gpu.Device) -> Result<(),
+    gpu.Error> {
+    var a = device.buffer<f32>(count: 1024 * 16)?
+    var b = device.buffer<f32>(count: 1024 * 16)?
+    var y = device.buffer<f32>(count: 16)?
+    let x = a.write()
+    let w = b.write()
+    for i in 0..<x.count {
+        x[i] = f32(i % 16 + 1)
+        w[i] = 2
+    }
+    print("product \(Product) steps \(Steps)")
+    device.run(
+        columns<Product,
+            Steps>,
+        grid: (512, 1, 1),
+        group: (512, 1, 1),
+        (a.read(), b.read(), y.write())
+    )?
+    let result = y.read()
+    for col in 0..<16 {
+        assert(result[col] == f32((col + 1) * (if Product { 2048 } else { 1024 })))
+    }
+    print("passed")
+    return .ok(())
+}
+
+func run() -> Result<(), gpu.Error> {
+    let device = gpu.Device.system()?
+    probe<false, 32>(device)?
+    probe<true, 4>(device)?
+    return probe<true, 32>(device)
+}
+
+func main() -> Int {
+    switch run() {
+        case .ok(_):
+            return 0
+        case .err(let e):
+            print(e)
+            return 1
+    }
+}

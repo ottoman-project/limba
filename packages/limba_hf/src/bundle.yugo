@@ -1,0 +1,282 @@
+import core
+import text
+import io
+import system
+import limba as l
+import limba_io as codec
+import limba_nn as nn
+import limba_text as tokens
+import limba_models as models
+import limba_train as train
+
+func config(_ j: codec.Json) -> Result<models.LlamaConfig, l.Error> {
+    var epsilon = j.field("rms_norm_eps")?
+    var theta = j.field("rope_theta")?
+    var tied = j.field("tie_word_embeddings")?
+    let tie = tied.peek() == 116
+    tied.literal(if tie { "true" } else { "false" })?
+    if !codec.same(j.str_field("model_type")?, "llama") ||
+        !codec.same(j.str_field("hidden_act")?, "silu") {
+        return .err(.unsupported)
+    }
+    let c = models.LlamaConfig(
+        vocabulary: j.int_field("vocab_size")?,
+        width: j.int_field("hidden_size")?,
+        hidden: j.int_field("intermediate_size")?,
+        layers: j.int_field("num_hidden_layers")?,
+        heads: j.int_field("num_attention_heads")?,
+        kv_heads: j.int_field("num_key_value_heads")?,
+        context: j.int_field("max_position_embeddings")?,
+        epsilon: f32(epsilon.real()?),
+        theta: theta.real()?,
+        tied: tie,
+        bos: j.int_field("bos_token_id")?,
+        eos: j.int_field("eos_token_id")?
+    )
+    if !c.valid() {
+        return .err(.shape)
+    }
+    for key in ["attention_bias", "mlp_bias", "rope_interleaved"] {
+        if var field = j.optional_field(key)? {
+            field.literal("false")?
+        }
+    }
+    for key in ["rope_scaling", "sliding_window"] {
+        if var field = j.optional_field(key)? {
+            field.literal("null")?
+        }
+    }
+    if var head = j.optional_field("head_dim")? {
+        if head.number()? != c.head() {
+            return .err(.unsupported)
+        }
+    }
+    if var dropout = j.optional_field("attention_dropout")? {
+        if dropout.real()? != 0 {
+            return .err(.unsupported)
+        }
+    }
+    return .ok(c)
+}
+
+public func key(_ layer: Int, _ name: StaticString, _ layers: Int) -> core.Array<u8> {
+    var s = core.buffer<u8>(capacity: 64)
+    if name != "lm_head.weight" {
+        codec.append(&s, "model.")
+    }
+    if layer >= 0 && layer < layers {
+        codec.append(&s, "layers.")
+        codec.decimal(&s, layer)
+        s.append(46)
+    }
+    codec.append(&s, name)
+    return core.freeze(consume s)
+}
+
+func require_weight(
+    _ state: codec.SafeTensors,
+    _ c: models.LlamaConfig,
+    _ layer: Int,
+    _ name: StaticString,
+    _ rows: Int,
+    _ cols: Int
+) -> Result<(), l.Error> {
+    let item = state.find(key(layer, name, c.layers))?
+    if item.dims.count() != (if rows == 0 { 1 } else { 2 }) || item.size()? != (
+        if rows == 0 { l.shape([cols])? } else { l.matrix_shape(rows, cols) }
+    ) {
+        print("weight shape mismatch layer \(layer) \(name)")
+        return .err(.shape)
+    }
+    return .ok(())
+}
+func validate(_ state: codec.SafeTensors, _ c: models.LlamaConfig) -> Result<(), l.Error> {
+    let w = c.width
+    require_weight(state, c, -1, "embed_tokens.weight", c.vocabulary, w)?
+    require_weight(state, c, c.layers, "norm.weight", 0, w)?
+    if !c.tied {
+        require_weight(state, c, c.layers, "lm_head.weight", c.vocabulary, w)?
+    }
+    for i in 0..<c.layers {
+        for name in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
+            require_weight(state, c, i, name, 0, w)?
+        }
+        for name in ["self_attn.q_proj.weight", "self_attn.o_proj.weight"] {
+            require_weight(state, c, i, name, w, w)?
+        }
+        for name in ["self_attn.k_proj.weight", "self_attn.v_proj.weight"] {
+            require_weight(state, c, i, name, c.kv(), w)?
+        }
+        for name in ["mlp.gate_proj.weight", "mlp.up_proj.weight"] {
+            require_weight(state, c, i, name, c.hidden, w)?
+        }
+        require_weight(state, c, i, "mlp.down_proj.weight", w, c.hidden)?
+    }
+    return .ok(())
+}
+
+public struct Bundle: nn.WeightSource {
+    public let dir: system.Directory
+    public let config: models.LlamaConfig
+    public let tokenizer: tokens.HfTokenizer
+    public let tensors: codec.SafeTensors
+    public let parameters: Int
+    public static func open(_ dir: system.Directory) -> Result<Bundle, l.Error> {
+        let j = codec.Json.parse(codec.load(dir, "config.json")?)?
+        let c = config(j)?
+        let state = codec.SafeTensors.model(dir)?
+        validate(state, c)?
+        let expected = 2 + c.layers * 9 + (if c.tied { 0 } else { 1 })
+        let head = codec.bytes("lm_head.weight")
+        if state.items.count() != expected {
+            if !c.tied || state.items.count() != expected + 1 {
+                return .err(.invalid_binding)
+            }
+            let alias = state.find(head)?
+            let original = state.find(codec.bytes("model.embed_tokens.weight"))?
+            if alias.dims != original.dims {
+                return .err(.invalid_binding)
+            }
+            let left = alias.values(dir)?
+            let right = original.values(dir)?
+            for i in 0..<left.count() {
+                if core.bit_pattern32(left[i]) != core.bit_pattern32(right[i]) {
+                    return .err(.invalid_binding)
+                }
+            }
+        }
+        var parameters = 0
+        for tensor in state.items {
+            let s = tensor.size()?
+            if !s.valid() || s.count() > Int.max_value - parameters {
+                return .err(.shape)
+            }
+            if !c.tied || tensor.name != head {
+                parameters += s.count()
+            }
+        }
+        let tok = tokens.HfTokenizer.load(dir)?
+        if tok.vocabulary() != c.vocabulary || tok.bos != c.bos || tok.eos != c.eos {
+            return .err(.invalid_data)
+        }
+        return .ok(
+            Bundle(
+                dir: consume dir,
+                config: c,
+                tokenizer: tok,
+                tensors: state,
+                parameters: parameters
+            )
+        )
+    }
+    public func weight(_ layer: Int, _ name: StaticString, _ size: l.Shape) -> Result<l.Matrix,
+        l.Error> {
+        let full = key(layer, name, self.config.layers)
+        guard case .ok(let item) = self.tensors.find(full) else {
+            print("missing weight layer \(layer) \(name)")
+            return .err(.invalid_binding)
+        }
+        let vector = name == "input_layernorm.weight" || name ==
+            "post_attention_layernorm.weight" || name == "norm.weight"
+        if item.size()? != size || item.dims.count() != (if vector { 1 } else { 2 }) {
+            print("weight shape mismatch layer \(layer) \(name)")
+            return .err(.shape)
+        }
+        return item.matrix(self.dir)
+    }
+    public func export<S: l.Session>(
+        _ dest: borrowing system.Directory,
+        _ p: borrowing nn.Parameters,
+        _ session: borrowing S,
+        shard_bytes: Int = 1073741824,
+        adapter: Optional<Adapter> = .none
+    ) -> Result<(), l.Error> {
+        if shard_bytes < 1 || p.count() != self.parameters {
+            return .err(.shape)
+        }
+        if let merge = adapter {
+            merge.config.validate(self.config)?
+            if merge.base != base_identity(self, p) {
+                return .err(.invalid_binding)
+            }
+        }
+        let cfg = self.config
+        let json = train.formatted(
+            "{\"architectures\":[\"LlamaForCausalLM\"],\"model_type\":\"llama\",\"torch_dtype\":\"float32\",\"vocab_size\":\(cfg.vocabulary),\"hidden_size\":\(cfg.width),\"intermediate_size\":\(cfg.hidden),\"num_hidden_layers\":\(cfg.layers),\"num_attention_heads\":\(cfg.heads),\"num_key_value_heads\":\(cfg.kv_heads),\"rms_norm_eps\":\(cfg.epsilon),\"rope_theta\":\(cfg.theta),\"max_position_embeddings\":\(cfg.context),\"hidden_act\":\"silu\",\"attention_bias\":false,\"mlp_bias\":false,\"tie_word_embeddings\":\(cfg.tied),\"bos_token_id\":\(cfg.bos),\"eos_token_id\":\(cfg.eos)}\n"
+        )?
+        let entries = p.items()
+        let sharded = self.parameters > shard_bytes / 4
+        var index = core.buffer<u8>(capacity: 1024)
+        codec.append(&index, "{\"metadata\":{\"total_size\":")
+        codec.decimal(&index, self.parameters * 4)
+        codec.append(&index, "},\"weight_map\":{")
+        var start = 0
+        while start < entries.count {
+            var name = core.buffer<u8>(capacity: 24)
+            codec.append(&name, "model")
+            if sharded {
+                name.append(45)
+                codec.decimal(&name, start)
+            }
+            codec.append(&name, ".safetensors")
+            let file = core.freeze(consume name)
+            var header = codec.Header.start()
+            var end = start
+            var used = 0
+            while end < entries.count {
+                let entry = entries[end]
+                let n = entry.value.size.count() * 4
+                if end > start && used > shard_bytes - n {
+                    break
+                }
+                let tensor = key(entry.layer, entry.name, cfg.layers)
+                let meta = self.tensors.find(tensor)?
+                if meta.size()? != entry.value.size {
+                    return .err(.shape)
+                }
+                header.add(tensor, entry.value.size, vector: meta.dims.count() == 1)?
+                if end > 0 {
+                    index.append(44)
+                }
+                codec.quote(&index, tensor)?
+                index.append(58)
+                codec.quote(&index, file)?
+                used += n
+                end += 1
+            }
+            var out = codec.create(dest, file)?
+            header.write_to(&out)?
+            for i in start..<end {
+                var matrix = session.download(entries[i].value)?
+                if let merge = adapter {
+                    matrix = merge.merged(entries[i].layer, entries[i].name, matrix)?
+                }
+                let values = matrix.dense()
+                codec.write_f32(&out, values.span())?
+            }
+            if case .err(_) = out.sync() {
+                return .err(.checkpoint)
+            }
+            start = end
+        }
+        if sharded {
+            codec.append(&index, "}}")
+            codec.save(dest, "model.safetensors.index.json", core.freeze(consume index))?
+        }
+        for name in [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "merges.txt",
+            "vocab.json",
+            "generation_config.json"
+        ] {
+            if case .ok(let file) = codec.load(self.dir, name) {
+                codec.save(dest, name, file)?
+            } else if name == "tokenizer.json" || name == "tokenizer_config.json" {
+                return .err(.checkpoint)
+            }
+        }
+        return codec.save(dest, "config.json", json)
+    }
+}

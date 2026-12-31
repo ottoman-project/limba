@@ -1,0 +1,169 @@
+import core
+import math
+import limba as l
+import limba_io as codec
+
+public struct ChoiceResult {
+    // -1 denotes a tied maximum. Margin compares the gold to its best rival.
+    public let prediction: Int
+    public let margin: f64
+    public static func rank(_ scores: ReadSpan<SequenceScore>, answer: Int, mean: Bool = false)
+        -> Result<ChoiceResult, l.Error> {
+        if scores.count < 2 || answer < 0 || answer >= scores.count {
+            return .err(.invalid_data)
+        }
+        var best = 0
+        var rival = if answer == 0 { 1 } else { 0 }
+        var tie = false
+        for i in 0..<scores.count {
+            if scores[i].tokens < 1 || !core.is_finite(scores[i].logp) {
+                return .err(.invalid_data)
+            }
+            let value = if mean { scores[i].mean() } else { scores[i].logp }
+            let high = if mean { scores[best].mean() } else { scores[best].logp }
+            let other = if mean { scores[rival].mean() } else { scores[rival].logp }
+            if value > high {
+                best = i
+                tie = false
+            } else if i > 0 && value == high {
+                tie = true
+            }
+            if i != answer && value > other {
+                rival = i
+            }
+        }
+        let gold = if mean { scores[answer].mean() } else { scores[answer].logp }
+        let alternate = if mean { scores[rival].mean() } else { scores[rival].logp }
+        return .ok(
+            ChoiceResult(prediction: if tie { -1 } else { best }, margin: gold - alternate)
+        )
+    }
+}
+
+public struct PairResult {
+    public let sum: ChoiceResult
+    public let mean: ChoiceResult
+    public static func compare(_ scores: ReadSpan<SequenceScore>, answer: Int = 0)
+        -> Result<PairResult, l.Error> {
+        return .ok(
+            PairResult(
+                sum: ChoiceResult.rank(scores, answer: answer)?,
+                mean: ChoiceResult.rank(scores, answer: answer, mean: true)?
+            )
+        )
+    }
+}
+
+public struct Accuracy {
+    public var wins: Int = 0
+    public var ties: Int = 0
+    public var margin: f64 = 0
+
+    mutating func add(_ result: ChoiceResult) {
+        if result.prediction < 0 {
+            self.ties += 1
+        } else if result.margin > 0 {
+            self.wins += 1
+        }
+        self.margin += result.margin
+    }
+}
+
+public struct Accumulator {
+    public var count: Int = 0
+    public var tokens: Int = 0
+    public var bytes: Int = 0
+    public var nll: f64 = 0
+    public var sum: Accuracy = Accuracy()
+    public var mean: Accuracy = Accuracy()
+
+    public mutating func add(
+        _ scores: ReadSpan<SequenceScore>,
+        _ comparison: Optional<PairResult>
+    ) -> Result<(), l.Error> {
+        if scores.count == 0 {
+            return .err(.invalid_data)
+        }
+        for score in scores {
+            if score.tokens <= 0 || score.bytes <= 0 || !core.is_finite(score.logp) ||
+                score.tokens > Int.max_value - self.tokens || score.bytes > Int.max_value -
+                self.bytes {
+                return .err(.invalid_data)
+            }
+            self.tokens += score.tokens
+            self.bytes += score.bytes
+            self.nll -= score.logp
+        }
+        self.count += 1
+        if let result = comparison {
+            self.sum.add(result.sum)
+            self.mean.add(result.mean)
+        }
+        return .ok(())
+    }
+
+    public func perplexity() -> Optional<f64> {
+        if self.tokens == 0 {
+            return .none
+        }
+        let p = math.exp(self.nll / f64(self.tokens))
+        return if core.is_finite(p) { .some(p) } else { .none }
+    }
+
+    public func bits_per_byte() -> Optional<f64> {
+        if self.bytes == 0 {
+            return .none
+        }
+        return .some(self.nll / (math.log(2.0) * f64(self.bytes)))
+    }
+}
+
+public struct Group {
+    public let task: Task
+    public let language: core.Array<u8>
+    public let category: core.Array<u8>
+    public var metrics: Accumulator = Accumulator()
+}
+
+public struct Report {
+    var items: core.Buffer<Group>
+    public static func create() -> Report {
+        return Report(items: core.buffer<Group>(capacity: 16))
+    }
+    public func groups() -> ReadSpan<Group> from self {
+        return self.items.span()
+    }
+    public mutating func observe(_ row: Example, _ scores: ReadSpan<SequenceScore>)
+        -> Result<Optional<PairResult>, l.Error> {
+        if scores.count != row.candidates.count() {
+            return .err(.shape)
+        }
+        var comparison: Optional<PairResult> = .none
+        if row.answer >= 0 {
+            comparison = .some(PairResult.compare(scores, answer: row.answer)?)
+        }
+        let empty = codec.bytes("")
+        for mask in 0..<4 {
+            let lang = mask % 2 == 1
+            let cat = mask >= 2
+            if (lang && row.language.count() == 0) || (cat && row.category.count() == 0) {
+                continue
+            }
+            let language = if lang { row.language } else { empty }
+            let category = if cat { row.category } else { empty }
+            var i = 0
+            while i < self.items.count() {
+                let g = self.items[i]
+                if g.task == row.task && g.language == language && g.category == category {
+                    break
+                }
+                i += 1
+            }
+            if i == self.items.count() {
+                self.items.append(Group(task: row.task, language: language, category: category))
+            }
+            self.items[i].metrics.add(scores, comparison)?
+        }
+        return .ok(comparison)
+    }
+}

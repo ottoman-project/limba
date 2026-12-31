@@ -1,0 +1,187 @@
+import core
+import limba as l
+import limba_cpu as cpu
+import limba_nn as nn
+import limba_models as models
+import limba_interp as inspect
+import limba_io as codec
+
+func value_sites(_ shared: Bool) -> inspect.SiteSelector {
+    let kind: inspect.Kind = if shared { .kv_value } else { .value }
+    return inspect.SiteSelector(
+        first: 1,
+        end: 2,
+        kinds: core.array_from<inspect.Kind, 1>([kind]),
+        end_head: if shared { 1 } else { 2 }
+    )
+}
+
+@test func interp_value_keys_and_budgets() -> Result<(), l.Error> {
+    for shared in [true, false] {
+        let sites = value_sites(shared)
+        let estimate = sites.estimate(rows: 3, width: 8, heads: 2, kv_heads: 1)?
+        assert(estimate.bytes() == (if shared { 48 } else { 96 }))
+        assert(estimate.head_bytes == 0 && estimate.pattern_bytes == 0)
+        let site = inspect.Site(layer: 1, kind: sites.kinds[0], head: 0)
+        assert(inspect.parse_activation_key(inspect.activation_key(site)?)? == site)
+    }
+    for name in [
+        "layers.1.kv_value",
+        "layers.1.value.-1",
+        "layers.1.value.01",
+        "layers.1.kv_value.0.0"
+    ] {
+        if case .ok(_) = inspect.parse_activation_key(codec.bytes(name)) {
+            return .err(.invalid_data)
+        }
+    }
+    let mixed = inspect.SiteSelector(
+        first: 0,
+        end: 1,
+        kinds: core.array_from<inspect.Kind, 2>([.kv_value, .value]),
+        end_head: 1
+    )
+    if case .ok(_) = mixed.validate() {
+        return .err(.invalid_data)
+    }
+    let bad = inspect.SiteSelector(
+        first: 0,
+        end: 1,
+        kinds: core.array_from<inspect.Kind, 1>([.kv_value]),
+        end_head: 2
+    )
+    if case .ok(_) = bad.estimate(rows: 3, width: 8, heads: 2, kv_heads: 1) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}
+
+@test func interp_shared_value_matches_all_consumers() -> Result<(), l.Error> {
+    var results = core.buffer<l.Matrix>(capacity: 2)
+    for shared in [true, false] {
+        var t = l.Tape.create()
+        var p = nn.Parameters.create(l.Key(state: 0))
+        var patch = inspect.Patch.create(value_sites(shared))?
+        let net = models.llama(
+            &t,
+            &p,
+            Fixture(),
+            tiny(false),
+            &patch,
+            rows: 3,
+            last_only: true,
+            frozen: true
+        )?
+        var s = cpu.Cpu().prepare(patch.plan(t, logits: net.logits)?)?
+        p.bind(&s)?
+        patch.bind(&s)?
+        net.bind(&s, core.read_span([i32(1), 4, 2]))?
+        s.run(.replay)?
+        let cache = patch.download(s)?
+        assert(cache.bytes == (if shared { 48 } else { 96 }))
+        if !shared {
+            verify_close(cache.entries[0].value, cache.entries[1].value)?
+        }
+        net.bind(&s, core.read_span([i32(1), 7, 2]))?
+        patch.bind(&s, source: .some(cache))?
+        let mask = inspect.token_mask(l.shape([1, 3, 1])?, batch: 0, time: 1)?
+        for site in patch.selected() {
+            patch.set(&s, site, mask: mask)?
+        }
+        s.run(.replay)?
+        let all = s.download(net.logits)?
+        results.append(all)
+        if !shared {
+            patch.bind(&s, source: .some(cache))?
+            patch.set(&s, patch.selected()[0], mask: mask)?
+            s.run(.replay)?
+            let one = s.download(net.logits)?
+            assert(core.abs(one.get(0, 0)? - all.get(0, 0)?) > 1e-6)
+        }
+    }
+    return verify_close(results[0], results[1])
+}
+
+func trace_sites(_ layer: Int, _ position: Int) -> inspect.SiteSelector {
+    return inspect.SiteSelector(
+        first: 0,
+        end: 1,
+        kinds: core.array_from<inspect.Kind,
+            1>([.mlp]),
+        receiver: .some(
+            inspect.Receiver(
+                site: inspect.Site(layer: layer, kind: .value, head: 1),
+                position: position
+            )
+        )
+    )
+}
+
+@test func interp_trace_isolates_receiver() -> Result<(), l.Error> {
+    // The receiver carries 2*x and a parallel branch adds x. A full
+    // sender edit restores 3*x, but only 2*x can pass through the receiver.
+    var t = l.Tape.create()
+    var patch = inspect.Patch.create(trace_sites(1, -1))?
+    let shape = l.shape([1, 2, 2])?
+    let x = t.input(shape)?
+    let sender = patch.visit(&t, inspect.Site(layer: 0, kind: .mlp), x)?
+    let doubled = t.affine(sender, 2)?
+    let receiver = patch.visit(&t, inspect.Site(layer: 1, kind: .value, head: 1), doubled)?
+    let both = t.add(receiver, sender)?
+    let logits = t.narrow(both, 1, start: 1, count: 1)?
+    assert(patch.senders().count == 1 && patch.selected().count == 2)
+    var s = cpu.Cpu().prepare(patch.plan(t, logits: logits)?)?
+    patch.bind(&s)?
+    s.upload(x, l.Matrix.of(shape, [3, 0, 5, 1])?)?
+    s.run(.replay)?
+    let source = patch.download(s)?
+    s.upload(x, l.Matrix.of(shape, [0, 0, 2, 1])?)?
+    for _ in 0..<2 {
+        let cells = patch.sweep(
+            &s,
+            logits: logits,
+            source: source,
+            clean: 12,
+            positive: 0,
+            negative: 1
+        )?
+        assert(cells.count() == 2 && cells[0].delta() == 0)
+        assert(cells[1].patched == 9 && cells[1].corrupt == 3)
+        guard let indirect = cells[1].trace else {
+            return .err(.invalid_data)
+        }
+        assert(indirect.sender == 12 && indirect.receiver == 9)
+        guard let control = cells[0].trace else {
+            return .err(.invalid_data)
+        }
+        assert(control.sender == 3 && control.receiver == 9)
+        s.run(.replay)?
+        assert(inspect.logit_difference(s.download(logits)?, positive: 0, negative: 1)? == 3)
+    }
+    return .ok(())
+}
+
+@test func interp_trace_rejects_bad_endpoints() -> Result<(), l.Error> {
+    if case .ok(_) = trace_sites(0, 0).validate() {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = trace_sites(1, 3).estimate(rows: 3, width: 8, heads: 2) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = trace_sites(1, 1).estimate(rows: 3, width: 8, heads: 1) {
+        return .err(.invalid_data)
+    }
+    if case .ok(_) = trace_sites(1, 1).estimate(rows: 3, width: 8, heads: 2, limit: 143) {
+        return .err(.invalid_data)
+    }
+    let size = trace_sites(1, 1).estimate(rows: 3, width: 8, heads: 2, limit: 144)?
+    assert(size.bytes() == 144 && size.value_bytes == 48)
+    var t = l.Tape.create()
+    var patch = inspect.Patch.create(trace_sites(1, 1))?
+    let x = t.input(l.shape([1, 3, 8])?)?
+    let y = patch.visit(&t, inspect.Site(layer: 0, kind: .mlp), x)?
+    if case .ok(_) = patch.plan(t, logits: y) {
+        return .err(.invalid_data)
+    }
+    return .ok(())
+}

@@ -1,0 +1,248 @@
+import core
+import io
+import text
+
+public func operation_name(_ op: Int) -> StaticString {
+    if op == -1 {
+        return "batch"
+    }
+    let names: [StaticString; 64] = [
+        "input",
+        "add",
+        "multiply",
+        "mm",
+        "transpose",
+        "affine",
+        "relu",
+        "relu_grad",
+        "gelu",
+        "gelu_grad",
+        "log_probs",
+        "softmax",
+        "log_grad",
+        "softmax_grad",
+        "norm",
+        "norm_grad",
+        "sum_rows",
+        "sum_cols",
+        "expand_rows",
+        "expand_cols",
+        "slice",
+        "pad",
+        "detach",
+        "custom",
+        "exp",
+        "log_sigmoid",
+        "sigmoid_grad",
+        "rsqrt",
+        "minimum",
+        "choose_left",
+        "choose_right",
+        "adam_inverse",
+        "adam_first",
+        "adam_second",
+        "adam_weight",
+        "lookup",
+        "scatter",
+        "rotary",
+        "swiglu",
+        "gate_grad",
+        "up_grad",
+        "mask",
+        "rms",
+        "rms_grad",
+        "ce",
+        "ce_grad",
+        "cache",
+        "grouped",
+        "vector",
+        "group_vjp",
+        "group_reduce",
+        "view",
+        "permute",
+        "crop",
+        "expand",
+        "pack",
+        "bmm",
+        "peak",
+        "peak_grad",
+        "pick",
+        "index_values",
+        "stride_pair",
+        "take",
+        "put"
+    ]
+    if op < 0 || op >= 64 {
+        return "unknown"
+    }
+    return names[op]
+}
+
+public struct OperatorTime {
+    public let op: Int
+    public let kernel: StaticString
+    public var count: Int = 0
+    public var host_us: f64 = 0
+    public var device_us: f64 = 0
+    public var timed: Int = 0
+}
+
+extension Profile {
+    public func totals() -> core.Array<OperatorTime> {
+        var groups = core.buffer<OperatorTime>(capacity: 32)
+        for sample in self.samples {
+            var i = 0
+            while i < groups.count() {
+                if groups[i].op == sample.op && groups[i].kernel == sample.kernel {
+                    break
+                }
+                i += 1
+            }
+            if i == groups.count() {
+                groups.append(OperatorTime(op: sample.op, kernel: sample.kernel))
+            }
+            groups[i].count += 1
+            groups[i].host_us += sample.host_us
+            if let time = sample.device_us {
+                groups[i].timed += 1
+                groups[i].device_us += time
+            }
+        }
+        let device = if let _ = self.device_us() { true } else { false }
+        for i in 0..<groups.count() {
+            var j = i
+            while j > 0 {
+                let a = groups[j - 1]
+                let b = groups[j]
+                if (device && a.device_us >= b.device_us) || (!device && a.host_us >= b.host_us) {
+                    break
+                }
+                core.swap_at(groups.mutable_span(), j - 1, j)
+                j -= 1
+            }
+        }
+        return core.freeze(consume groups)
+    }
+
+    public func report() {
+        let m = self.memory
+        let mode: StaticString = if self.mode == .eager { "eager" } else { "replay" }
+        print(
+            "\(self.backend) \(mode)  calls \(self.calls)  dispatches \(self.dispatches)  samples \(self.samples.count())  host_us \(self.host_us)"
+        )
+        print(
+            "bytes  logical \(m.logical_bytes)  eliminated \(m.eliminated_bytes)  plan \(m.plan_bytes)  shared \(m.shared_bytes)  reserved \(m.reserved_bytes())  workspace \(m.workspace_bytes)  peak_live \(m.peak_live_bytes)  slots \(m.slots.count())  reused \(m.reused)"
+        )
+        print("operation  kernel  count  host_us  device_us")
+        for group in self.totals() {
+            let op = operation_name(group.op)
+            if group.timed == group.count {
+                print(
+                    "\(op)  \(group.kernel)  \(group.count)  \(group.host_us)  \(group.device_us)"
+                )
+            } else {
+                print("\(op)  \(group.kernel)  \(group.count)  \(group.host_us)  -")
+            }
+        }
+    }
+}
+
+func append_json<F: ?Owned & core.Format>(_ dst: inout text.MutableString, _ value: F)
+    -> Result<(), Error> {
+    if case .err(_) = dst.append_format(consume value) {
+        return .err(.exhausted)
+    }
+    return .ok(())
+}
+
+func identifier(_ name: StaticString) -> Bool {
+    for c in core.string_bytes(name) {
+        if c < 32 || c == 34 || c == 92 {
+            return false
+        }
+    }
+    return true
+}
+
+// Record device durations without placing device timestamps on the host
+// timeline. The two clocks can have different origins.
+public func chrome_trace(_ passes: ReadSpan<Profile>) -> Result<core.Array<u8>, Error> {
+    if passes.count == 0 {
+        return .err(.invalid_data)
+    }
+    guard case .ok(var dst) = text.mutable_string(capacity: 4096) else {
+        return .err(.exhausted)
+    }
+    append_json(&dst, "{\"traceEvents\":[")?
+    for i in 0..<passes.count {
+        let p = passes[i]
+        if !identifier(p.backend) || (i > 0 && p.start < passes[i - 1].start) {
+            return .err(.invalid_data)
+        }
+        let base = micros(passes[0].start, p.start)
+        let mode: StaticString = if p.mode == .eager { "eager" } else { "replay" }
+        let m = p.memory
+        if i > 0 {
+            append_json(&dst, ",")?
+        }
+        append_json(
+            &dst,
+            "{\"ph\":\"X\",\"pid\":1,\"tid\":1,\"cat\":\"pass\",\"name\":\"\(p.backend).\(mode)\",\"ts\":\(base),\"dur\":\(p.host_us),\"args\":{\"pass\":\(i),\"calls\":\(p.calls),\"dispatches\":\(p.dispatches),\"peak_live_bytes\":\(m.peak_live_bytes)}}"
+        )?
+        append_json(
+            &dst,
+            ",{\"ph\":\"C\",\"pid\":1,\"tid\":1,\"name\":\"Reserved bytes\",\"ts\":\(base),\"args\":{\"persistent\":\(m.persistent_bytes),\"scratch\":\(m.plan_bytes - m.persistent_bytes),\"workspace\":\(m.workspace_bytes)}}"
+        )?
+        for s in p.samples {
+            if !identifier(s.kernel) {
+                return .err(.invalid_data)
+            }
+            let t = base + s.start_us
+            let op = operation_name(s.op)
+            append_json(
+                &dst,
+                ",{\"ph\":\"X\",\"pid\":1,\"tid\":2,\"cat\":\"execution\",\"name\":\"\(op).\(s.kernel)\",\"ts\":\(t),\"dur\":\(s.host_us),\"args\":{\"pass\":\(i),\"index\":\(s.index),\"op\":\(s.op),\"kernel\":\"\(s.kernel)\",\"folded\":\(s.folded),\"slot\":\(s.slot),\"rows\":\(s.rows),\"cols\":\(s.cols),\"inner\":\(s.inner)"
+            )?
+            if let us = s.device_us {
+                append_json(&dst, ",\"device_us\":\(us)")?
+            }
+            append_json(&dst, "}}")?
+            if s.index >= 0 && s.index < m.live_bytes.count() {
+                append_json(
+                    &dst,
+                    ",{\"ph\":\"C\",\"pid\":1,\"tid\":1,\"name\":\"Graph live bytes\",\"ts\":\(t),\"args\":{\"live\":\(m.live_bytes[s.index])}}"
+                )?
+            }
+        }
+    }
+    append_json(&dst, "],\"limba\":[")?
+    for i in 0..<passes.count {
+        let m = passes[i].memory
+        if i > 0 {
+            append_json(&dst, ",")?
+        }
+        append_json(
+            &dst,
+            "{\"logical_bytes\":\(m.logical_bytes),\"eliminated_bytes\":\(m.eliminated_bytes),\"folded_values\":\(m.folded_values),\"plan_bytes\":\(m.plan_bytes),\"shared_bytes\":\(m.shared_bytes),\"workspace_bytes\":\(m.workspace_bytes),\"persistent_bytes\":\(m.persistent_bytes),\"reused\":\(m.reused),\"peak_live_bytes\":\(m.peak_live_bytes),\"slots\":["
+        )?
+        for j in 0..<m.slots.count() {
+            let slot = m.slots[j]
+            if j > 0 {
+                append_json(&dst, ",")?
+            }
+            append_json(
+                &dst,
+                "{\"bytes\":\(slot.bytes),\"shared\":\(slot.shared),\"persistent\":\(slot.persistent),\"assignments\":\(slot.assignments)}"
+            )?
+        }
+        append_json(&dst, "]}")?
+    }
+    append_json(&dst, "]}\n")?
+    guard let bytes = core.try_copy_span_to_buffer(
+        text.bytes(dst.view()),
+        allocator: core.system_allocator()
+    ) else {
+        return .err(.exhausted)
+    }
+    return .ok(core.freeze(consume bytes))
+}

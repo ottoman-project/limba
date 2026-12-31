@@ -1,0 +1,222 @@
+import core
+import raw
+import sync
+
+enum RowPool {
+    case serial
+    case parked(sync.ThreadPool)
+    case active(Team)
+
+    static func create(_ workers: Int, active_wait: Bool) -> RowPool {
+        if workers == 1 {
+            return .serial
+        }
+        if !active_wait || workers > sync.available_parallelism() {
+            return .parked(sync.thread_pool(threads: workers))
+        }
+        return .active(Team.create(workers))
+    }
+    func threads() -> Int {
+        switch borrow self {
+            case .serial:
+                return 1
+            case .parked(let pool):
+                return pool.pointee.threads()
+            case .active(let team):
+                return team.pointee.helpers.count() + 1
+        }
+    }
+    func run<F: ?Owned & Call<(Int, Int,
+            Int) -> ()> & Sync>(_ count: Int, _ body: borrowing F) {
+        switch borrow self {
+            case .serial:
+                body(0, count, 0)
+            case .parked(let pool):
+                pool.pointee.parallel_for(count: count, grain: 1, body)
+            case .active(let team):
+                team.pointee.run(count, body)
+        }
+    }
+}
+
+// The iteration cap bounds the spin even if the clock stalls.
+func poll_word(_ word: borrowing sync.Atomic<u32>, _ target: u32, equal: Bool, ns: Int) -> Bool {
+    if (word.load(ordering: .sequentially_consistent) == target) == equal {
+        return true
+    }
+    unsafe {
+        let start = sync.monotonic_nanoseconds()
+        for _ in 0..<4096 {
+            for _ in 0..<128 {
+                sync.spin_loop_hint()
+                if (word.load(ordering: .sequentially_consistent) == target) == equal {
+                    return true
+                }
+            }
+            if sync.monotonic_nanoseconds() - start >= ns {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+// The callback and its type-specific entry point are always installed
+// together. Only Team.run creates this descriptor, on the caller's stack.
+struct RowJob {
+    let apply: unsafe (*RowJob, Int) -> Void
+    let callback: *Void
+    let count: Int
+    let next: sync.Atomic<u64>
+}
+
+unsafe func claim_rows<F: ?Owned & Call<(Int, Int,
+        Int) -> ()> & Sync>(_ job: *RowJob, _ worker: Int) {
+    let f = raw.cast_const<Void, F>((*job).callback)
+    while true {
+        let i = (*job).next.fetch_add(1, ordering: .relaxed)
+        if i >= u64((*job).count) {
+            return
+        }
+        (*f)(Int(i), Int(i) + 1, worker)
+    }
+}
+
+struct WorkSignal {
+    let job: sync.Atomic<*RowJob>
+    let running: sync.Atomic<u32>
+    let sleeping: sync.Atomic<u32>
+    let waiting: sync.Atomic<u32>
+    let epoch: sync.Atomic<u32>
+    let done: sync.Atomic<u32>
+
+    func pulse() {
+        self.epoch.fetch_add(1, ordering: .sequentially_consistent)
+        if self.sleeping.load(ordering: .sequentially_consistent) > 0 {
+            sync.wake_all(self.epoch)
+        }
+    }
+    func help(_ worker: Int) {
+        // Register before reading the job. In the total order of these
+        // atomics a helper either sees nil or is counted until it has
+        // finished using the published descriptor and all its borrows.
+        self.running.fetch_add(1, ordering: .sequentially_consistent)
+        let p = self.job.load(ordering: .sequentially_consistent)
+        if p != nil {
+            unsafe {
+                (*p).apply(p, worker)
+            }
+        }
+        if self.running.fetch_subtract(1, ordering: .sequentially_consistent) == 1 &&
+            self.waiting.load(ordering: .sequentially_consistent) > 0 {
+            sync.wake_one(self.running)
+        }
+    }
+    func serve(_ worker: Int) {
+        var seen: u32 = 0
+        while true {
+            let epoch = self.epoch.load(ordering: .acquiring)
+            if self.done.load(ordering: .acquiring) != 0 {
+                return
+            }
+            if seen != epoch {
+                seen = epoch
+                self.help(worker)
+                if poll_word(self.epoch, seen, equal: false, ns: 250000) {
+                    continue
+                }
+            }
+            // Announce the waiter before rechecking the epoch. A pulse
+            // either sees the waiter or changes the value we wait on.
+            self.sleeping.fetch_add(1, ordering: .sequentially_consistent)
+            if self.epoch.load(ordering: .sequentially_consistent) == seen &&
+                self.done.load(ordering: .acquiring) == 0 {
+                sync.wait(self.epoch, expected: seen, timeout_nanoseconds: -1)
+            }
+            self.sleeping.fetch_subtract(1, ordering: .sequentially_consistent)
+        }
+    }
+    func finish() {
+        self.job.store(nil, ordering: .sequentially_consistent)
+        if poll_word(self.running, 0, equal: true, ns: 25000) {
+            return
+        }
+        self.waiting.store(1, ordering: .sequentially_consistent)
+        var active = self.running.load(ordering: .sequentially_consistent)
+        while active != 0 {
+            sync.wait(self.running, expected: active, timeout_nanoseconds: -1)
+            active = self.running.load(ordering: .sequentially_consistent)
+        }
+        self.waiting.store(0, ordering: .sequentially_consistent)
+    }
+}
+
+func serve_rows(_ arg: (sync.Shared<WorkSignal>, Int)) -> () {
+    arg.0.pointee.serve(arg.1)
+    return ()
+}
+
+struct Team {
+    let signal: sync.Shared<WorkSignal>
+    let busy: sync.Atomic<u32>
+    var helpers: core.Buffer<Thread<()>>
+
+    static func create(_ workers: Int) -> Team {
+        let signal = sync.shared(
+            WorkSignal(
+                job: sync.atomic<*RowJob>(nil),
+                running: sync.atomic(u32(0)),
+                sleeping: sync.atomic(u32(0)),
+                waiting: sync.atomic(u32(0)),
+                epoch: sync.atomic(u32(0)),
+                done: sync.atomic(u32(0))
+            )
+        )
+        var helpers = core.buffer<Thread<()>>(capacity: workers - 1)
+        for i in 1..<workers {
+            helpers.append(
+                core.spawn<(sync.Shared<WorkSignal>, Int), ()>(serve_rows, (signal, i))
+            )
+        }
+        return Team(signal: signal, busy: sync.atomic(u32(0)), helpers: consume helpers)
+    }
+    func run<F: ?Owned & Call<(Int, Int,
+            Int) -> ()> & Sync>(_ count: Int, _ body: borrowing F) {
+        if count <= 1 || self.busy.exchange(1, ordering: .acquiring) != 0 {
+            body(0, count, 0)
+            return
+        }
+        let bus = borrow self.signal.pointee
+        // The stack job and its Sync callback stay borrowed until finish
+        // withdraws the pointer and joins all registered readers.
+        unsafe {
+            let f: *F = &body
+            let job = RowJob(
+                apply: claim_rows<F>,
+                callback: raw.cast_const<F,
+                    Void>(f),
+                count: count,
+                next: sync.atomic(u64(0))
+            )
+            let p: *RowJob = &job
+            bus.pointee.job.store(p, ordering: .sequentially_consistent)
+            bus.pointee.pulse()
+            claim_rows<F>(p, 0)
+            bus.pointee.finish()
+        }
+        self.busy.store(0, ordering: .releasing)
+    }
+    deinit {
+        self.signal.pointee.done.store(1, ordering: .releasing)
+        self.signal.pointee.pulse()
+        var joining = true
+        while joining {
+            switch self.helpers.pop() {
+                case .some(let worker):
+                    core.join(consume worker)
+                case .none:
+                    joining = false
+            }
+        }
+    }
+}

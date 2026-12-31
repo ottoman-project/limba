@@ -1,0 +1,1009 @@
+import core
+import gpu
+import limba as l
+
+@kernel
+func adamw(
+    _ t: gpu.ThreadInfo,
+    _ first: ReadSpan<f32>,
+    _ second: ReadSpan<f32>,
+    _ weight: ReadSpan<f32>,
+    _ gradient: ReadSpan<f32>,
+    _ clip: ReadSpan<f32>,
+    _ step: ReadSpan<f32>,
+    _ m: gpu.GridWrite<f32>,
+    _ v: gpu.GridWrite<f32>,
+    _ w: gpu.GridWrite<f32>,
+    _ reused: Bool,
+    _ shrink: f32
+) {
+    let id = t.global_index
+    let i = Int(id.value)
+    if i < w.count() {
+        let g = (if reused { w.read(id) } else { gradient[i] }) * clip[0]
+        let x = l.first_moment(first[i], g)
+        let y = l.second_moment(second[i], g)
+        let decay = if step.count == 3 { step[2] } else { shrink }
+        m.write(id, x)
+        v.write(id, y)
+        w.write(id, l.adam_weight(weight[i], x, y, step[0], step[1], decay))
+    }
+}
+
+func source(
+    _ i: Int,
+    _ a: ReadSpan<MetalBuffer>,
+    _ b: ReadSpan<MetalBuffer>,
+    _ c: ReadSpan<MetalBuffer>,
+    _ d: ReadSpan<MetalBuffer>
+) -> ReadSpan<f32> from (a, b, c, d) {
+    if i < a.count {
+        return a[i].read()
+    }
+    return pair_source(i - a.count - 1, b, c, d)
+}
+
+func pair_source(
+    _ i: Int,
+    _ a: ReadSpan<MetalBuffer>,
+    _ b: ReadSpan<MetalBuffer>,
+    _ c: ReadSpan<MetalBuffer>
+) -> ReadSpan<f32> from (a, b, c) {
+    if i < a.count {
+        return a[i].read()
+    }
+    let j = i - a.count - 1
+    return if j < b.count { b[j].read() } else { c[j - b.count - 1].read() }
+}
+
+func encode_adamw(
+    _ batch: inout gpu.Batch,
+    _ m: l.Dispatch,
+    _ v: l.Dispatch,
+    _ w: l.Dispatch,
+    _ slots: WriteSpan<MetalBuffer>
+) {
+    let weight_first = w.out < m.out
+    let left = if weight_first { w.out } else { m.out }
+    let mid = if weight_first { m.out } else { v.out }
+    let right = if weight_first { v.out } else { w.out }
+    let (r0, x0) = core.split_write(consume slots, at: left)
+    let (lo, x1) = core.split_write(consume x0, at: 1)
+    let (r1, x2) = core.split_write(consume x1, at: mid - left - 1)
+    let (middle, x3) = core.split_write(consume x2, at: 1)
+    let (r2, x4) = core.split_write(consume x3, at: right - mid - 1)
+    let (hi, r3) = core.split_write(consume x4, at: 1)
+    let a = core.read_only(consume r0)
+    let b = core.read_only(consume r1)
+    let c = core.read_only(consume r2)
+    let d = core.read_only(consume r3)
+    let old_m = source(m.a, a, b, c, d)
+    let old_v = source(v.a, a, b, c, d)
+    let old_w = source(w.a, a, b, c, d)
+    let scale = source(m.c, a, b, c, d)
+    let correction = source(w.d, a, b, c, d)
+    let recycled = w.out == m.b
+    let grad = if recycled { scale } else { source(m.b, a, b, c, d) }
+    if weight_first {
+        batch.run(
+            adamw,
+            grid: (w.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (
+                old_m,
+                old_v,
+                old_w,
+                grad,
+                scale,
+                correction,
+                middle[0].write(),
+                hi[0].write(),
+                lo[0].write(),
+                recycled,
+                w.factor
+            )
+        )
+    } else {
+        batch.run(
+            adamw,
+            grid: (w.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (
+                old_m,
+                old_v,
+                old_w,
+                grad,
+                scale,
+                correction,
+                lo[0].write(),
+                middle[0].write(),
+                hi[0].write(),
+                recycled,
+                w.factor
+            )
+        )
+    }
+}
+
+// Even a length-one reduction adds +0, which can change the sign of zero.
+@kernel
+func fused_sum(
+    _ t: gpu.ThreadInfo,
+    _ input: ReadSpan<f32>,
+    _ previous: ReadSpan<f32>,
+    _ result: gpu.UnsafeGridWrite<f32>,
+    _ width: u32,
+    _ square: Bool,
+    _ accumulate: Bool
+) {
+    let row = t.group_index.value
+    let lane = t.local_index.value
+    var j = lane
+    var partial: f32 = 0
+    while j < width {
+        let x = input[Int(row * width + j)]
+        partial += if square { x * x } else { x }
+        j += 32
+    }
+    let sum = gpu.subgroup_sum(partial)
+    if lane == 0 {
+        let value = if accumulate {
+            previous[0] + (if square { 0.0 + sum } else { sum })
+        } else { sum }
+        unsafe {
+            result.write(Int(row), value)
+        }
+    }
+}
+
+@kernel
+func fused_layout(
+    _ t: gpu.ThreadInfo,
+    _ input: ReadSpan<f32>,
+    _ other: ReadSpan<f32>,
+    _ result: gpu.GridWrite<f32>,
+    _ width: u32,
+    _ cols: u32,
+    _ offset: u32,
+    _ pad: Bool,
+    _ multiply: Bool,
+    _ left: Bool
+) {
+    let i = t.global_index.value
+    if Int(i) < result.count() {
+        let col = i % width
+        var x: f32 = 0
+        if !pad {
+            x = input[Int(col)]
+        } else if col >= offset && col - offset < cols {
+            x = input[Int(i / width * cols + (col - offset))]
+        }
+        let y = other[Int(i)]
+        let a = if left { x } else { y }
+        let b = if left { y } else { x }
+        result.write(t.global_index, if multiply { a * b } else { a + b })
+    }
+}
+
+@kernel
+func bias_gelu(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ bias: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>
+) {
+    let i = Int(t.global_index.value)
+    if i < y.count() {
+        let col = if bias.count == y.count() {
+            i
+        } else { Int(t.global_index.value % u32(bias.count)) }
+        y.write(t.global_index, l.gelu_value(x[i] + bias[col]))
+    }
+}
+
+@kernel
+func scale_bias(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ gain: ReadSpan<f32>,
+    _ bias: ReadSpan<f32>,
+    _ y: gpu.GridWrite<f32>
+) {
+    let i = Int(t.global_index.value)
+    if i < y.count() {
+        y.write(
+            t.global_index,
+            x[i] * gain[if gain.count == x.count {
+                i
+            } else { Int(t.global_index.value % u32(gain.count)) }] +
+                bias[Int(t.global_index.value % u32(bias.count))]
+        )
+    }
+}
+
+@kernel
+func sum_products(
+    _ t: gpu.ThreadInfo,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ y: gpu.UnsafeGridWrite<f32>
+) {
+    let col = t.group_index.value
+    let lane = t.local_index.value
+    let width = u32(y.count())
+    var i = col + lane * width
+    var sum: f32 = 0
+    while i < u32(a.count) {
+        sum += a[Int(i)] * b[Int(i)]
+        i += 32 * width
+    }
+    let value = gpu.subgroup_sum(sum)
+    if lane == 0 {
+        unsafe {
+            y.write(Int(col), value)
+        }
+    }
+}
+
+func encode_pair(
+    _ batch: inout gpu.Batch,
+    _ start: l.Dispatch,
+    _ next: l.Dispatch,
+    _ last: l.Dispatch,
+    _ group: DispatchGroup,
+    _ slots: WriteSpan<MetalBuffer>
+) {
+    let (head, rest) = core.split_write(consume slots, at: last.out)
+    let (dest, tail) = core.split_write(consume rest, at: 1)
+    let lo = core.read_only(consume head)
+    let hi = core.read_only(consume tail)
+    let a = if last.a < last.out { lo[last.a].read() } else { hi[last.a - last.out - 1].read() }
+    let b = if last.b < last.out { lo[last.b].read() } else { hi[last.b - last.out - 1].read() }
+    let reduction = start.op == l.op_multiply || start.op == l.op_sum_rows
+    let c = if last.c < last.out { lo[last.c].read() } else { hi[last.c - last.out - 1].read() }
+    if start.op == l.op_mm && group.length == 4 {
+        let skip = if last.d < last.out {
+            lo[last.d].read()
+        } else { hi[last.d - last.out - 1].read() }
+        run_residual(
+            &batch,
+            start.size.rows,
+            start.source.cols,
+            start.size.cols,
+            a,
+            b,
+            c,
+            skip,
+            dest[0].write()
+        )
+    } else if start.op == l.op_mm {
+        run_projection<false,
+            true>(
+                &batch,
+                start.size.rows,
+                start.source.cols,
+                start.size.cols,
+                a,
+                b,
+                c,
+                dest[0].write()
+            )
+    } else if start.op == l.op_transpose && last.op == l.op_transpose {
+        run_weight_panel<false>(
+            &batch,
+            last.size.rows,
+            next.source.cols,
+            last.size.cols,
+            a,
+            b,
+            a,
+            dest[0].write()
+        )
+    } else if start.op == l.op_transpose && last.op == l.op_add {
+        run_weight_panel<true>(
+            &batch,
+            next.size.rows,
+            next.source.cols,
+            next.size.cols,
+            a,
+            b,
+            c,
+            dest[0].write()
+        )
+    } else if start.op == l.op_norm || start.op == l.op_norm_grad {
+        let gain = if last.d < last.out {
+            lo[last.d].read()
+        } else { hi[last.d - last.out - 1].read() }
+        batch.run(
+            row_kernel,
+            grid: (start.size.rows *
+                    32, 1, 1),
+            group: (32, 1, 1),
+            (a, b, c, gain, dest[0].write(), true, group.row_gain, start.op, start.size.cols, 0)
+        )
+    } else if start.op == l.op_multiply && next.op == l.op_expand_rows {
+        batch.run(
+            scale_bias,
+            grid: (last.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (a, b, c, dest[0].write())
+        )
+    } else if last.op == l.op_gelu {
+        batch.run(
+            bias_gelu,
+            grid: (last.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (a, b, dest[0].write())
+        )
+    } else if column_groups(start) {
+        run_columns<false>(&batch, a, b, c, dest[0].write(), accumulate: last.op == l.op_add)
+    } else if start.op == l.op_multiply && column_groups(next) {
+        run_columns<true>(&batch, a, b, c, dest[0].write(), accumulate: last.op == l.op_add)
+    } else if start.op == l.op_multiply && next.op == l.op_sum_rows {
+        batch.run(
+            sum_products,
+            grid: (last.size.count() * 32, 1, 1),
+            group: (32, 1, 1),
+            (a, b, dest[0].write())
+        )
+    } else if start.op == l.op_transpose {
+        transposed_product(&batch, last, left: group.left, a, b, dest[0].write())
+    } else if reduction {
+        let square = start.op == l.op_multiply
+        let width = if square { next.source.cols } else { start.source.rows }
+        batch.run(
+            fused_sum,
+            grid: (last.size.count() *
+                    32, 1, 1),
+            group: (32, 1, 1),
+            (a, b, dest[0].write(), u32(width), square, last.op == l.op_add)
+        )
+    } else {
+        batch.run(
+            fused_layout,
+            grid: (last.size.count(), 1, 1),
+            group: (128, 1, 1),
+            (
+                a,
+                b,
+                dest[0].write(),
+                u32(start.size.cols),
+                u32(start.source.cols),
+                u32(start.arg),
+                start.op == l.op_pad,
+                last.op == l.op_multiply,
+                group.left
+            )
+        )
+    }
+}
+
+func norm_length(_ calls: core.Array<l.Dispatch>, _ reader: ReadSpan<Int>, _ j: Int) -> Int {
+    let d = calls[j]
+    let n = calls.count()
+    if d.op == l.op_norm && d.size.rows == 1 && j + 2 < n && reader[j] == j + 1 && reader[j + 1] ==
+        j + 2 {
+        let mul = calls[j + 1]
+        let add = calls[j + 2]
+        if mul.op == l.op_multiply && mul.a == d.out && mul.b != d.out && add.op == l.op_add &&
+            add.a == mul.out && add.b != mul.out {
+            return 3
+        }
+    }
+    let scale = if d.op == l.op_norm { j + 2 } else { j }
+    if scale + 2 >= n || reader[scale] != scale + 2 || reader[scale + 1] != scale + 2 {
+        return 1
+    }
+    let mul = calls[scale]
+    let bias = calls[scale + 1]
+    let add = calls[scale + 2]
+    if mul.op != l.op_multiply || bias.op != l.op_expand_rows || !use_layout(bias) || add.op !=
+        l.op_add || add.a != mul.out || add.b != bias.out {
+        return 1
+    }
+    if d.op == l.op_multiply {
+        return 3
+    }
+    let gain = calls[j + 1]
+    if reader[j] == scale && reader[j + 1] == scale && gain.op == l.op_expand_rows && mul.a ==
+        d.out && mul.b == gain.out && gain.size == d.size && bias.size == d.size {
+        return 5
+    }
+    return 1
+}
+
+func adds_contribution(_ calls: core.Array<l.Dispatch>, _ sole: ReadSpan<Int>, _ i: Int) -> Bool {
+    if sole[i] != i + 1 {
+        return false
+    }
+    let add = calls[i + 1]
+    let out = calls[i].out
+    return add.op == l.op_add && add.b == out && add.a != out
+}
+
+func schedule(_ plan: l.Plan, enabled: Bool, ordered: Bool, later: WriteSpan<Int>)
+    -> core.Array<Int> {
+    let calls = plan.calls
+    let n = calls.count()
+    var lengths = core.buffer_repeating(1, count: n)
+    if !enabled {
+        return core.freeze(consume lengths)
+    }
+    var reader = core.buffer_repeating(-1, count: plan.slots.count())
+    var sole = core.buffer_repeating(-1, count: n)
+    var i = n
+    while i > 0 {
+        i -= 1
+        let d = calls[i]
+        if !d.retained {
+            sole[i] = reader[d.out]
+        }
+        reader[d.out] = -1
+        if d.op == l.op_multiply && i > 0 && calls[i - 1].op == l.op_expand_rows {
+            later[i - 1] = reader[d.b]
+        }
+        if d.op == l.op_mm || d.op == l.op_multiply {
+            later[i] = sole[i]
+        }
+        for slot in [d.a, d.b, d.c, d.d, d.seed] {
+            if slot >= 0 {
+                let old = reader[slot]
+                reader[slot] = if old == -1 || old == i { i } else { -2 }
+            }
+        }
+    }
+    for j in 0..<n {
+        let d = calls[j]
+        if d.op == l.op_norm || d.op == l.op_multiply {
+            let length = norm_length(calls, sole.span(), j)
+            if length > 1 {
+                lengths[j] = length
+                continue
+            }
+        }
+        if d.op == l.op_mm && j + 2 < n && panel_product(d) && sole[j] == j + 2 && sole[j + 1] ==
+            j + 2 {
+            let bias = calls[j + 1]
+            let add = calls[j + 2]
+            if bias.op == l.op_expand_rows && bias.size == d.size && add.size == d.size && add.op ==
+                l.op_add && add.a == d.out && add.b == bias.out && (
+                    j + 3 == n || calls[j + 3].op != l.op_gelu
+                ) {
+                lengths[j] = if adds_contribution(calls, sole.span(), j + 2) { 4 } else { 3 }
+                continue
+            }
+        }
+        if sole[j] != j + 1 {
+            continue
+        }
+        let next = calls[j + 1]
+        if d.op == l.op_add && next.op == l.op_gelu && next.a == d.out {
+            lengths[j] = 2
+            continue
+        }
+        if d.op == l.op_norm_grad && adds_contribution(calls, sole.span(), j) {
+            lengths[j] = 2
+            continue
+        }
+        if d.a == next.out {
+            continue
+        }
+        if d.op == l.op_transpose && fold_product(d, next) {
+            lengths[j] = 2
+            if next.a == d.out && panel_product(next) && sole[j + 1] == j + 2 {
+                let last = calls[j + 2]
+                if (last.op == l.op_transpose && last.a == next.out && last.source == next.size) ||
+                    adds_contribution(calls, sole.span(), j + 1) {
+                    lengths[j] = 3
+                }
+            }
+            continue
+        }
+        if (d.op == l.op_expand_rows || d.op == l.op_pad) && use_layout(d) && next.a != next.b &&
+            (next.a == d.out || next.b == d.out) && (
+                next.op == l.op_add || (d.op == l.op_expand_rows && next.op == l.op_multiply)
+            ) {
+            lengths[j] = 2
+            if d.op == l.op_expand_rows && next.op == l.op_add && next.b == d.out && sole[j + 1] ==
+                j + 2 {
+                let act = calls[j + 2]
+                if act.op == l.op_gelu && act.a == next.out {
+                    lengths[j] = 3
+                }
+            }
+        }
+        if ordered {
+            continue
+        }
+        if d.op == l.op_sum_rows && (d.size.count() == 1 || column_groups(d)) &&
+            use_subgroup(d) && adds_contribution(calls, sole.span(), j) {
+            lengths[j] = 2
+        }
+        if d.op == l.op_multiply && next.op == l.op_sum_rows && next.a == d.out && d.b !=
+            next.out && use_subgroup(next) {
+            lengths[j] = if column_groups(next) && adds_contribution(calls, sole.span(), j +
+                    1) { 3 } else { 2 }
+        }
+        if d.op == l.op_multiply && d.a == d.b && next.op == l.op_sum_cols && next.a == d.out &&
+            use_subgroup(next) {
+            lengths[j] = 2
+            if next.size.count() == 1 && j + 3 < n && sole[j + 1] == j + 2 && sole[j + 2] == j + 3 {
+                let scalar = calls[j + 2]
+                let add = calls[j + 3]
+                if scalar.op == l.op_sum_rows && scalar.a == next.out && add.op == l.op_add &&
+                    add.b == scalar.out && add.a != scalar.out && add.a != d.out && add.a !=
+                    next.out && add.out != d.a {
+                    lengths[j] = 4
+                }
+            }
+        }
+    }
+    return core.freeze(consume lengths)
+}
+
+struct DispatchGroup {
+    let length: Int = 1
+    let left: Bool = false
+    let saved: Bool = false
+    let loss_stats: Bool = false
+    let gradients: Bool = false
+    let skip: Int = 0
+    let row_gain: Bool = false
+    let input_inner: Int = 0
+    func span(
+        _ remaining: Int,
+        _ call: l.Dispatch,
+        _ bands: borrowing ReverseBands,
+        _ flash: Bool,
+        _ zeros: ReadSpan<Bool>
+    ) -> Int {
+        if self.length == 4 && call.op == l.op_group_vjp {
+            return if remaining >= 4 && use_flash(call, flash, zeros) &&
+                bands.streaming(call) { 4 } else { 1 }
+        }
+        if self.length <= remaining {
+            return self.length
+        }
+        // A prefix can stop at the first gradient. With a delayed
+        // input add the weight gradient is ready first.
+        if self.gradients {
+            let first = if self.skip == 2 { self.length - 1 } else { 2 }
+            return if remaining >= first { first } else { 1 }
+        }
+        // Bias broadcasts and products have no slots. For a prefix
+        // through Q or K, run the original biased panels individually.
+        if self.length == qkv_calls && remaining >= 3 {
+            return 3
+        }
+        return if self.saved && self.length == 3 && remaining == 2 { 2 } else { 1 }
+    }
+}
+
+func direct_gradients(_ calls: core.Array<l.Dispatch>, _ i: Int) -> Bool {
+    let d = calls[i]
+    if d.retained || d.factor != 1 || !d.index_words || d.sequence <= band_rows || i + 3 >=
+        calls.count() {
+        return false
+    }
+    for part in 0..<3 {
+        let g = calls[i + 1 + part]
+        if g.op != l.op_group_reduce || g.a != d.out || g.arg != part || g.factor != 1 || g.size !=
+            d.source || g.sequence != d.sequence {
+            return false
+        }
+    }
+    return true
+}
+
+func separate_gradients(_ calls: core.Array<l.Dispatch>, _ i: Int) -> Bool {
+    let d = calls[i]
+    let q = calls[i + 1].out
+    let k = calls[i + 2].out
+    let v = calls[i + 3].out
+    if q < 0 || q >= k || k >= v {
+        return false
+    }
+    for input in [d.a, d.b, d.c, d.d, d.seed] {
+        if input == q || input == k || input == v {
+            return false
+        }
+    }
+    return true
+}
+
+func fold_training(
+    _ plan: l.Plan,
+    _ later: ReadSpan<Int>,
+    _ uses: WriteSpan<l.StorageUse>,
+    _ groups: WriteSpan<DispatchGroup>
+) {
+    let calls = plan.calls
+    var pinned = core.buffer_repeating(false, count: plan.slots.count())
+    for x in plan.inputs {
+        pinned[plan.storage[x.id]] = true
+    }
+    var i = 0
+    while i + 3 < calls.count() {
+        let start = i
+        i += groups[start].length
+        let d = calls[start]
+        if (d.op != l.op_transpose && d.op != l.op_expand_rows) || !pinned[d.a] {
+            continue
+        }
+        let j = later[if d.op == l.op_expand_rows { start } else { start + 1 }]
+        if j <= start + 3 || groups[j].length != 1 || uses[j].omitted || uses[j].a >= 0 {
+            continue
+        }
+        let next = calls[start + 1]
+        let last = calls[j]
+        if d.op == l.op_transpose && i == start + 2 && next.op == l.op_mm && next.b == d.out &&
+            panel_product(next) && last.size == next.size && last.op == l.op_add && last.b ==
+            next.out && last.a != last.b {
+            let length = groups[i].length
+            if (length != 2 && length != 3) || i + length != j || calls[i].op != l.op_transpose ||
+                calls[i + 1].op != l.op_mm || calls[i + 1].a != calls[i].out || calls[i + 1].b !=
+                next.a || calls[i].out == next.a || calls[i + 1].out == next.a || calls[j -
+                        1].out == next.a {
+                continue
+            }
+            uses[start + 1] = l.StorageUse(omitted: true)
+            // The last input gradient could recycle X just as the
+            // weight product finishes reading it. Prefer an already
+            // free slot so both can run together without growing the pool.
+            let before = if next.size.rows == 1024 && next.size.cols == 256 && next.source.cols ==
+                256 { start } else { -1 }
+            uses[j] = l.StorageUse(prefer_free_before: before, a: next.a, b: d.a, c: last.a)
+            groups[start] = DispatchGroup(length: 2 + length, skip: 2)
+            groups[j] = DispatchGroup(input_inner: next.source.cols)
+            i = j
+        } else if d.op == l.op_expand_rows && !d.retained && use_layout(d) && i == start + 1 &&
+            next.op == l.op_multiply && next.b == d.out && next.a != d.out && groups[i].length ==
+            3 && calls[i + 1].op == l.op_expand_rows && last.op == l.op_multiply && last.b ==
+            d.out && last.a != d.out && next.size == d.size && last.size == d.size {
+            let add = uses[start + 3]
+            uses[start] = l.StorageUse(omitted: true)
+            uses[start + 3] = l.StorageUse(a: add.a, b: d.a, c: add.c)
+            groups[start] = DispatchGroup(length: 4, skip: 1)
+            let norm = later[j]
+            if norm > j && groups[norm].length == 2 &&
+                can_fold_norm_gain(calls, norm, j, groups[j + 1].length) {
+                let backward = uses[norm + 1]
+                uses[j] = l.StorageUse(omitted: true)
+                groups[j] = DispatchGroup(length: norm - j, skip: 1)
+                uses[norm + 1] = l.StorageUse(a: backward.a, b: last.a, c: backward.c, d: d.a)
+                groups[norm] = DispatchGroup(length: 2, row_gain: true)
+            } else {
+                uses[j] = l.StorageUse(a: last.a, b: d.a)
+                groups[j] = DispatchGroup(row_gain: true)
+            }
+            i = start + 4
+        }
+    }
+}
+
+func gradient_pair_length(
+    _ calls: core.Array<l.Dispatch>,
+    _ groups: ReadSpan<DispatchGroup>,
+    _ i: Int
+) -> Int {
+    if i + 3 >= calls.count() || calls[i].op != l.op_transpose || calls[i + 2].op !=
+        l.op_transpose {
+        return 0
+    }
+    let first = groups[i]
+    let second = groups[i + 2]
+    let input = calls[i + 1]
+    let weight = calls[i + 3]
+    if input.op != l.op_mm || input.size.rows != 1024 || input.size.cols != 256 ||
+        input.source.cols != 256 || weight.op != l.op_mm || weight.size.rows != 256 ||
+        weight.size.cols != 256 || weight.source.cols != 1024 {
+        return 0
+    }
+    if !(second.length == 2 && second.left) && !(
+        second.length == 3 && calls[i + 4].op == l.op_add
+    ) {
+        return 0
+    }
+    let end = i + 1 + second.length
+    let delayed = first.skip == 2
+    if delayed {
+        if i + first.length != end + 1 || end + 1 >= calls.count() || groups[end + 1].input_inner !=
+            256 {
+            return 0
+        }
+    } else if first.length != 2 || first.left {
+        return 0
+    }
+    let dx = if delayed { calls[end + 1] } else { input }
+    let dw = calls[end]
+    // The right panel binds (W, G), the delayed add binds (G, W).
+    if (if delayed { dx.a } else { dx.b }) != dw.b || dx.out < 0 || dw.out < 0 || dx.out == dw.out {
+        return 0
+    }
+    for slot in [dx.a, dx.b, dx.c, dw.a, dw.b, dw.c] {
+        if slot == dx.out || slot == dw.out {
+            return 0
+        }
+    }
+    return 2 + second.length + (if delayed { 1 } else { 0 })
+}
+
+func can_fold_norm_gain(_ calls: core.Array<l.Dispatch>, _ norm: Int, _ j: Int, _ length: Int)
+    -> Bool {
+    let g = calls[j].a
+    if (length != 2 && length != 3) || j + 1 + length != norm || calls[j + 1].op != l.op_multiply ||
+        calls[j + 1].a != g || calls[j + 2].op != l.op_sum_rows || calls[norm].op !=
+        l.op_norm_grad || calls[norm].b != calls[j].out || calls[norm].a == calls[j].out ||
+        calls[norm].size != calls[j].size {
+        return false
+    }
+    for k in j + 1..<norm {
+        if calls[k].out == g {
+            return false
+        }
+    }
+    return true
+}
+
+// Keep orientation explicitly. Once the transpose disappears both
+// operands may point at the same physical buffer (e.g. A @ A.T).
+func prepare_groups(_ original: l.Plan, enabled: Bool, ordered: Bool, flash: Bool)
+    -> Result<(l.Plan, core.Array<DispatchGroup>), l.Error> {
+    if original.physical {
+        return .err(.invalid_binding)
+    }
+    let n = original.calls.count()
+    var later = core.buffer_repeating(-1, count: n)
+    let lengths = schedule(
+        original,
+        enabled: enabled,
+        ordered: ordered,
+        later: later.mutable_span()
+    )
+    var groups = core.buffer_repeating(DispatchGroup(), count: n)
+    var uses = core.buffer_repeating(l.StorageUse(), count: n)
+    var i = 0
+    while i < n {
+        let length = lengths[i]
+        if enabled && flash && original.calls[i].op == l.op_group_vjp &&
+            direct_gradients(original.calls, i) {
+            for j in i + 1..<i + 4 {
+                uses[j] = l.StorageUse(prefer_free_before: i)
+            }
+        }
+        if length > 1 {
+            let end = i + length - 1
+            let start = original.calls[i]
+            let last = original.calls[end]
+            let left = start.out == last.a
+            let reduction = start.op == l.op_multiply || start.op == l.op_sum_rows
+            let other = if last.op == l.op_sum_cols {
+                start.a
+            } else if reduction || !left { last.a } else { last.b }
+            for j in i..<end {
+                uses[j] = l.StorageUse(omitted: true)
+            }
+            let next = original.calls[i + 1]
+            if start.op == l.op_transpose && last.op == l.op_transpose {
+                uses[end] = l.StorageUse(a: next.b, b: start.a)
+            } else if start.op == l.op_transpose && length == 3 {
+                uses[end] = l.StorageUse(a: start.a, b: next.b, c: last.a)
+            } else if start.op == l.op_norm_grad || (
+                start.op == l.op_multiply && next.op == l.op_sum_rows && length == 3
+            ) {
+                uses[end] = l.StorageUse(a: start.a, b: start.b, c: last.a)
+            } else if start.op == l.op_sum_rows && column_groups(start) {
+                uses[end] = l.StorageUse(a: start.a, b: start.a, c: last.a)
+            } else if start.op == l.op_norm {
+                let gain = if length == 5 { next.a } else { next.b }
+                let bias = if length == 5 { original.calls[end - 1].a } else { last.b }
+                uses[end] = l.StorageUse(a: start.a, b: gain, c: bias)
+            } else if start.op == l.op_mm && length == 4 {
+                uses[end] = l.StorageUse(a: start.a, b: start.b, c: next.a, d: last.a)
+            } else if start.op == l.op_mm || (
+                start.op == l.op_multiply && next.op == l.op_expand_rows
+            ) {
+                uses[end] = l.StorageUse(a: start.a, b: start.b, c: next.a)
+            } else if last.op == l.op_gelu && length == 3 {
+                uses[end] = l.StorageUse(a: next.a, b: start.a)
+            } else if last.op == l.op_gelu || (
+                start.op == l.op_multiply && last.op == l.op_sum_rows
+            ) {
+                uses[end] = l.StorageUse(a: start.a, b: start.b)
+            } else {
+                uses[end] = l.StorageUse(a: start.a, b: other)
+            }
+            groups[i] = DispatchGroup(length: length, left: left)
+        }
+        i += length
+    }
+    if enabled {
+        fold_training(original, later.span(), uses.mutable_span(), groups.mutable_span())
+    }
+    let plan = original.placed(uses.span(), fuse_updates: enabled)?
+    if enabled {
+        var loss = -1
+        for j in 0..<n {
+            let d = plan.calls[j]
+            // An intervening kernel that uses the shared scratch slot would
+            // overwrite the saved loss statistics.
+            if loss >= 0 {
+                let prev = plan.calls[loss]
+                if d.op == l.op_ce_grad && d.a == prev.a && d.b == prev.b && d.source ==
+                    prev.source {
+                    groups[loss] = DispatchGroup(loss_stats: true)
+                    groups[j] = DispatchGroup(loss_stats: true)
+                }
+                if d.op >= l.op_adam_first || d.out == prev.a || d.out == prev.b {
+                    loss = -1
+                }
+            }
+            if d.op == l.op_ce && d.source.cols % 256 == 0 {
+                loss = j
+            }
+            if d.op == l.op_group_vjp && j + 3 < n && uses[j + 1].prefer_free_before == j &&
+                separate_gradients(plan.calls, j) {
+                groups[j] = DispatchGroup(length: 4)
+            }
+            if d.op == l.op_norm && groups[j].length == 1 && j + 4 < n && groups[j + 1].skip == 1 &&
+                plan.calls[j + 1].op == l.op_expand_rows {
+                let y = plan.calls[j + 4]
+                if d.out >= 0 && y.a == d.out && d.a != y.out && d.out != y.out && d.size ==
+                    y.size && d.size.cols == plan.slots[y.b].count() && d.size.cols ==
+                    plan.slots[y.c].count() {
+                    groups[j] = DispatchGroup(length: 5, saved: true)
+                }
+            }
+            if d.op == l.op_expand_rows && groups[j].length == 2 && !groups[j].left && j + 2 < n {
+                let add = plan.calls[j + 1]
+                let act = plan.calls[j + 2]
+                if add.op == l.op_add && act.op == l.op_gelu && act.a == add.out && act.out !=
+                    add.a {
+                    groups[j] = DispatchGroup(length: 3, saved: true)
+                }
+            }
+            if d.op == l.op_adam_first && j + 2 < n && l.can_fuse_adam(
+                d,
+                plan.calls[j + 1],
+                plan.calls[j + 2]
+            ) {
+                groups[j] = DispatchGroup(length: 3)
+            }
+        }
+        var first = 0
+        while first < n {
+            if can_fuse_qkv(plan.calls, groups.span(), first) {
+                groups[first] = DispatchGroup(length: qkv_calls)
+            }
+            let length = gradient_pair_length(plan.calls, groups.span(), first)
+            if length > 0 {
+                groups[first] = DispatchGroup(
+                    length: length,
+                    gradients: true,
+                    skip: groups[first].skip
+                )
+            }
+            first += groups[first].length
+        }
+    }
+    return .ok((plan, core.freeze(consume groups)))
+}
+
+// Training also needs x + bias for GELU's derivative. The activation
+// slot may recycle x. In that case each thread reads its own element
+// through the write view before replacing it.
+@kernel
+func saved_bias_gelu(
+    _ t: gpu.ThreadInfo,
+    _ x: ReadSpan<f32>,
+    _ bias: ReadSpan<f32>,
+    _ pre: gpu.GridWrite<f32>,
+    _ y: gpu.GridWrite<f32>,
+    _ recycled: Bool
+) {
+    let id = t.global_index
+    let i = Int(id.value)
+    if i < y.count() {
+        let z = (if recycled { y.read(id) } else { x[i] }) + bias[Int(
+            t.global_index.value % u32(bias.count)
+        )]
+        pre.write(id, z)
+        y.write(id, l.gelu_value(z))
+    }
+}
+
+func encode_dual(
+    _ batch: inout gpu.Batch,
+    _ saved: l.Dispatch,
+    _ result: l.Dispatch,
+    _ slots: WriteSpan<MetalBuffer>,
+    gradients: Bool
+) {
+    let left = core.min(saved.out, result.out)
+    let right = core.max(saved.out, result.out)
+    let (head, r0) = core.split_write(consume slots, at: left)
+    let (lo, r1) = core.split_write(consume r0, at: 1)
+    let (middle, r2) = core.split_write(consume r1, at: right - left - 1)
+    let (hi, tail) = core.split_write(consume r2, at: 1)
+    let a = core.read_only(consume head)
+    let b = core.read_only(consume middle)
+    let c = core.read_only(consume tail)
+    if gradients {
+        let add_x = saved.op == l.op_add
+        let add_w = result.op == l.op_add
+        let g = pair_source(result.b, a, b, c)
+        let w = pair_source(if add_x { saved.b } else { saved.a }, a, b, c)
+        let x = pair_source(result.a, a, b, c)
+        let px = pair_source(saved.c, a, b, c)
+        let pw = pair_source(result.c, a, b, c)
+        if saved.out == left {
+            run_projection_gradients(
+                &batch,
+                g,
+                w,
+                x,
+                px,
+                pw,
+                lo[0].write(),
+                hi[0].write(),
+                add_x,
+                add_w
+            )
+        } else {
+            run_projection_gradients(
+                &batch,
+                g,
+                w,
+                x,
+                px,
+                pw,
+                hi[0].write(),
+                lo[0].write(),
+                add_x,
+                add_w
+            )
+        }
+        return
+    }
+    if saved.op == l.op_norm {
+        let input = pair_source(saved.a, a, b, c)
+        let scale = pair_source(result.b, a, b, c)
+        let shift = pair_source(result.c, a, b, c)
+        let grid = (result.size.rows * 32, 1, 1)
+        if saved.out == left {
+            batch.run(
+                saved_affine_norm,
+                grid: grid,
+                group: (32, 1, 1),
+                (input, scale, shift, lo[0].write(), hi[0].write())
+            )
+        } else {
+            batch.run(
+                saved_affine_norm,
+                grid: grid,
+                group: (32, 1, 1),
+                (input, scale, shift, hi[0].write(), lo[0].write())
+            )
+        }
+        return
+    }
+    let recycled = saved.b == result.out
+    let bias = pair_source(saved.a, a, b, c)
+    let x = if recycled { bias } else { pair_source(saved.b, a, b, c) }
+    let grid = (result.size.count(), 1, 1)
+    if saved.out == left {
+        batch.run(
+            saved_bias_gelu,
+            grid: grid,
+            group: (128, 1, 1),
+            (x, bias, lo[0].write(), hi[0].write(), recycled)
+        )
+    } else {
+        batch.run(
+            saved_bias_gelu,
+            grid: grid,
+            group: (128, 1, 1),
+            (x, bias, hi[0].write(), lo[0].write(), recycled)
+        )
+    }
+}

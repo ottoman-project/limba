@@ -1,0 +1,207 @@
+import core
+import system
+import limba as l
+
+public struct Cursor: core.Equatable {
+    public let step: Int
+    public let sample: Int
+    public let key: u64
+}
+
+const magic: u64 = 0x0241424d494c
+const previous_magic: u64 = 0x0141424d494c
+func header_bytes(_ size: l.Shape) -> Int {
+    return 16 + size.rank * 8
+}
+func tensor_header(_ bytes: inout core.Buffer<u8>, _ size: l.Shape) {
+    write_word(&bytes, 1, 8)
+    write_word(&bytes, u64(size.rank), 8)
+    for dimension in size.dimensions() {
+        write_word(&bytes, u64(dimension), 8)
+    }
+}
+func matches_header(_ bytes: ReadSpan<u8>, _ size: l.Shape) -> Bool {
+    if bytes.count < header_bytes(size) || word(bytes, 0, 8) != 1 || word(bytes, 8, 8) !=
+        u64(size.rank) {
+        return false
+    }
+    let dims = size.dimensions()
+    for i in 0..<size.rank {
+        if word(bytes, 16 + 8 * i, 8) != u64(dims[i]) {
+            return false
+        }
+    }
+    return true
+}
+func write_word(_ out: inout core.Buffer<u8>, _ value: u64, _ width: Int) {
+    for i in 0..<width {
+        out.append(u8((value >> u64(8 * i)) & 255))
+    }
+}
+func word(_ data: ReadSpan<u8>, _ offset: Int, _ width: Int) -> u64 {
+    var value: u64 = 0
+    for i in 0..<width {
+        value = value | (u64(data[offset + i]) << u64(i * 8))
+    }
+    return value
+}
+func checksum(_ data: ReadSpan<u8>) -> u64 {
+    var h: u64 = 14695981039346656037
+    for byte in data {
+        h = (h ^ u64(byte)) &* 1099511628211
+    }
+    return h
+}
+
+public func checkpoint<S: l.Session>(
+    _ update: borrowing Update,
+    _ session: borrowing S,
+    identity: u64,
+    cursor: Cursor
+) -> Result<core.Array<u8>, l.Error> {
+    if cursor.step < 0 || cursor.sample < 0 {
+        return .err(.invalid_data)
+    }
+    var bytes = core.buffer<u8>(capacity: 256)
+    write_word(&bytes, magic, 8)
+    write_word(&bytes, identity, 8)
+    write_word(&bytes, u64(cursor.step), 8)
+    write_word(&bytes, u64(cursor.sample), 8)
+    write_word(&bytes, cursor.key, 8)
+    write_word(&bytes, u64(update.bindings.count()), 8)
+    for state in update.bindings {
+        let matrix = session.download(state.input)?
+        tensor_header(&bytes, matrix.size)
+        let data = matrix.dense()
+        for value in data {
+            write_word(&bytes, u64(core.bit_pattern32(value)), 4)
+        }
+    }
+    let hash = checksum(bytes.span())
+    write_word(&bytes, hash, 8)
+    return .ok(core.freeze(consume bytes))
+}
+
+public func restore<S: l.Session>(
+    _ update: borrowing Update,
+    _ session: inout S,
+    identity: u64,
+    data: ReadSpan<u8>,
+    weights_only: Bool = false
+) -> Result<Cursor, l.Error> {
+    if data.count >= 8 && word(data, 0, 8) == previous_magic {
+        return .err(.legacy_checkpoint_export_with_v1)
+    }
+    if data.count < 56 || word(data, 0, 8) != magic || word(data, 8, 8) != identity ||
+        word(data, 40, 8) != u64(update.bindings.count()) ||
+        word(data, 16, 8) > u64(Int.max_value) || word(data, 24, 8) > u64(Int.max_value) {
+        return .err(.checkpoint)
+    }
+    let end = data.count - 8
+    if checksum(data[0..<end]) != word(data, end, 8) {
+        return .err(.checkpoint)
+    }
+    var at = 48
+    var tensors = core.buffer<l.Matrix>(capacity: update.bindings.count())
+    let stride = if weights_only && update.moments_ { 3 } else { 1 }
+    for i in 0..<update.bindings.count() {
+        let size = update.bindings[i].input.size
+        let length = size.count() * 4
+        let n = header_bytes(size)
+        if end - at < n || end - at - n < length || !matches_header(data[at..<at + n], size) {
+            return .err(.checkpoint)
+        }
+        at += n
+        if i % stride != 0 {
+            at += length
+            continue
+        }
+        var values = core.buffer<f32>(capacity: size.count())
+        for _ in 0..<size.count() {
+            values.append(core.f32_from_bits(u32(word(data, at, 4))))
+            at += 4
+        }
+        tensors.append(l.Matrix.from(size, consume values)?)
+    }
+    if at != end {
+        return .err(.checkpoint)
+    }
+    for i in 0..<tensors.count() {
+        session.upload(update.bindings[i * stride].input, tensors[i])?
+    }
+    return .ok(
+        Cursor(
+            step: Int(word(data, 16, 8)),
+            sample: Int(word(data, 24, 8)),
+            key: word(data, 32, 8)
+        )
+    )
+}
+
+public func save(_ dir: borrowing system.Directory, name: ReadSpan<u8>, bytes: ReadSpan<u8>)
+    -> Result<(), l.Error> uses system.Entropy {
+    var tmp = switch system.temporary_file(parent: dir, allocator: core.system_allocator()) {
+        case .ok(let f):
+            consume f
+        case .err(_):
+            return .err(.checkpoint)
+    }
+    var written = 0
+    while written < bytes.count {
+        switch tmp.file().pointee.write(bytes[written..<bytes.count]) {
+            case .ok(let n):
+                if n == 0 {
+                    return .err(.checkpoint)
+                }
+                written += n
+            case .err(_):
+                return .err(.checkpoint)
+        }
+    }
+    if case .err(_) = tmp.file().pointee.sync() {
+        return .err(.checkpoint)
+    }
+    if case .err(_) = tmp.file().pointee.close() {
+        return .err(.checkpoint)
+    }
+    if case .err(_) = dir.rename(tmp.name(), to: name, allocator: core.system_allocator()) {
+        return .err(.checkpoint)
+    }
+    tmp.keep()
+    return .ok(())
+}
+
+public func load(_ dir: borrowing system.Directory, name: ReadSpan<u8>, limit: Int)
+    -> Result<core.Array<u8>, l.Error> {
+    var file = switch dir.open(
+        name,
+        options: system.OpenOptions(no_follow: true),
+        allocator: core.system_allocator()
+    ) { case .ok(let f): consume f case .err(_): return .err(.checkpoint) }
+    let size = switch file.metadata() {
+        case .ok(let info):
+            info.size
+        case .err(_):
+            return .err(.checkpoint)
+    }
+    if size < 56 || size > limit {
+        return .err(.checkpoint)
+    }
+    guard var data = core.try_buffer_zeroed<u8>(count: size, allocator: core.system_allocator()) else {
+        return .err(.exhausted)
+    }
+    var pos = 0
+    while pos < size {
+        let span = data.mutable_span()
+        switch file.read(inout span[pos..<size]) {
+            case .ok(let n):
+                if n == 0 {
+                    return .err(.checkpoint)
+                }
+                pos += n
+            case .err(_):
+                return .err(.checkpoint)
+        }
+    }
+    return .ok(core.freeze(consume data))
+}

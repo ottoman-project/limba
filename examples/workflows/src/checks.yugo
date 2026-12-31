@@ -1,0 +1,206 @@
+import core
+import limba as l
+import limba_cpu as cpu
+import limba_train as train
+import limba_rl as rl
+import limba_text as tokens
+import limba_nn as nn
+import limba_interp as inspect
+
+struct Documents: train.Dataset {
+    typealias Sample = core.Array<u8>
+    let docs: core.Array<core.Array<u8>>
+    func count() -> Int {
+        return self.docs.count()
+    }
+    func get(_ index: Int) -> Result<Sample, l.Error> {
+        if index < 0 || index >= self.docs.count() {
+            return .err(.bounds)
+        }
+        return .ok(self.docs[index])
+    }
+}
+
+@test func loader_boundaries() -> Result<(), l.Error> {
+    let word = core.array_from<u8, 3>([65, 66, 67])
+    let records = Documents(docs: core.array_from([word, word, word]))
+    var sampler = train.EpochSampler.create(count: records.count(), seed: 67)?
+    let first = sampler.next(batch: 2)?
+    var resumed = train.EpochSampler.create(
+        count: records.count(),
+        seed: 67,
+        position: sampler.position()
+    )?
+    assert(first[0] != first[1])
+    let final = sampler.next(batch: 2)?
+    assert(final.count() == 1 && final == resumed.next(batch: 2)?)
+    assert(final[0] != first[0] && final[0] != first[1])
+    assert(sampler.next(batch: 2)? == resumed.next(batch: 2)?)
+    let docs = train.batch(records, first.span())?
+    let batch = tokens.collate(docs.span(), sequence: 3, vocabulary: 256, prompt: 2)?
+    assert(
+        batch.valid == 2 && batch.targets.get(0, 0)? == -1 && batch.targets.get(0, 1)? == 67
+    )
+    assert(batch.targets.get(0, 2)? == -1)
+    let bytes = tokens.Bytes()
+    let encoded = bytes.encode(word.span())?
+    assert(bytes.decode(encoded)? == word)
+    if case .ok(_) = tokens.collate(docs.span(), sequence: 2, vocabulary: 32) {
+        return .err(.invalid_data)
+    }
+    var metric = train.WeightedMean()
+    metric.record(2, weight: 2)?
+    metric.record(5, weight: 1)?
+    assert(metric.value()? == 3)
+    assert(train.cosine(10, warmup: 2, total: 10, peak: 1)? == 0)
+    return .ok(())
+}
+
+@test func time_limits() -> Result<(), l.Error> {
+    let trajectory = [
+        rl.Sample(reward: 1, value: 0, next_value: 2, terminated: false, truncated: false),
+        rl.Sample(reward: 1, value: 2, next_value: 8, terminated: false, truncated: true),
+        rl.Sample(reward: 67, value: 2, next_value: 100, terminated: true, truncated: false)
+    ]
+    let a = rl.advantages(core.read_span(trajectory), gamma: 0.5, lambda: 1)?
+    let interleaved = [trajectory[0], trajectory[2], trajectory[1], trajectory[0]]
+    let v = rl.advantages(core.read_span(interleaved), gamma: 0.5, lambda: 1, environments: 2)?
+    assert(v.size == l.matrix_shape(2, 2) && v.get(0, 0)? == 3.5 && v.get(0, 1)? == 65)
+    let m = inspect.token_mask(l.shape([2, 3, 2])?, batch: 1, time: 1)?
+    assert(m.get(4, 0)? && m.get(4, 1)? && !m.get(1, 0)?)
+    assert(a.get(0, 0)? == 3.5 && a.get(1, 0)? == 3 && a.get(2, 0)? == 65)
+    return .ok(())
+}
+
+@test func checkpoint_integrity() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var params = nn.Parameters.create(l.Key(state: 67))
+    let x = params.insert(&t, 0, "x", l.full(l.matrix_shape(1, 1), 2)?)?
+    let squared = t.mul(x, x)?
+    let loss = train.combined_loss(
+        &t,
+        core.read_span([squared, x]),
+        weights: core.read_span([2, 1])
+    )?
+    let update = train.optimize(&t, params, loss, nn.Sgd(rate: 0.25))?
+    var fit = cpu.Cpu().prepare(update.plan)?
+    update.initialize(&fit, params)?
+    assert(update.step(&fit, 1)? > 3)
+    let value = fit.download(x)?
+    assert(value.get(0, 0)? == 1.25)
+    let cursor = train.Cursor(step: 1, sample: 3, key: 67)
+    let bytes = train.checkpoint(update, fit, identity: 1234, cursor: cursor)?
+    var other = l.Tape.create()
+    var p2 = nn.Parameters.create(l.Key(state: 67))
+    let scalar = p2.insert(&other, 0, "x", l.full(l.scalar(), 9)?)?
+    let cost = other.mul(scalar, scalar)?
+    let second = train.optimize(&other, p2, cost, nn.Sgd(rate: 0.25))?
+    var fresh = cpu.Cpu().prepare(second.plan)?
+    second.initialize(&fresh, p2)?
+    if case .ok(_) = train.restore(second, &fresh, identity: 1234, data: bytes.span()) {
+        return .err(.checkpoint)
+    }
+    assert(fresh.download(scalar)?.get(0, 0)? == 9)
+    var old = core.copy_to_buffer(bytes)
+    old[5] = 1
+    guard case .err(.legacy_checkpoint_export_with_v1) = train.restore(
+        update,
+        &fit,
+        identity: 1234,
+        data: old.span()
+    ) else {
+        return .err(.checkpoint)
+    }
+    var corrupt = core.copy_to_buffer(bytes)
+    corrupt[64] = corrupt[64] ^ 1
+    if case .ok(_) = train.restore(update, &fit, identity: 1234, data: corrupt.span()) {
+        return .err(.checkpoint)
+    }
+    if case .ok(_) = train.restore(update, &fit, identity: 1235, data: bytes.span()) {
+        return .err(.checkpoint)
+    }
+    let stored = bytes.span()
+    if case .ok(_) = train.restore(update, &fit, identity: 1234, data: stored[0..<32]) {
+        return .err(.checkpoint)
+    }
+    let first = update.step(&fit, 2)?
+    let restored = train.restore(update, &fit, identity: 1234, data: stored)?
+    assert(restored == cursor && update.step(&fit, 2)? == first)
+    return .ok(())
+}
+
+@test func observed_gradients() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(2, 2), trainable: true)?
+    let site = inspect.Site(layer: 0, kind: .head, head: 1)
+    var short = inspect.Selection(target: site, limit: 15)
+    if case .ok(_) = short.visit(&t, site, x) {
+        return .err(.exhausted)
+    }
+    var hook = inspect.Selection(target: site, limit: 16, action: .ablate)
+    let result = hook.visit(&t, site, x)?
+    let sum = t.sum(result)?
+    let grads = t.backward(sum)?
+    let dx = grads.get(x)?
+    var s = cpu.Cpu().prepare(t.plan(core.read_span([result, dx]))?)?
+    guard let mask = hook.mask else {
+        return .err(.invalid_binding)
+    }
+    s.upload_mask(mask, inspect.position_mask(x.size, row: 1)?)?
+    s.upload(x, l.full(x.size, 5)?)?
+    s.run(.replay)?
+    let y = s.download(result)?
+    let g = s.download(dx)?
+    assert(y.get(0, 1)? == 5 && y.get(1, 1)? == 0)
+    assert(g.get(0, 1)? == 1 && g.get(1, 1)? == 0)
+    return .ok(())
+}
+
+@test func adamw_reference() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var params = nn.Parameters.create(l.Key(state: 67))
+    let w = params.insert(&t, 0, "weight", l.full(l.matrix_shape(3, 5), 2)?)?
+    let gradient = t.input(w.size)?
+    let terms = t.mul(w, gradient)?
+    let loss = t.sum(terms)?
+    let update = train.adamw(&t, params, loss, rate: 0.01)?
+    let primitive = train.adamw(&t, params, loss, rate: 0.01, fused: false)?
+    assert(update.plan.calls.count() < primitive.plan.calls.count())
+    var a = cpu.Cpu().prepare(update.plan)?
+    var b = cpu.Cpu().prepare(primitive.plan)?
+    update.initialize(&a, params)?
+    primitive.initialize(&b, params)?
+    var weight: f64 = 2
+    var first: f64 = 0
+    var second: f64 = 0
+    var beta1: f64 = 1
+    var beta2: f64 = 1
+    for i in 1..<5 {
+        let input: f32 = if i == 1 { 2.0 } else { -0.125 }
+        let values = l.full(w.size, input)?
+        a.upload(gradient, values)?
+        b.upload(gradient, values)?
+        let left = update.step(&a, i)?
+        let right = primitive.step(&b, i)?
+        assert(left == right)
+        let g = if i == 1 { 1.0 / core.sqrt(f64(15)) } else { f64(input) }
+        first = 0.9 * first + 0.1 * g
+        second = 0.999 * second + 0.001 * g * g
+        beta1 *= 0.9
+        beta2 *= 0.999
+        let denominator = core.sqrt(second / (1.0 - beta2)) + 1e-8
+        weight = weight * 0.9999 - 0.01 * first / (1.0 - beta1) / denominator
+        let expected = [weight, first, second]
+        for j in 0..<3 {
+            let x = a.download(update.bindings[j].input)?
+            let y = b.download(primitive.bindings[j].input)?
+            let xx = x.dense()
+            let yy = y.dense()
+            for k in 0..<xx.count() {
+                assert(xx[k] == yy[k])
+                assert(core.abs(f64(xx[k]) - expected[j]) < 1e-6)
+            }
+        }
+    }
+    return .ok(())
+}

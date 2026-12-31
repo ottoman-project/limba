@@ -1,0 +1,95 @@
+import core
+import raw
+import sync
+
+// RowPool claims each index once, even in reverse order. Each callback borrows
+// at most grain elements starting at index * grain. The pool joins all callbacks
+// before the caller regains access to output.
+func write_chunks<T: Send, F: ?Owned & Call<(WriteSpan<T>, Int,
+        Int) -> ()> & Sync>(
+            _ pool: borrowing RowPool,
+            _ output: WriteSpan<T>,
+            grain: Int,
+            reverse: Bool,
+            _ body: borrowing F
+        ) {
+    assert(grain > 0)
+    let n = output.count
+    if n == 0 {
+        return
+    }
+    let count = (n - 1) / grain + 1
+    unsafe {
+        let first: *mut T = &output[0]
+        let base = sync.atomic(first)
+        pool.run(
+            count,
+            { [address = borrow base, run = borrow body, n, grain, reverse, count]
+                (begin: Int, end: Int, worker: Int) -> () in
+                for i in begin..<end {
+                    let index = if reverse { count - 1 - i } else { i }
+                    let start = index * grain
+                    assert(start >= 0 && start < n)
+                    let length = core.min(grain, n - start)
+                    unsafe {
+                        let p = raw.offset<T>(
+                            address.pointee.load(ordering: .relaxed),
+                            by: start
+                        )
+                        run.pointee(raw.write_span<T>(p, count: length), start, worker)
+                    }
+                }
+                return ()
+            }
+        )
+    }
+}
+
+// The disjoint chunks of x define identical ranges in y and z. All three spans
+// stay exclusively borrowed until write_chunks returns.
+func write_triples<F: ?Owned & Call<(WriteSpan<f32>, WriteSpan<f32>, WriteSpan<f32>,
+        Int) -> ()> & Sync>(
+            _ pool: borrowing RowPool,
+            _ x: WriteSpan<f32>,
+            _ y: WriteSpan<f32>,
+            _ z: WriteSpan<f32>,
+            grain: Int,
+            _ body: borrowing F
+        ) {
+    let n = x.count
+    assert(y.count == n && z.count == n)
+    if n == 0 {
+        return
+    }
+    unsafe {
+        let py: *mut f32 = &y[0]
+        let pz: *mut f32 = &z[0]
+        let sy = sync.atomic(py)
+        let sz = sync.atomic(pz)
+        write_chunks(
+            pool,
+            consume x,
+            grain: grain,
+            reverse: false,
+            { [b = borrow sy, c = borrow sz, run = borrow body, n] (
+                part: WriteSpan<f32>,
+                i: Int,
+                worker: Int
+            ) -> () in
+                let count = part.count
+                assert(i >= 0 && count <= n - i)
+                unsafe {
+                    let second = raw.offset<f32>(b.pointee.load(ordering: .relaxed), by: i)
+                    let third = raw.offset<f32>(c.pointee.load(ordering: .relaxed), by: i)
+                    run.pointee(
+                        consume part,
+                        raw.write_span<f32>(second, count: count),
+                        raw.write_span<f32>(third, count: count),
+                        i
+                    )
+                }
+                return ()
+            }
+        )
+    }
+}

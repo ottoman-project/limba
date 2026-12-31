@@ -1,0 +1,38 @@
+import core
+
+public func select<T: Copyable>(_ mask: Mask, _ a: Tensor<T>, _ b: Tensor<T>) -> Result<Tensor<T>,
+    Error> {
+    if mask.size != a.size || mask.size != b.size {
+        return .err(.shape)
+    }
+    var output = core.buffer<T>(capacity: mask.size.count())
+    for i in 0..<mask.size.rows {
+        for j in 0..<mask.size.cols {
+            if mask.get(i, j)? {
+                output.append(a.get(i, j)?)
+            } else {
+                output.append(b.get(i, j)?)
+            }
+        }
+    }
+    return Tensor<T>.from(mask.size, consume output)
+}
+
+public func gather_rows<T: Copyable>(_ x: Tensor<T>, _ indices: Indices) -> Result<Tensor<T>,
+    Error> {
+    let rows = indices.dense()
+    let size = matrix_shape(rows.count(), x.size.cols)
+    if !size.valid() {
+        return .err(.shape)
+    }
+    var output = core.buffer<T>(capacity: size.count())
+    for row in rows {
+        if row < 0 || Int(row) >= x.size.rows {
+            return .err(.bounds)
+        }
+        for j in 0..<x.size.cols {
+            output.append(x.get(Int(row), j)?)
+        }
+    }
+    return Tensor<T>.from(size, consume output)
+}

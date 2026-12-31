@@ -1,0 +1,367 @@
+import core
+
+public protocol TensorFunction {
+    func build(_ t: inout Tape, _ args: ReadSpan<Value>) -> Result<core.Array<Value>, Error>
+}
+
+public struct Port {
+    public let size: Shape
+    public let dtype: DType = .float32
+}
+
+public struct Program {
+    public let inputs: core.Array<Value>
+    public let outputs: core.Array<Value>
+    public let plan: Plan
+
+    public func prepare<B: Backend>(_ backend: borrowing B, max_bytes: Int = Int.max_value)
+        -> Result<Executable<B.Engine>, Error> {
+        let storage = backend.storage(self.plan)?
+        if storage.workspace_bytes > max_bytes || storage.plan_bytes > max_bytes -
+            storage.workspace_bytes {
+            return .err(.exhausted)
+        }
+        return .ok(Executable<B.Engine>(program: self, session: backend.prepare(self.plan)?))
+    }
+}
+
+public struct Executable<S: Session> {
+    public let program: Program
+    public var session: S
+
+    public mutating func run(_ args: ReadSpan<Matrix>) -> Result<core.Array<Matrix>, Error> {
+        if args.count != self.program.inputs.count() {
+            return .err(.invalid_binding)
+        }
+        for i in 0..<args.count {
+            let x = self.program.inputs[i]
+            if x.size != args[i].size || x.dtype != .float32 {
+                return .err(.shape)
+            }
+            if case .ok(_) = self.program.plan.slot(x) {
+                self.session.upload(x, args[i])?
+            }
+        }
+        self.session.run(.replay)?
+        var result = core.buffer<Matrix>(capacity: self.program.outputs.count())
+        for y in self.program.outputs {
+            result.append(self.session.download(y)?)
+        }
+        return .ok(core.freeze(consume result))
+    }
+}
+
+public func trace<F: TensorFunction>(_ f: borrowing F, _ signature: ReadSpan<Port>)
+    -> Result<Program, Error> {
+    var t = Tape.create()
+    var args = core.buffer<Value>(capacity: signature.count)
+    for p in signature {
+        args.append(t.input(p.size, dtype: p.dtype, trainable: p.dtype == .float32)?)
+    }
+    let outputs = f.build(&t, args.span())?
+    let plan = t.plan(outputs.span())?
+    for x in plan.inputs {
+        if x.id >= args.count() {
+            return .err(.invalid_binding)
+        }
+    }
+    return .ok(Program(inputs: core.freeze(consume args), outputs: outputs, plan: plan))
+}
+
+public enum Axis {
+    case shared
+    case mapped(Int)
+}
+public enum Derivative {
+    case gradient
+    case value_gradient
+    case forward
+    case reverse
+    case curvature
+    case forward_matrix
+    case reverse_matrix
+    case hessian
+}
+
+public struct Differential<F: TensorFunction>: TensorFunction {
+    let f: F
+    let kind: Derivative
+    let wrt: core.Array<Int>
+    let options: DenseOptions
+    let output: Int
+
+    public func build(_ t: inout Tape, _ args: ReadSpan<Value>) -> Result<core.Array<Value>,
+        Error> {
+        let extra: Int
+        switch self.kind {
+            case .forward, .curvature:
+                extra = self.wrt.count()
+            case .reverse:
+                extra = 1
+            default:
+                extra = 0
+        }
+        if extra >= args.count || self.wrt.count() == 0 {
+            return .err(.invalid_binding)
+        }
+        let n = args.count - extra
+        var selected = core.buffer<Value>(capacity: self.wrt.count())
+        for i in self.wrt {
+            if i < 0 || i >= n {
+                return .err(.bounds)
+            }
+            selected.append(args[i])
+        }
+        let results = self.f.build(&t, args[0..<n])?
+        if self.output < 0 || self.output >= results.count() {
+            return .err(.bounds)
+        }
+        let y = results[self.output]
+        let targets = selected.span()
+        var out = core.buffer<Value>(capacity: targets.count)
+        switch self.kind {
+            case .gradient:
+                return t.derivatives(y, wrt: targets)
+            case .value_gradient:
+                let grads = t.derivatives(y, wrt: targets)?
+                for value in results {
+                    out.append(value)
+                }
+                for g in grads {
+                    out.append(g)
+                }
+            case .reverse:
+                return t.cotangents(y, wrt: targets, seed: args[n])
+            case .forward:
+                out.append(t.jvp_many(y, wrt: targets, tangents: args[n..<args.count])?)
+            case .curvature:
+                return t.hvp_many(y, wrt: targets, directions: args[n..<args.count])
+            case .forward_matrix, .reverse_matrix, .hessian:
+                return t.blocks(y, wrt: targets, kind: self.kind, options: self.options)
+        }
+        return .ok(core.freeze(consume out))
+    }
+
+    public func prepare<B: Backend>(
+        _ backend: borrowing B,
+        _ signature: ReadSpan<Port>,
+        max_bytes: Int = Int.max_value
+    ) -> Result<Executable<B.Engine>, Error> {
+        return trace(self, signature)?.prepare(backend, max_bytes: max_bytes)
+    }
+}
+
+extension Tape {
+    public mutating func blocks(
+        _ y: Value,
+        wrt targets: ReadSpan<Value>,
+        kind: Derivative,
+        options: DenseOptions = DenseOptions()
+    ) -> Result<core.Array<Value>, Error> {
+        if targets.count == 0 {
+            return .err(.invalid_binding)
+        }
+        let _ = self.reachable(core.read_span([y]), targets)?
+        let rows: core.Array<Value>
+        var forward = true
+        switch kind {
+            case .hessian:
+                rows = self.derivatives(y, wrt: targets)?
+            case .forward_matrix:
+                rows = core.array_from<Value, 1>([y])
+            case .reverse_matrix:
+                forward = false
+                rows = core.array_from<Value, 1>([y])
+            default:
+                return .err(.invalid_binding)
+        }
+        var budget = options.max_bytes
+        for row in rows {
+            for col in targets {
+                if row.size.count() > budget / 4 / col.size.count() {
+                    return .err(.exhausted)
+                }
+                budget -= row.size.count() * col.size.count() * 4
+            }
+        }
+        var out = core.buffer<Value>(capacity: targets.count)
+        for row in rows {
+            for col in targets {
+                out.append(self.jacobian(row, col, forward, options)?)
+            }
+        }
+        return .ok(core.freeze(consume out))
+    }
+}
+
+public struct Vectorized<F: TensorFunction>: TensorFunction {
+    let f: F
+    let axes: core.Array<Axis>
+    let out_axis: Int
+    public func build(_ t: inout Tape, _ args: ReadSpan<Value>) -> Result<core.Array<Value>,
+        Error> {
+        if self.axes.count() != args.count {
+            return .err(.shape)
+        }
+        var singles = core.buffer<Value>(capacity: args.count)
+        var bindings = core.buffer<MappedInput>(capacity: args.count)
+        for i in 0..<args.count {
+            let x = args[i]
+            if !t.owns(x) {
+                return .err(.foreign_value)
+            }
+            switch self.axes[i] {
+                case .shared:
+                    singles.append(x)
+                case .mapped(let axis):
+                    let a = x.size.axis(axis)?
+                    var dims = core.buffer<Int>(capacity: x.size.rank - 1)
+                    for j in 0..<x.size.rank {
+                        if j != a {
+                            dims.append(x.size.extent(j))
+                        }
+                    }
+                    let port = t.input(
+                        dimensions(dims.span())?,
+                        dtype: x.dtype,
+                        trainable: x.watched_
+                    )?
+                    singles.append(port)
+                    bindings.append(MappedInput(source: port, batch: x, axis: a))
+            }
+        }
+        let outputs = self.f.build(&t, singles.span())?
+        return t.vmap(outputs.span(), inputs: bindings.span(), out_axis: self.out_axis)
+    }
+    public func prepare<B: Backend>(
+        _ backend: borrowing B,
+        _ signature: ReadSpan<Port>,
+        max_bytes: Int = Int.max_value
+    ) -> Result<Executable<B.Engine>, Error> {
+        return trace(self, signature)?.prepare(backend, max_bytes: max_bytes)
+    }
+}
+
+public func vmap<F: TensorFunction>(_ f: F, in_axes: ReadSpan<Axis>, out_axis: Int = 0)
+    -> Vectorized<F> {
+    var axes = core.buffer<Axis>(capacity: in_axes.count)
+    for axis in in_axes {
+        axes.append(axis)
+    }
+    return Vectorized<F>(f: consume f, axes: core.freeze(consume axes), out_axis: out_axis)
+}
+
+public func grad<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .gradient,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: DenseOptions(),
+        output: output
+    )
+}
+
+public func value_and_grad<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .value_gradient,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: DenseOptions(),
+        output: output
+    )
+}
+
+public func jvp<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .forward,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: DenseOptions(),
+        output: output
+    )
+}
+
+public func vjp<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .reverse,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: DenseOptions(),
+        output: output
+    )
+}
+
+public func hvp<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .curvature,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: DenseOptions(),
+        output: output
+    )
+}
+
+public func jacfwd<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0,
+    options: DenseOptions = DenseOptions()
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .forward_matrix,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: options,
+        output: output
+    )
+}
+
+public func jacrev<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0,
+    options: DenseOptions = DenseOptions()
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .reverse_matrix,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: options,
+        output: output
+    )
+}
+
+public func hessian<F: TensorFunction>(
+    _ f: F,
+    wrt: Optional<core.Array<Int>> = .none,
+    output: Int = 0,
+    options: DenseOptions = DenseOptions()
+) -> Differential<F> {
+    return Differential<F>(
+        f: consume f,
+        kind: .hessian,
+        wrt: wrt ?? core.array_from<Int, 1>([0]),
+        options: options,
+        output: output
+    )
+}

@@ -1,0 +1,166 @@
+import core
+import limba as l
+
+public enum Kind: core.Equatable, core.Format {
+    case pre_norm
+    case post_norm
+    case rotary_key
+    case rotary_query
+    case gate
+    case residual
+    case query
+    case key
+    case kv_value
+    case value
+    case pattern
+    case head
+    case attention
+    case mlp
+    case final_norm
+    case logits
+}
+public struct Site: core.Equatable, core.Format {
+    public let layer: Int
+    public let kind: Kind
+    public let head: Int = -1
+}
+public protocol Hooks {
+    mutating func observe(_ t: inout l.Tape, _ address: Address, _ x: l.Value) -> Result<l.Value,
+        l.Error> {
+        return .ok(x)
+    }
+    func inspect_heads() -> Bool {
+        return true
+    }
+    func inspect_layer(_ layer: Int) -> Bool {
+        return true
+    }
+    mutating func visit(_ t: inout l.Tape, _ site: Site, _ x: l.Value) -> Result<l.Value, l.Error> {
+        return .ok(x)
+    }
+}
+public struct Pass: Hooks {
+    public func inspect_heads() -> Bool {
+        return false
+    }
+    public mutating func visit(_ t: inout l.Tape, _ site: Site, _ x: l.Value) -> Result<l.Value,
+        l.Error> {
+        return .ok(x)
+    }
+}
+
+public enum Action: core.Equatable {
+    case observe
+    case ablate
+    case replace
+    case steer
+}
+public struct Selection: Hooks {
+    public func inspect_heads() -> Bool {
+        let kind = self.target.kind
+        return kind == .query || kind == .key || per_head(kind)
+    }
+    public let target: Site
+    public let limit: Int
+    public let action: Action = .observe
+    public var captured: Optional<l.Value> = .none
+    public var patch: Optional<l.Value> = .none
+    public var mask: Optional<l.Value> = .none
+    public mutating func visit(_ t: inout l.Tape, _ site: Site, _ x: l.Value) -> Result<l.Value,
+        l.Error> {
+        if self.target != site {
+            return .ok(x)
+        }
+        return lower(
+            &t,
+            x,
+            self.limit,
+            self.action,
+            false,
+            &self.captured,
+            &self.mask,
+            &self.patch
+        )
+    }
+    public func output() -> Result<l.Value, l.Error> {
+        guard let value = self.captured else {
+            return .err(.invalid_binding)
+        }
+        return .ok(value)
+    }
+}
+
+public func token_mask(_ size: l.Shape, batch: Int, time: Int) -> Result<l.Mask, l.Error> {
+    if size.rank != 3 || batch < 0 || time < 0 || batch >= size.dim(0)? || time >= size.dim(1)? {
+        return .err(.bounds)
+    }
+    return position_mask(size, row: batch * size.dim(1)? + time)
+}
+public func position_mask(_ size: l.Shape, row: Int) -> Result<l.Mask, l.Error> {
+    if !size.valid() || row < 0 || row >= size.rows {
+        return .err(.bounds)
+    }
+    var values = core.buffer_repeating(false, count: size.count())
+    for j in 0..<size.cols {
+        values[row * size.cols + j] = true
+    }
+    return l.Mask.from(size, consume values)
+}
+
+public func probe(_ tape: inout l.Tape, _ activations: l.Value, _ weights: l.Value)
+    -> Result<l.Value, l.Error> {
+    let frozen = tape.unary(l.op_detach, activations)?
+    return tape.matmul(frozen, weights)
+}
+
+public func logit_lens(
+    _ t: inout l.Tape,
+    _ residual: l.Value,
+    _ gain: l.Value,
+    _ bias: l.Value,
+    _ embedding: l.Value
+) -> Result<l.Value, l.Error> {
+    let y = t.unary(l.op_norm, residual)?
+    let scaled = t.mul(y, gain)?
+    let final = t.add(scaled, bias)?
+    let unembedding = t.matrix_transpose(embedding)?
+    return t.matmul(final, unembedding)
+}
+
+func lower(
+    _ t: inout l.Tape,
+    _ x: l.Value,
+    _ limit: Int,
+    _ action: Action,
+    _ differentiable: Bool,
+    _ captured: inout Optional<l.Value>,
+    _ mask_input: inout Optional<l.Value>,
+    _ patch: inout Optional<l.Value>
+) -> Result<l.Value, l.Error> {
+    if !t.owns(x) {
+        return .err(.foreign_value)
+    }
+    if x.dtype != .float32 {
+        return .err(.invalid_binding)
+    }
+    if let _ = captured {
+        return .err(.duplicate)
+    }
+    if x.size.count() > limit / 4 {
+        return .err(.exhausted)
+    }
+    captured = .some(x)
+    if action == .observe {
+        return .ok(x)
+    }
+    let mask = t.input(x.size, dtype: .boolean)?
+    mask_input = .some(mask)
+    if action == .ablate {
+        let zero = t.affine(x, 0)?
+        return t.select(mask, zero, x)
+    }
+    let source = t.input(x.size, trainable: differentiable)?
+    patch = .some(source)
+    let value = if action == .steer { t.add(x, source)? } else { source }
+    return t.select(mask, value, x)
+}

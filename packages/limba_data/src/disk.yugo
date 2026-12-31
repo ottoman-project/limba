@@ -1,0 +1,322 @@
+import core
+import limba_io as codec
+import system
+import limba as l
+import limba_text as tokens
+import limba_train as train
+
+const corpus_v1: u64 = 0x01535550524f43
+const corpus_v3: u64 = 0x03535550524f43
+const bpe_v2: u64 = 0x02455042
+const corpus_v2: u64 = 0x02535550524f43
+const shard_v2: u64 = 0x024452414853
+const bpe_v1: u64 = 0x01455042
+const shard_v1: u64 = 0x014452414853
+
+func put(_ bytes: inout core.Buffer<u8>, _ x: u64, width: Int = 8) {
+    for i in 0..<width {
+        bytes.append(u8((x >> u64(i * 8)) & 255))
+    }
+}
+func word(_ data: ReadSpan<u8>, _ offset: Int, width: Int = 8) -> u64 {
+    var x: u64 = 0
+    for i in 0..<width {
+        x = x | (u64(data[offset + i]) << u64(8 * i))
+    }
+    return x
+}
+func short(_ data: ReadSpan<u8>, _ index: Int) -> Int {
+    return Int(data[index]) + 256 * Int(data[index + 1])
+}
+func number(_ bytes: ReadSpan<u8>, _ index: Int, max: Int = Int.max_value) -> Result<Int, l.Error> {
+    let n = word(bytes, index)
+    if n > u64(max) {
+        return .err(.invalid_data)
+    }
+    return .ok(Int(n))
+}
+
+public func directory(_ path: ReadSpan<u8>) -> Result<system.Directory, l.Error> uses system.Files {
+    switch system.Files.directory(path, allocator: core.system_allocator()) {
+        case .ok(let d):
+            return .ok(consume d)
+        case .err(_):
+            return .err(.invalid_data)
+    }
+}
+public struct Path {
+    public let parent: system.Directory
+    public let name: core.Array<u8>
+    public static func resolve(_ path: ReadSpan<u8>) -> Result<Path, l.Error> uses system.Files {
+        var at = path.count
+        while at > 0 && path[at - 1] != 47 {
+            at -= 1
+        }
+        if at == path.count {
+            return .err(.invalid_data)
+        }
+        let dir = if at ==
+            0 { directory(core.string_bytes("."))? } else { directory(path[0..<at])? }
+        return .ok(Path(parent: consume dir, name: copy_bytes(path[at..<path.count])))
+    }
+}
+public func child(_ dir: borrowing system.Directory, _ name: ReadSpan<u8>, create: Bool)
+    -> Result<system.Directory, l.Error> {
+    let allocator = core.system_allocator()
+    if create {
+        if case .err(_) = dir.create_directory(name, allocator: allocator) {
+            return .err(.invalid_data)
+        }
+    }
+    switch dir.directory(name, allocator: allocator) {
+        case .ok(let d):
+            return .ok(consume d)
+        case .err(_):
+            return .err(.invalid_data)
+    }
+}
+func shard_name(_ index: Int) -> core.Array<u8> {
+    var digits = core.buffer<u8>(capacity: 20)
+    var x = index
+    while x > 0 || digits.count() < 5 {
+        digits.append(u8(x % 10 + 48))
+        x /= 10
+    }
+    var name = core.buffer<u8>(capacity: 24)
+    while let c = digits.pop() {
+        name.append(c)
+    }
+    for c in core.string_bytes(".lmb") {
+        name.append(c)
+    }
+    return core.freeze(consume name)
+}
+
+public func save_tokenizer(_ dir: borrowing system.Directory, _ bpe: tokens.Bpe) -> Result<u64,
+    l.Error> uses system.Entropy {
+    let extended = bpe.regular() > 4096 || bpe.rules.split != 0 || bpe.rules.normalization != 0 ||
+        bpe.specials.count() > 0
+    var bytes = core.buffer<u8>(capacity: 56 + bpe.merges.count() * 4)
+    put(&bytes, if extended { bpe_v2 } else { bpe_v1 })
+    put(&bytes, u64(bpe.regular()))
+    put(&bytes, u64(bpe.rules.split))
+    put(&bytes, u64(bpe.rules.normalization))
+    put(&bytes, u64(bpe.specials.count()))
+    put(&bytes, 0)
+    for id in bpe.merges {
+        put(&bytes, u64(id), width: if extended { 4 } else { 2 })
+    }
+    for name in bpe.specials {
+        put(&bytes, u64(name.count()), width: 4)
+        codec.push(&bytes, name.span())
+    }
+    let h = fingerprint(bytes.span())
+    put(&bytes, h)
+    train.save(dir, name: core.string_bytes("tokenizer"), bytes: bytes.span())?
+    return .ok(h)
+}
+public func load_tokenizer(_ dir: borrowing system.Directory, expected: Optional<u64> = .none)
+    -> Result<tokens.Bpe, l.Error> {
+    let file = train.load(dir, name: core.string_bytes("tokenizer"), limit: 6291456)?
+    let bytes = file.span()
+    let end = bytes.count - 8
+    let h = fingerprint(bytes[0..<end])
+    if let value = expected {
+        if value != h {
+            return .err(.invalid_data)
+        }
+    }
+    let extended = word(bytes, 0) == bpe_v2
+    if (!extended && word(bytes, 0) != bpe_v1) || h != word(bytes, end) || word(bytes, 40) != 0 {
+        return .err(.invalid_data)
+    }
+    let count = number(bytes, 8, max: if extended { 131072 } else { 4096 })?
+    let split = number(bytes, 16, max: 5)?
+    let norm = number(bytes, 24, max: 4)?
+    let extra = number(bytes, 32, max: 1024)?
+    let width = if extended { 4 } else { 2 }
+    if count < 256 || count + extra > 131072 || (!extended && split + norm + extra != 0) || end <
+        48 + (count - 256) * 2 * width {
+        return .err(.invalid_data)
+    }
+    var at = 48
+    var table = core.buffer<i32>(capacity: 2 * (count - 256))
+    for _ in 0..<(count - 256) * 2 {
+        let id = word(bytes, at, width: width)
+        if id >= u64(count) {
+            return .err(.invalid_data)
+        }
+        table.append(i32(id))
+        at += width
+    }
+    var names = core.buffer<core.Array<u8>>(capacity: extra)
+    for _ in 0..<extra {
+        if end - at < 4 {
+            return .err(.invalid_data)
+        }
+        let length = Int(word(bytes, at, width: 4))
+        at += 4
+        if length > 4096 || length > end - at {
+            return .err(.invalid_data)
+        }
+        names.append(copy_bytes(bytes[at..<at + length]))
+        at += length
+    }
+    if at != end {
+        return .err(.invalid_data)
+    }
+    return tokens.Bpe.build(
+        table.span(),
+        rules: tokens.Rules.create(split, norm)?,
+        specials: .some(core.freeze(consume names))
+    )
+}
+
+public struct Shard {
+    public let windows: Int
+    public let hash: u64
+    public let bytes: Int
+}
+public struct Statistics {
+    public var documents: Int = 0
+    public var windows: Int = 0
+    public var tokens: Int = 0
+    public var supervised: Int = 0
+}
+public struct Partition {
+    public let stats: Statistics
+    public let shards: core.Array<Shard>
+}
+func describe(_ out: inout core.Buffer<u8>, _ stats: Statistics, _ shards: ReadSpan<Shard>) {
+    put(&out, u64(stats.documents))
+    put(&out, u64(stats.windows))
+    put(&out, u64(stats.tokens))
+    put(&out, u64(stats.supervised))
+    put(&out, u64(shards.count))
+    for shard in shards {
+        put(&out, u64(shard.windows))
+        put(&out, shard.hash)
+        put(&out, u64(shard.bytes))
+    }
+}
+func partition(_ bytes: ReadSpan<u8>, _ at: inout Int, _ sequence: Int) -> Result<Partition,
+    l.Error> {
+    if bytes.count - at < 40 {
+        return .err(.invalid_data)
+    }
+    let s = Statistics(
+        documents: number(bytes, at)?,
+        windows: number(bytes, at + 8, max: Int.max_value / sequence)?,
+        tokens: number(bytes, at + 16)?,
+        supervised: number(bytes, at + 24)?
+    )
+    let count = number(bytes, at + 32, max: (bytes.count - at - 40) / 24)?
+    at += 40
+    if s.tokens > s.windows * sequence || s.supervised > s.tokens || s.documents > s.supervised ||
+        s.windows > s.supervised {
+        return .err(.invalid_data)
+    }
+    var list = core.buffer<Shard>(capacity: count)
+    var remaining = s.windows
+    for _ in 0..<count {
+        let n = number(bytes, at, max: remaining)?
+        if n == 0 {
+            return .err(.invalid_data)
+        }
+        remaining -= n
+        list.append(
+            Shard(
+                windows: n,
+                hash: word(bytes, at + 8),
+                bytes: number(bytes, at + 16, max: 268501056)?
+            )
+        )
+        at += 24
+    }
+    if remaining != 0 {
+        return .err(.invalid_data)
+    }
+    return .ok(Partition(stats: s, shards: core.freeze(consume list)))
+}
+
+public struct Corpus {
+    public let path: core.Array<u8>
+    public let tokenizer: tokens.Bpe
+    public let external: Optional<tokens.HfTokenizer> = .none
+    public let identity: u64
+    public let sequence: Int
+    public let sft: Bool
+    public let training: Partition
+    public let validation: Partition
+    func id_width() -> Int {
+        if self.vocabulary() > 65536 {
+            return 4
+        }
+        if let _ = self.external {
+            return 4
+        }
+        return 2
+    }
+    public func vocabulary() -> Int {
+        if let tok = self.external {
+            return tok.vocabulary()
+        }
+        return self.tokenizer.vocabulary() + 2
+    }
+    public static func open(_ path: core.Array<u8>) -> Result<Corpus, l.Error> uses system.Files {
+        let dir = directory(path.span())?
+        let file = train.load(dir, name: core.string_bytes("manifest"), limit: 67108864)?
+        let bytes = file.span()
+        let end = bytes.count - 8
+        let imported = word(bytes, 0) == corpus_v2
+        let wide = imported || word(bytes, 0) == corpus_v3
+        if end < 152 || (!wide && word(bytes, 0) != corpus_v1) || word(bytes, 8) !=
+            (if wide { 32 } else { 16 }) || fingerprint(bytes[0..<end]) != word(bytes, end) {
+            return .err(.invalid_data)
+        }
+        let sequence = number(bytes, 16, max: 8192)?
+        if sequence == 0 || word(bytes, 24) > 1 {
+            return .err(.invalid_data)
+        }
+        var external: Optional<tokens.HfTokenizer> = .none
+        var at = 72
+        let empty = core.buffer<i32>(capacity: 0)
+        var tokenizer = tokens.Bpe.from_merges(empty.span())?
+        if imported {
+            let source = train.load(dir, name: core.string_bytes("tokenizer"), limit: 16777216)?
+            if fingerprint(source.span()) != word(bytes, 32) {
+                return .err(.checkpoint)
+            }
+            external = .some(
+                tokens.HfTokenizer.parse(
+                    source,
+                    bos: number(bytes, at)?,
+                    eos: number(bytes, at + 8)?
+                )?
+            )
+            at += 16
+        } else {
+            tokenizer = load_tokenizer(dir, expected: .some(word(bytes, 32)))?
+            if wide != (tokenizer.vocabulary() + 2 > 65536) {
+                return .err(.invalid_data)
+            }
+        }
+        let training = partition(bytes, &at, sequence)?
+        let validation = partition(bytes, &at, sequence)?
+        if training.stats.windows == 0 || at != end {
+            return .err(.invalid_data)
+        }
+        return .ok(
+            Corpus(
+                path: path,
+                tokenizer: tokenizer,
+                external: external,
+                identity: word(bytes, end),
+                sequence: sequence,
+                sft: word(bytes, 24) == 1,
+                training: training,
+                validation: validation
+            )
+        )
+    }
+}

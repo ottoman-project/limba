@@ -1,0 +1,6 @@
+{"clean": "Today the capital of Japan is", "corrupt": "Today the capital of Italy is", "positive": " Tokyo", "negative": " Rome"}
+{"clean": "What is the capital of Japan? Answer:", "corrupt": "What is the capital of Germany? Answer:", "positive": " Tokyo", "negative": " Berlin"}
+{"clean": "Everyone knows that the capital of Japan is", "corrupt": "Everyone knows that the capital of France is", "positive": " Tokyo", "negative": " Paris"}
+{"clean": "I learned that the capital of Japan is", "corrupt": "I learned that the capital of Spain is", "positive": " Tokyo", "negative": " Madrid"}
+{"clean": "Name the capital of Japan. Answer:", "corrupt": "Name the capital of China. Answer:", "positive": " Tokyo", "negative": " Beijing"}
+{"clean": "Geography quiz: the capital of Japan is", "corrupt": "Geography quiz: the capital of France is", "positive": " Tokyo", "negative": " Paris"}

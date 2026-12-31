@@ -1,0 +1,186 @@
+import core
+import limba as l
+
+public struct Parameter {
+    public let layer: Int
+    public let name: StaticString
+    public let value: l.Value
+    public let initial: l.Matrix
+    public let path: Optional<Path> = .none
+    public let role: Role = .weight
+    public let trainable: Bool = true
+
+    public func key() -> core.Array<u8> {
+        if let path = self.path {
+            return path.bytes
+        }
+        return Path.layer(self.layer).child(self.name).bytes
+    }
+}
+
+public struct Parameters {
+    var list_: core.Buffer<Parameter>
+    var rng_: l.Key
+    var stream: Int = 0
+    public var random_input: Optional<l.Value> = .none
+    public var aliases: Optional<core.Array<Alias>> = .none
+    public var named: Bool = false
+    public static func create(_ rng: l.Key) -> Parameters {
+        return Parameters(list_: core.buffer<Parameter>(capacity: 16), rng_: rng)
+    }
+    public func items() -> ReadSpan<Parameter> from self {
+        return self.list_.span()
+    }
+    public func count() -> Int {
+        var n = 0
+        for p in self.list_ {
+            n += p.value.size.count()
+        }
+        return n
+    }
+    public mutating func insert(
+        _ t: inout l.Tape,
+        _ layer: Int,
+        _ name: StaticString,
+        _ initial: l.Matrix,
+        trainable: Bool = true
+    ) -> Result<l.Value, l.Error> {
+        for p in self.list_ {
+            if p.layer == layer && p.name == name {
+                return .err(.duplicate)
+            }
+        }
+        let x = t.input(initial.size, trainable: trainable)?
+        self.list_.append(
+            Parameter(layer: layer, name: name, value: x, initial: initial, trainable: trainable)
+        )
+        return .ok(x)
+    }
+    public mutating func weight(
+        _ t: inout l.Tape,
+        _ layer: Int,
+        _ name: StaticString,
+        _ size: l.Shape,
+        scale: f32
+    ) -> Result<l.Value, l.Error> {
+        let w = self.rng_.matrix(size, scale: scale)?
+        return self.insert(&t, layer, name, w)
+    }
+    public func bind<S: l.Session>(_ session: inout S) -> Result<(), l.Error> {
+        for p in self.list_ {
+            session.upload(p.value, p.initial)?
+        }
+        return .ok(())
+    }
+}
+
+public func linear(
+    _ t: inout l.Tape,
+    _ parameters: inout Parameters,
+    _ x: l.Value,
+    _ layer: Int,
+    _ weight: StaticString,
+    _ bias: StaticString,
+    _ width: Int
+) -> Result<l.Value, l.Error> {
+    let w = parameters.weight(
+        &t,
+        layer,
+        weight,
+        l.matrix_shape(x.size.cols, width),
+        scale: core.sqrt(3.0 / f32(x.size.cols))
+    )?
+    let b = parameters.insert(&t, layer, bias, l.full(l.shape([width])?, 0)?)?
+    let y = t.matmul(x, w)?
+    return t.add(y, b)
+}
+
+public func layer_norm(
+    _ t: inout l.Tape,
+    _ parameters: inout Parameters,
+    _ x: l.Value,
+    _ layer: Int,
+    _ gain: StaticString,
+    _ bias: StaticString
+) -> Result<l.Value, l.Error> {
+    let size = l.shape([x.size.cols])?
+    let g = parameters.insert(&t, layer, gain, l.full(size, 1)?)?
+    let b = parameters.insert(&t, layer, bias, l.full(size, 0)?)?
+    let norm = t.unary(l.op_norm, x)?
+    let scaled = t.mul(norm, g)?
+    return t.add(scaled, b)
+}
+
+public func mse(_ t: inout l.Tape, _ x: l.Value, _ target: l.Value) -> Result<l.Value, l.Error> {
+    if x.size != target.size {
+        return .err(.shape)
+    }
+    let neg = t.affine(target, -1)?
+    let diff = t.add(x, neg)?
+    let sq = t.mul(diff, diff)?
+    let total = t.sum(sq)?
+    return t.affine(total, 1.0 / f32(x.size.count()))
+}
+
+public func token_scores(_ t: inout l.Tape, _ logits: l.Value, _ labels: l.Value) -> Result<l.Value,
+    l.Error> {
+    if labels.dtype == .int32 {
+        let loss = t.indexed_loss(logits, labels)?
+        return t.affine(loss, -1)
+    }
+    if logits.size != labels.size {
+        return .err(.shape)
+    }
+    let logp = t.unary(l.op_log_probs, logits)?
+    let selected = t.mul(logp, labels)?
+    return t.sum_cols(selected)
+}
+
+public func cross_entropy(_ t: inout l.Tape, _ logits: l.Value, _ labels: l.Value, tokens: Int)
+    -> Result<l.Value, l.Error> {
+    if tokens < 1 || tokens > logits.size.rows {
+        return .err(.invalid_data)
+    }
+    let scores = token_scores(&t, logits, labels)?
+    let total = t.sum(scores)?
+    return t.affine(total, -1.0 / f32(tokens))
+}
+
+public protocol Optimizer {
+    func update(_ tape: inout l.Tape, _ parameter: l.Value, _ gradient: l.Value) -> Result<l.Value,
+        l.Error>
+}
+public struct Sgd: Optimizer {
+    public let rate: f32
+    public func update(_ tape: inout l.Tape, _ parameter: l.Value, _ gradient: l.Value)
+        -> Result<l.Value, l.Error> {
+        if !(self.rate > 0) || parameter.size != gradient.size {
+            return .err(.invalid_data)
+        }
+        let delta = tape.affine(gradient, -self.rate)?
+        return tape.add(parameter, delta)
+    }
+}
+
+public func weighted_cross_entropy(
+    _ t: inout l.Tape,
+    _ logits: l.Value,
+    _ labels: l.Value,
+    inverse_tokens: l.Value
+) -> Result<l.Value, l.Error> {
+    if inverse_tokens.size.count() != 1 {
+        return .err(.shape)
+    }
+    let scores = token_scores(&t, logits, labels)?
+    return weighted_scores(&t, scores, inverse_tokens)
+}
+
+public func weighted_scores(_ t: inout l.Tape, _ scores: l.Value, _ inverse_tokens: l.Value)
+    -> Result<l.Value, l.Error> {
+    if inverse_tokens.size.count() != 1 {
+        return .err(.shape)
+    }
+    let total = t.sum(scores)?
+    let negative = t.affine(total, -1)?
+    return t.mul(negative, inverse_tokens)
+}

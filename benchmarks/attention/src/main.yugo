@@ -1,0 +1,70 @@
+import core
+import io
+import system
+import limba as l
+import limba_cpu as cpu
+
+func micros() -> Result<f64, l.Error> uses system.Clock {
+    switch system.Clock.monotonic() {
+        case .ok(let t):
+            return .ok(f64(t.seconds) * 1000000.0 + f64(t.nanoseconds) * 0.001)
+        case .err(_):
+            return .err(.device)
+    }
+}
+
+func probe(_ sequence: Int, _ workers: Int) -> Result<(), l.Error> uses system.Clock {
+    var t = l.Tape.create()
+    let q = t.input(l.matrix_shape(512, 64))?
+    let k = t.input(q.size)?
+    let product = t.mm(q, t.matrix_transpose(k)?)?
+    let scores = t.affine(product, 0.125)?
+    let pattern = t.causal(scores, sequence: sequence)?
+    let device = cpu.Cpu(workers: workers)
+    var session = device.prepare(t.plan(core.read_span([pattern]))?)?
+    var observed = device.prepare(t.plan(core.read_span([pattern, product, scores]))?)?
+    var key = l.Key(state: 67)
+    for input in [q, k] {
+        let x = key.matrix(input.size, scale: 0.5)?
+        session.upload(input, x)?
+        observed.upload(input, x)?
+    }
+    observed.run(.eager)?
+    let expected = observed.download(pattern)?.dense()
+    for _ in 0..<8 {
+        session.run(.replay)?
+    }
+    for _ in 0..<7 {
+        let start = micros()?
+        for _ in 0..<16 {
+            session.run(.replay)?
+        }
+        let elapsed = micros()? - start
+        print(
+            "sequence \(sequence) workers \(workers) calls \(session.dispatch_count()) us \(elapsed / 16.0)"
+        )
+    }
+    let actual = session.download(pattern)?.dense()
+    for i in 0..<pattern.size.count() {
+        assert(actual[i] == expected[i])
+    }
+    return .ok(())
+}
+
+func measure() -> Result<(), l.Error> uses system.Clock {
+    for workers in [1, 4] {
+        probe(512, workers)?
+        probe(64, workers)?
+    }
+    return .ok(())
+}
+
+func main() -> Int {
+    switch measure() {
+        case .ok(_):
+            return 0
+        case .err(let error):
+            print(error)
+            return 1
+    }
+}

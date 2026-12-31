@@ -1,0 +1,304 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_text as tokens
+import limba_interp as inspect
+
+public func generation_decoder(
+    _ t: inout l.Tape,
+    _ p: inout nn.Parameters,
+    _ c: Config,
+    incremental: Bool = false
+) -> Result<Decoder, l.Error> {
+    if c.vocabulary < 258 || c.vocabulary > 131074 || !c.valid() || c.batch *
+        c.sequence > 2147483647 {
+        return .err(.shape)
+    }
+    var hooks = inspect.Pass()
+    return build_decoder(&t, &p, c, &hooks, true, last_only: true, incremental: incremental)
+}
+
+extension Decoder {
+    public func generation_plan(_ tape: borrowing l.Tape, retain_kv: Bool = false) -> Result<l.Plan,
+        l.Error> {
+        if retain_kv {
+            if self.kv.count() == 0 {
+                return .err(.invalid_binding)
+            }
+            var outputs = core.copy_to_buffer(self.kv)
+            outputs.append(self.logits)
+            return tape.plan(outputs.span())
+        }
+        return tape.plan(core.read_span([self.logits]))
+    }
+}
+
+public struct DecoderGenerationSession<S: l.Session>: GenerativeModel {
+    let model: Decoder
+    let last: l.Value
+    var engine: S
+    var requests: core.Buffer<Optional<GenerationRequest>>
+    var keys: core.Buffer<l.Key>
+    var ids: core.Buffer<i32>
+    var lengths: core.Buffer<Int>
+    var emitted: core.Buffer<Int>
+    var live: Int = 0
+
+    public static func create(_ model: Decoder, _ engine: S) -> Result<DecoderGenerationSession<S>,
+        l.Error> {
+        guard let last = model.last else {
+            return .err(.invalid_binding)
+        }
+        let c = model.config
+        var s = consume engine
+        s.upload_indices(model.positions, tokens.positions(c.batch, c.sequence)?)?
+        s.upload_indices(
+            model.starts,
+            l.Indices.from(
+                model.starts.size,
+                core.buffer_zeroed<i32>(count: model.starts.size.count())
+            )?
+        )?
+        return .ok(
+            DecoderGenerationSession<S>(
+                model: model,
+                last: last,
+                engine: consume s,
+                requests: core.buffer_repeating(Optional<GenerationRequest>.none, count: c.batch),
+                keys: core.buffer_repeating(l.Key(state: 0), count: c.batch),
+                ids: core.buffer_zeroed<i32>(count: c.batch *
+                        c.sequence),
+                lengths: core.buffer_zeroed<Int>(count: c.batch),
+                emitted: core.buffer_zeroed<Int>(count: c.batch)
+            )
+        )
+    }
+
+    public mutating func refresh<T: l.Session>(
+        _ training: borrowing T,
+        _ source: nn.StateDict,
+        _ dest: nn.StateDict
+    ) -> Result<(), l.Error> {
+        let targets = dest.entries.span()
+        if self.live != 0 || source.entries.count() != targets.count {
+            return .err(.invalid_binding)
+        }
+        for i in 0..<targets.count {
+            let p = source.entries[i]
+            if p.key() != targets[i].key() || p.value.size != targets[i].value.size {
+                return .err(.invalid_binding)
+            }
+            self.engine.upload(targets[i].value, training.download(p.value)?)?
+        }
+        return .ok(())
+    }
+    public func active() -> Int {
+        return self.live
+    }
+    public func available() -> Int {
+        return self.requests.count() - self.live
+    }
+    public mutating func submit(_ request: GenerationRequest) -> Result<(), l.Error> {
+        let c = self.model.config
+        if request.prompt.count() == 0 || request.max_new_tokens < 1 ||
+            !request.sampling.valid(c.vocabulary - 1) {
+            return .err(.invalid_data)
+        }
+        var slot = c.batch
+        for i in 0..<c.batch {
+            if let current = self.requests[i] {
+                if current.id == request.id {
+                    return .err(.duplicate)
+                }
+            } else if slot == c.batch {
+                slot = i
+            }
+        }
+        if slot == c.batch {
+            return .err(.exhausted)
+        }
+        for token in request.prompt {
+            if token < 0 || Int(token) >= c.vocabulary {
+                return .err(.bounds)
+            }
+        }
+        let n = core.min(c.sequence, request.prompt.count())
+        for j in 0..<n {
+            self.ids[slot * c.sequence + j] = request.prompt[request.prompt.count() - n + j]
+        }
+        self.requests[slot] = .some(request)
+        self.keys[slot] = l.Key(state: request.seed)
+        self.lengths[slot] = n
+        self.emitted[slot] = 0
+        self.live += 1
+        return .ok(())
+    }
+
+    public mutating func logits() -> Result<l.Matrix, l.Error> {
+        if self.live == 0 {
+            return .err(.exhausted)
+        }
+        let c = self.model.config
+        var rows = core.buffer<i32>(capacity: c.batch)
+        for i in 0..<c.batch {
+            rows.append(i32(i * c.sequence + core.max(1, self.lengths[i]) - 1))
+        }
+        var input = core.buffer<i32>(capacity: self.ids.count())
+        for id in self.ids.span() {
+            input.append(id)
+        }
+        self.engine.upload_indices(
+            self.model.input,
+            l.Indices.from(self.model.input.size, consume input)?
+        )?
+        self.engine.upload_indices(self.last, l.Indices.from(self.last.size, consume rows)?)?
+        self.engine.run(.replay)?
+        return self.engine.download(self.model.logits)
+    }
+
+    public mutating func step() -> Result<core.Array<GeneratedToken>, l.Error> {
+        let scores = self.logits()?
+        return self.sample(scores)
+    }
+    mutating func sample(_ scores: l.Matrix) -> Result<core.Array<GeneratedToken>, l.Error> {
+        let dense = scores.dense()
+        let c = self.model.config
+        let eos = c.vocabulary - 1
+        var out = core.buffer<GeneratedToken>(capacity: self.live)
+        for i in 0..<c.batch {
+            guard let request = self.requests[i] else {
+                continue
+            }
+            // Compact away BOS before top-k and nucleus selection. The sampler
+            // requires finite scores and EOS keeps its original output ID.
+            var values = core.buffer<f32>(capacity: eos)
+            for j in 0..<(eos - 1) {
+                values.append(dense[i * c.vocabulary + j])
+            }
+            values.append(dense[i * c.vocabulary + eos])
+            let row = l.Matrix.from(l.matrix_shape(1, eos), consume values)?
+            let selected = request.sampling.select(row, key: &self.keys[i])?
+            let token = if Int(selected) == eos - 1 { i32(eos) } else { selected }
+            self.emitted[i] += 1
+            let done = self.emitted[i] == request.max_new_tokens || (
+                !request.ignore_eos && Int(token) == eos
+            )
+            out.append(GeneratedToken(id: request.id, token: token, finished: done))
+            if done {
+                self.requests[i] = .none
+                self.live -= 1
+            } else {
+                let offset = i * c.sequence
+                if self.lengths[i] == c.sequence {
+                    for j in 1..<c.sequence {
+                        self.ids[offset + j - 1] = self.ids[offset + j]
+                    }
+                } else {
+                    self.lengths[i] += 1
+                }
+                self.ids[offset + self.lengths[i] - 1] = token
+            }
+        }
+        return .ok(core.freeze(consume out))
+    }
+}
+
+// Sliding the window changes every retained token's learned position,
+// invalidating all cached keys and values for that stream.
+public struct CachedDecoderSession<S: l.Session>: GenerativeModel {
+    var window: DecoderGenerationSession<S>
+    let model: Decoder
+    var engine: S
+    var ready: Bool = false
+    var pending: Optional<l.Matrix> = .none
+
+    public static func create(
+        _ window: DecoderGenerationSession<S>,
+        _ model: Decoder,
+        _ engine: S
+    ) -> Result<CachedDecoderSession<S>, l.Error> {
+        let a = window.model.config
+        let b = model.config
+        if !model.incremental || a.batch != b.batch || a.sequence != b.sequence || a.vocabulary !=
+            b.vocabulary || a.layers != b.layers || a.iterations != b.iterations || a.width !=
+            b.width || a.heads != b.heads || a.shared() != b.shared() {
+            return .err(.invalid_binding)
+        }
+        return .ok(
+            CachedDecoderSession<S>(window: consume window, model: model, engine: consume engine)
+        )
+    }
+
+    public func active() -> Int {
+        return self.window.active()
+    }
+    public func available() -> Int {
+        return self.window.available()
+    }
+    public mutating func submit(_ request: GenerationRequest) -> Result<(), l.Error> {
+        self.window.submit(request)?
+        self.ready = false
+        self.pending = .none
+        return .ok(())
+    }
+    public mutating func logits() -> Result<l.Matrix, l.Error> {
+        if let scores = self.pending {
+            return .ok(scores)
+        }
+        let scores = self.compute()?
+        self.pending = .some(scores)
+        return .ok(scores)
+    }
+    mutating func compute() -> Result<l.Matrix, l.Error> {
+        if self.active() == 0 {
+            return .err(.exhausted)
+        }
+        let c = self.model.config
+        if !self.ready {
+            let scores = self.window.logits()?
+            for i in 0..<c.batch {
+                if let _ = self.window.requests[i] {
+                    if self.window.lengths[i] == c.sequence {
+                        return .ok(scores)
+                    }
+                }
+            }
+            let kv = self.window.model.kv
+            for i in 0..<kv.count() {
+                self.engine.seed_cache(i, from: self.window.engine, value: kv[i])?
+            }
+            self.ready = true
+            return .ok(scores)
+        }
+        self.ready = false
+        var ids = core.buffer<i32>(capacity: c.batch)
+        var positions = core.buffer<i32>(capacity: c.batch)
+        var slide = false
+        for i in 0..<c.batch {
+            if let _ = self.window.requests[i] {
+                let pos = self.window.lengths[i] - 1
+                ids.append(self.window.ids[i * c.sequence + pos])
+                positions.append(i32(pos))
+                slide = slide || pos == c.sequence - 1
+            } else {
+                ids.append(0)
+                positions.append(-1)
+            }
+        }
+        let shape = self.model.input.size
+        self.engine.upload_indices(self.model.input, l.Indices.from(shape, consume ids)?)?
+        self.engine.upload_indices(
+            self.model.positions,
+            l.Indices.from(shape, consume positions)?
+        )?
+        self.engine.run(.replay)?
+        let scores = self.engine.download(self.model.logits)?
+        self.ready = !slide
+        return .ok(scores)
+    }
+    public mutating func step() -> Result<core.Array<GeneratedToken>, l.Error> {
+        let scores = self.logits()?
+        self.pending = .none
+        return self.window.sample(scores)
+    }
+}

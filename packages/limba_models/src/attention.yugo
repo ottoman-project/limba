@@ -1,0 +1,374 @@
+import core
+import math
+import limba as l
+import limba_nn as nn
+import limba_interp as inspect
+
+public enum AttentionMask {
+    case bidirectional
+    case causal
+    case packed(l.Value)
+    case additive(l.Value)
+    case allowed(l.Value)
+}
+
+public struct Invocation {
+    public let layer: Int = 0
+    public let rotary: Optional<l.Value> = .none
+    public let memory_rotary: Optional<l.Value> = .none
+    public let capacity: Int = 0
+    public let reference: Bool = false
+    public let adapter: Optional<LoRAPlan> = .none
+
+    func project(_ g: inout nn.Graph, _ linear: nn.Linear, _ x: l.Value, _ bit: Int)
+        -> Result<l.Value, l.Error> {
+        if let _ = self.adapter {
+            if !linear.transposed {
+                return .err(.invalid_binding)
+            }
+            let w = g.value(linear.weight)?
+            return adapted(&g.tape, x, w, self.capacity > 0, self.adapter, self.layer, bit)
+        }
+        return linear.project(&g, x, vector: self.capacity > 0)
+    }
+}
+
+public struct AttentionResult {
+    public let output: l.Value
+    public let key: l.Value
+    public let value: l.Value
+}
+
+public struct MultiHeadAttention {
+    public let query: nn.Linear
+    public let key: nn.Linear
+    public let value: nn.Linear
+    public let output: nn.Linear
+    public let heads: Int
+    public let kv_heads: Int
+
+    public static func create(
+        _ p: inout nn.Registry,
+        _ path: nn.Path,
+        width: Int,
+        heads: Int,
+        kv_heads: Int = 0,
+        memory_width: Int = 0,
+        bias: Bool = true,
+        layer: Int = 0
+    ) -> Result<MultiHeadAttention, l.Error> {
+        let kv = if kv_heads == 0 { heads } else { kv_heads }
+        let memory = if memory_width == 0 { width } else { memory_width }
+        if width < 1 || memory < 1 || heads < 1 || kv < 1 || width % heads != 0 || heads % kv != 0 {
+            return .err(.shape)
+        }
+        let d = width / heads * kv
+        let scale = nn.Init.uniform(core.sqrt(3.0 / f32(width)))
+        let mem = nn.Init.uniform(core.sqrt(3.0 / f32(memory)))
+        let q = nn.Linear.create(
+            &p,
+            path,
+            width,
+            width,
+            bias: bias,
+            initializer: scale,
+            layer: layer,
+            weight_name: "q.weight",
+            bias_name: "q.bias"
+        )?
+        let k = nn.Linear.create(
+            &p,
+            path,
+            memory,
+            d,
+            bias: bias,
+            initializer: mem,
+            layer: layer,
+            weight_name: "k.weight",
+            bias_name: "k.bias"
+        )?
+        let v = nn.Linear.create(
+            &p,
+            path,
+            memory,
+            d,
+            bias: bias,
+            initializer: mem,
+            layer: layer,
+            weight_name: "v.weight",
+            bias_name: "v.bias"
+        )?
+        let o = nn.Linear.create(
+            &p,
+            path,
+            width,
+            width,
+            bias: bias,
+            initializer: scale,
+            layer: layer,
+            weight_name: "o.weight",
+            bias_name: "o.bias"
+        )?
+        return .ok(
+            MultiHeadAttention(query: q, key: k, value: v, output: o, heads: heads, kv_heads: kv)
+        )
+    }
+    public func forward(
+        _ g: inout nn.Graph,
+        _ x: l.Value,
+        _ mask: AttentionMask,
+        call: Optional<Invocation> = .none
+    ) -> Result<l.Value, l.Error> {
+        return self.cross(&g, x, x, mask, call: call)
+    }
+    public func cross(
+        _ g: inout nn.Graph,
+        _ x: l.Value,
+        _ memory: l.Value,
+        _ mask: AttentionMask,
+        call: Optional<Invocation> = .none
+    ) -> Result<l.Value, l.Error> {
+        var hooks = inspect.Pass()
+        return .ok(self.observed(&g, x, memory, mask, call ?? Invocation(), &hooks)?.output)
+    }
+    public func observed<H: inspect.Hooks>(
+        _ g: inout nn.Graph,
+        _ x: l.Value,
+        _ memory: l.Value,
+        _ mask: AttentionMask,
+        _ call: Invocation,
+        _ hooks: inout H
+    ) -> Result<AttentionResult, l.Error> {
+        let i = call.layer
+        let rank = x.size.rank
+        if (rank != 2 && rank != 3) || rank != memory.size.rank || (
+            rank == 3 && x.size.dim(0)? != memory.size.dim(0)?
+        ) || self.kv_heads < 1 || self.heads < 1 || self.heads % self.kv_heads != 0 ||
+            call.capacity < 0 {
+            return .err(.shape)
+        }
+        var q = call.project(&g, self.query, x, lora_q)?
+        var k = call.project(&g, self.key, memory, lora_k)?
+        let v = call.project(&g, self.value, memory, lora_v)?
+        let d = q.size.cols / self.heads
+        if d < 1 || q.size.cols % self.heads != 0 || k.size.cols != d * self.kv_heads || v.size !=
+            k.size {
+            return .err(.shape)
+        }
+        if let _ = call.memory_rotary {
+            if case .none = call.rotary {
+                return .err(.invalid_binding)
+            }
+        }
+        if let table = call.rotary {
+            if table.size.cols != d {
+                return .err(.shape)
+            }
+            let qr = g.tape.rotary(q, table)?
+            let memory_table = call.memory_rotary ?? table
+            if memory_table.size.cols != d {
+                return .err(.shape)
+            }
+            let kr = g.tape.rotary(k, memory_table)?
+            q = hooks.visit(&g.tape, inspect.Site(layer: i, kind: .rotary_query), qr)?
+            k = hooks.visit(&g.tape, inspect.Site(layer: i, kind: .rotary_key), kr)?
+        }
+        let detailed = call.reference || (hooks.inspect_heads() && hooks.inspect_layer(i))
+        let cached = call.capacity > 0
+        let merged: l.Value
+        if case .packed(let starts) = mask {
+            if cached && detailed {
+                return .err(.unsupported)
+            }
+            if !detailed && (cached || d == 64 || self.query.transposed) {
+                let keys = if cached {
+                    g.tape.cache_row(k, position: starts, capacity: call.capacity)?
+                } else { k }
+                let vals = if cached {
+                    g.tape.cache_row(v, position: starts, capacity: call.capacity)?
+                } else { v }
+                merged = g.tape.projected_attention(
+                    q,
+                    keys,
+                    vals,
+                    starts: starts,
+                    head: d,
+                    cached: cached
+                )?
+            } else {
+                merged = attention_heads(
+                    &g.tape,
+                    &hooks,
+                    i,
+                    self.heads,
+                    self.kv_heads,
+                    q,
+                    k,
+                    v,
+                    mask
+                )?
+            }
+        } else {
+            if cached {
+                return .err(.unsupported)
+            }
+            merged = attention_heads(&g.tape, &hooks, i, self.heads, self.kv_heads, q, k, v, mask)?
+        }
+        let y = call.project(&g, self.output, merged, lora_o)?
+        let result = hooks.visit(&g.tape, inspect.Site(layer: i, kind: .attention), y)?
+        return .ok(AttentionResult(output: result, key: k, value: v))
+    }
+}
+
+func attention_heads<H: inspect.Hooks>(
+    _ t: inout l.Tape,
+    _ hooks: inout H,
+    _ i: Int,
+    _ heads: Int,
+    _ kv_heads: Int,
+    _ queries: l.Value,
+    _ keys: l.Value,
+    _ values: l.Value,
+    _ mask: AttentionMask
+) -> Result<l.Value, l.Error> {
+    let d = queries.size.cols / heads
+    let batched = queries.size.rank == 3
+    let length = queries.size.dim(-2)?
+    let batch = if batched { queries.size.dim(0)? } else { 1 }
+    var bias: Optional<l.Value> = .none
+    var simple = false
+    switch mask {
+        case .packed(let starts):
+            if length != keys.size.dim(-2)? || starts.size !=
+                (
+                    if batched {
+                        l.matrix_shape(batch, length)
+                    } else { l.matrix_shape(length, 1) }
+                ) {
+                return .err(.shape)
+            }
+            bias = .some(t.segment_mask(starts, batched: batched)?)
+        case .causal:
+            if length != keys.size.dim(-2)? {
+                return .err(.shape)
+            }
+            if batch == 1 {
+                simple = true
+            } else {
+                let col = t.slice(queries, start: 0, width: 1)?
+                let flat = t.reshape(col, l.matrix_shape(batch, length))?
+                let fixed = t.unary(l.op_detach, flat)?
+                let zero = t.affine(fixed, 0)?
+                bias = .some(t.segment_mask(zero, batched: true)?)
+            }
+        case .additive(let x):
+            bias = .some(x)
+        case .allowed(let x):
+            if x.dtype != .boolean {
+                return .err(.shape)
+            }
+        case .bidirectional:
+            simple = false
+    }
+    var merged: Optional<l.Value> = .none
+    let group = heads / kv_heads
+    var shared: Optional<l.Value> = .none
+    for h in 0..<heads {
+        let kv = h / group
+        let q0 = t.slice(queries, start: h * d, width: d)?
+        let k0 = t.slice(keys, start: kv * d, width: d)?
+        // A shared edit happens once, before the query heads fan out.
+        // The .value hook below can then edit a single consumer in isolation.
+        if h % group == 0 {
+            let raw_value = t.slice(values, start: kv * d, width: d)?
+            shared = .some(
+                hooks.visit(&t, inspect.Site(layer: i, kind: .kv_value, head: kv), raw_value)?
+            )
+        }
+        guard let v0 = shared else {
+            return .err(.shape)
+        }
+        let q = hooks.visit(&t, inspect.Site(layer: i, kind: .query, head: h), q0)?
+        let k = hooks.visit(&t, inspect.Site(layer: i, kind: .key, head: h), k0)?
+        let v = hooks.visit(&t, inspect.Site(layer: i, kind: .value, head: h), v0)?
+        let soft: l.Value
+        if simple {
+            let a = if batched { t.squeeze(q, 0)? } else { q }
+            let b = if batched { t.squeeze(k, 0)? } else { k }
+            let kt = t.matrix_transpose(b)?
+            let raw = t.mm(a, kt)?
+            let scaled = t.affine(raw, 1.0 / core.sqrt(f32(d)))?
+            let probs = t.causal(scaled, sequence: length)?
+            soft = if batched { t.unsqueeze(probs, 0)? } else { probs }
+        } else {
+            let kt = t.transpose(k, -2, -1)?
+            let raw = t.matmul(q, kt)?
+            let scaled = t.affine(raw, 1.0 / core.sqrt(f32(d)))?
+            var scores = scaled
+            if let b = bias {
+                scores = t.add(scaled, b)?
+            }
+            if case .allowed(let visible) = mask {
+                let blocked = t.affine(scaled, 0, -1e30)?
+                scores = t.select(visible, scaled, blocked)?
+            }
+            if scores.size != scaled.size {
+                return .err(.shape)
+            }
+            let probs = t.unary(l.op_softmax, scores)?
+            if case .allowed(let visible) = mask {
+                let zero = t.affine(probs, 0)?
+                soft = t.select(visible, probs, zero)?
+            } else {
+                soft = probs
+            }
+        }
+        let p = hooks.visit(&t, inspect.Site(layer: i, kind: .pattern, head: h), soft)?
+        let result = t.matmul(p, v)?
+        let head = hooks.visit(&t, inspect.Site(layer: i, kind: .head, head: h), result)?
+        let piece = t.pad(head, start: h * d, width: queries.size.cols)?
+        if let x = merged {
+            merged = .some(t.add(x, piece)?)
+        } else {
+            merged = .some(piece)
+        }
+    }
+    guard let m = merged else {
+        return .err(.shape)
+    }
+    return .ok(m)
+}
+
+public struct RotaryEmbedding {
+    public let width: Int
+    public let context: Int
+    public let theta: f64 = 10000
+    public func forward(_ g: inout nn.Graph, _ x: l.Value, _ table: l.Value) -> Result<l.Value,
+        l.Error> {
+        if table.size.cols != self.width {
+            return .err(.shape)
+        }
+        return g.tape.rotary(x, table)
+    }
+    public func table(_ positions: ReadSpan<Int>) -> Result<l.Matrix, l.Error> {
+        if self.width <= 0 || self.width % 2 != 0 || self.theta <= 0 ||
+            !core.is_finite(self.theta) || positions.count < 1 || positions.count > Int.max_value /
+            self.width {
+            return .err(.shape)
+        }
+        let d = self.width
+        var table = core.buffer_zeroed<f32>(count: positions.count * d)
+        for j in 0..<d / 2 {
+            let freq = 1.0 / math.pow(self.theta, 2.0 * f64(j) / f64(d))
+            for i in 0..<positions.count {
+                if positions[i] < 0 || positions[i] >= self.context {
+                    return .err(.bounds)
+                }
+                let angle = f64(positions[i]) * freq
+                table[i * d + j] = f32(math.cos(angle))
+                table[i * d + j + d / 2] = f32(math.sin(angle))
+            }
+        }
+        return l.Matrix.from(l.matrix_shape(positions.count, d), consume table)
+    }
+}

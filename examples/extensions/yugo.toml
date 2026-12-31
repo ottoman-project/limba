@@ -1,0 +1,23 @@
+[package]
+name = "limba_extensions"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+
+[dependencies]
+limba = { path = "../.." }
+limba_nn = { path = "../../packages/limba_nn" }
+limba_interp = { path = "../../packages/limba_interp" }
+
+[profile.debug]
+optimization = 0
+overflow-checks = true
+
+[profile.release]
+optimization = 2
+overflow-checks = true
+
+[test]
+timeout = 180
+steps = 200000000
+leaks = "fail"

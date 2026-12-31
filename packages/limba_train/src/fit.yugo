@@ -1,0 +1,185 @@
+import core
+import io
+import system
+import limba as l
+
+public enum Phase: core.Equatable, core.Format {
+    case start
+    case update
+    case validation
+    case sampling
+    case checkpoint
+    case stop
+    case failure
+}
+public struct Event {
+    public let phase: Phase
+    public let state: TrainState
+    public let metrics: Metrics = Metrics()
+    public let best: Bool = false
+    public let duration_ms: f64 = 0
+    public let profiles: Optional<core.Array<l.Profile>> = .none
+}
+public struct Request {
+    public let evaluate: Bool = false
+    public let save: Bool = false
+    public let stop: Bool = false
+}
+
+public protocol Callback {
+    // The update number is relative to the current fit invocation.
+    func profile(_ update: Int) -> Optional<l.Mode> {
+        return .none
+    }
+    func samples(_ step: Int) -> Bool {
+        return false
+    }
+    mutating func after_update<S: l.Session>(_ state: TrainState, _ session: borrowing S)
+        -> Result<(), l.Error> uses system.Clock, system.Entropy {
+        return .ok(())
+    }
+    mutating func snapshot<S: l.Session>(
+        _ trainer: borrowing Trainer,
+        _ session: borrowing S,
+        best: Bool
+    ) -> Result<(), l.Error> uses system.Entropy {
+        return self.publish(trainer.state(), trainer.save(session)?, best: best)
+    }
+    mutating func notify(_ event: Event) -> Result<Request, l.Error>
+    func managed() -> Bool {
+        return false
+    }
+    mutating func publish(_ state: TrainState, _ bytes: core.Array<u8>, best: Bool) -> Result<(),
+        l.Error> uses system.Entropy {
+        return .err(.unsupported)
+    }
+}
+
+public struct Console: Callback {
+    public let every: Int = 1
+    public let profile_at: Int = 0
+    public let profile_mode: l.Mode = .replay
+    public var captured: Optional<core.Array<l.Profile>> = .none
+    public func profile(_ update: Int) -> Optional<l.Mode> {
+        return if update == self.profile_at { .some(self.profile_mode) } else { .none }
+    }
+    public mutating func notify(_ event: Event) -> Result<Request, l.Error> {
+        if self.every < 1 {
+            return .err(.invalid_data)
+        }
+        let m = event.metrics
+        if event.phase == .start {
+            self.captured = .none
+        }
+        if let passes = event.profiles {
+            self.captured = .some(passes)
+        }
+        let s = event.state
+        if event.phase == .update && s.step % self.every == 0 {
+            print(
+                "step \(s.step) loss \(m.loss) lr \(m.rate) gradient_norm \(m.norm) clipped \(m.clipped) examples \(m.examples) tokens \(s.tokens) ms \(m.step_ms)"
+            )
+        } else if event.phase == .validation {
+            print("validation step \(s.step) loss \(m.loss) best \(event.best)")
+        }
+        return .ok(Request())
+    }
+}
+extension Trainer {
+    public mutating func fit<S: l.Session, D: TrainTask, V: TrainTask, E: l.Session,
+        C: Callback>(
+            _ session: inout S,
+            _ source: inout D,
+            evaluation: inout E,
+            validation: inout V,
+            callback: inout C,
+            steps: Int = 0,
+            mode: l.Mode = .replay
+        ) -> Result<TrainState, l.Error> uses system.Clock, system.Entropy {
+        switch self.drive(&session, &source, &evaluation, &validation, &callback, steps, mode) {
+            case .ok(_):
+                return .ok(self.committed)
+            case .err(let error):
+                let _ = callback.notify(Event(phase: .failure, state: self.committed))
+                return .err(error)
+        }
+    }
+
+    mutating func drive<S: l.Session, D: TrainTask, V: TrainTask, E: l.Session,
+        C: Callback>(
+            _ session: inout S,
+            _ source: inout D,
+            _ evaluation: inout E,
+            _ validation: inout V,
+            _ callback: inout C,
+            _ steps: Int,
+            _ mode: l.Mode
+        ) -> Result<(), l.Error> uses system.Clock, system.Entropy {
+        if steps < 0 {
+            return .err(.invalid_data)
+        }
+        let first = self.committed.step
+        let start = callback.notify(Event(phase: .start, state: self.committed))?
+        var halt = start.stop
+        while !self.done() && !halt {
+            let requested = callback.profile(self.committed.step - first + 1)
+            let (m, passes) = if let capture = requested {
+                self.run_step(&session, &source, capture, true)?
+            } else { self.run_step(&session, &source, mode, false)? }
+            let action = callback.notify(
+                Event(phase: .update, state: self.committed, metrics: m, profiles: passes)
+            )?
+            let step = self.committed.step
+            if callback.samples(step) {
+                let before = clock()?
+                callback.after_update(self.committed, session)?
+                let _ = callback.notify(
+                    Event(
+                        phase: .sampling,
+                        state: self.committed,
+                        duration_ms: millis(before, clock()?)
+                    )
+                )?
+            } else {
+                callback.after_update(self.committed, session)?
+            }
+            halt = action.stop || (steps > 0 && step - first >= steps)
+            var save = action.save || (step - first == 1 && start.save)
+            var best = false
+            if action.evaluate || (step - first == 1 && start.evaluate) ||
+                (self.config.eval_every > 0 && step % self.config.eval_every == 0) {
+                let before = clock()?
+                let mean = self.evaluate(session, &evaluation, &validation)?
+                let loss = mean.value()?
+                best = self.committed.observe(loss, min_delta: self.config.min_delta)?
+                let checked = callback.notify(
+                    Event(
+                        phase: .validation,
+                        state: self.committed,
+                        metrics: Metrics(loss: loss, weight: mean.count),
+                        best: best,
+                        duration_ms: millis(before, clock()?)
+                    )
+                )?
+                save = save || checked.save
+                halt = halt || checked.stop
+            }
+            let periodic = self.config.save_every > 0 && step % self.config.save_every == 0
+            if save || (callback.managed() && (periodic || best || self.done() || halt)) {
+                let before = clock()?
+                callback.snapshot(self, session, best: best)?
+                let saved = callback.notify(
+                    Event(
+                        phase: .checkpoint,
+                        state: self.committed,
+                        best: best,
+                        duration_ms: millis(before, clock()?)
+                    )
+                )?
+                halt = halt || saved.stop
+            }
+        }
+        let _ = callback.notify(Event(phase: .stop, state: self.committed))?
+        return .ok(())
+    }
+}

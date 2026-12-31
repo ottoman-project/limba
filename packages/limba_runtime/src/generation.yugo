@@ -1,0 +1,60 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_models as models
+import limba_interp as inspect
+
+public struct ImportedPlan {
+    public let model: models.Llama
+    public let plan: l.Plan
+    public let params: nn.Parameters
+    public let factors: nn.Parameters
+
+    public static func create<W: nn.WeightSource>(
+        _ source: borrowing W,
+        _ config: models.LlamaConfig,
+        rows: Int,
+        batch: Int = 1,
+        capacity: Int = 0,
+        retain_kv: Bool = false,
+        dynamic_last: Bool = false,
+        reference: Bool = false,
+        adapter: Optional<models.LoRA> = .none
+    ) -> Result<ImportedPlan, l.Error> {
+        if rows < 1 || rows > config.context || (capacity != 0 && retain_kv) {
+            return .err(.shape)
+        }
+        var t = l.Tape.create()
+        var p = nn.Parameters.create(l.Key(state: 0))
+        var factors = nn.Parameters.create(l.Key(state: 0))
+        var hooks = inspect.Pass()
+        var spec: Optional<models.LoRAPlan> = .none
+        if let a = adapter {
+            spec = .some(a.plan(&t, &factors, config)?)
+        }
+        let net = models.llama(
+            &t,
+            &p,
+            source,
+            config,
+            &hooks,
+            rows: rows,
+            batch: batch,
+            capacity: capacity,
+            last_only: capacity ==
+                0,
+            dynamic_last: dynamic_last,
+            reference: reference,
+            frozen: true,
+            adapter: spec
+        )?
+        return .ok(
+            ImportedPlan(
+                model: net,
+                plan: net.plan(t, retain_kv: retain_kv)?,
+                params: consume p,
+                factors: consume factors
+            )
+        )
+    }
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
+binary="$root/examples/corpus/build/release/corpus"
+if [ ! -x "$binary" ]; then
+    echo 'Build the model CLI from the Limba root with `yugoc build --release --frozen corpus`.' >&2
+    exit 127
+fi
+exec "$binary" "$@"

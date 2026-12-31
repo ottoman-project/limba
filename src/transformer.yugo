@@ -1,0 +1,394 @@
+import core
+import math
+
+public const op_lookup = 35
+public const op_scatter = 36
+public const op_rotary = 37
+public const op_swiglu = 38
+public const op_gate_grad = 39
+public const op_up_grad = 40
+public const op_mask = 41
+public const op_rms = 42
+public const op_rms_grad = 43
+public const op_ce = 44
+public const op_ce_grad = 45
+public const op_cache = 46
+public const op_grouped = 47
+public const op_vector = 48
+public const op_group_vjp = 49
+public const op_group_reduce = 50
+
+extension Tape {
+    mutating func multi(
+        _ op: Int,
+        _ va: Value,
+        _ vb: Value,
+        _ vc: Value,
+        _ vd: Value,
+        _ size: Shape,
+        arg: Int = 0,
+        factor: f32 = 1,
+        bias: f32 = 0,
+        seed: Int = -1,
+        sequence: Int = 0
+    ) -> Result<Value, Error> {
+        let a = self.contiguous(va)?
+        let b = self.contiguous(vb)?
+        let c = self.contiguous(vc)?
+        let d = if vc.id == vd.id { c } else { self.contiguous(vd)? }
+        if !self.owns(a) || !self.owns(b) || !self.owns(c) || !self.owns(d) {
+            return .err(.foreign_value)
+        }
+        if !size.valid() {
+            return .err(.shape)
+        }
+        let value = Value(
+            id: self.nodes_.count(),
+            size: size,
+            graph_: self.graph_,
+            watched_: a.watched_ || b.watched_ || c.watched_ || d.watched_ || (
+                seed >= 0 && self.nodes_[seed].value.watched_
+            )
+        )
+        self.nodes_.append(
+            Node(
+                value: value,
+                op: op,
+                a: a.id,
+                b: b.id,
+                c: c.id,
+                d: d.id,
+                seed: seed,
+                arg: arg,
+                factor: factor,
+                bias: bias,
+                sequence: sequence
+            )
+        )
+        return .ok(value)
+    }
+    public mutating func vector_product(_ x: Value, _ rows: Value) -> Result<Value, Error> {
+        if x.size.cols != rows.size.cols || (
+            x.size.rows != 1 && (x.size.rank != 3 || x.size.extent(1) != 1)
+        ) {
+            return .err(.shape)
+        }
+        let size = if x.size.rank ==
+            3 {
+            shape([x.size.rows, 1, rows.size.rows])?
+        } else { matrix_shape(1, rows.size.rows) }
+        return self.emit(op_vector, x, rows, size)
+    }
+    public mutating func lookup(_ weight: Value, _ ids: Value) -> Result<Value, Error> {
+        if ids.dtype == .int32 {
+            if weight.size.rank != 2 {
+                return .err(.shape)
+            }
+            let raw = self.contiguous(ids)?
+            let flat = self.view(raw, matrix_shape(ids.size.count(), 1))?
+            let value = self.emit(
+                op_lookup,
+                weight,
+                flat,
+                matrix_shape(ids.size.count(), weight.size.cols)
+            )?
+            var out = core.copy_to_buffer(ids.size.dimensions())
+            out.append(weight.size.cols)
+            return self.view(value, dimensions(out.span())?)
+        }
+        if ids.size.cols != 1 || ids.watched_ || weight.size.rows > 16777216 {
+            return .err(.shape)
+        }
+        return self.emit(op_lookup, weight, ids, matrix_shape(ids.size.rows, weight.size.cols))
+    }
+    public mutating func indexed_loss(_ logits: Value, _ targets: Value) -> Result<Value, Error> {
+        if targets.dtype == .int32 {
+            if targets.size.rank + 1 != logits.size.rank {
+                return .err(.shape)
+            }
+            for i in 0..<targets.size.rank {
+                if targets.size.extent(i) != logits.size.extent(i) {
+                    return .err(.shape)
+                }
+            }
+            let nums = self.contiguous(targets)?
+            let ids = self.view(nums, matrix_shape(logits.size.rows, 1))?
+            let x = self.reshape(logits, matrix_shape(logits.size.rows, logits.size.cols))?
+            let loss = self.emit(op_ce, x, ids, ids.size)?
+            return self.view(loss, targets.size)
+        }
+        if targets.size != matrix_shape(logits.size.rows, 1) || targets.watched_ {
+            return .err(.shape)
+        }
+        return self.emit(op_ce, logits, targets, targets.size)
+    }
+    public mutating func rms_norm(_ x: Value, _ scale: Value, epsilon: f32) -> Result<Value,
+        Error> {
+        if (
+            scale.size != matrix_shape(1, x.size.cols) && scale.size !=
+                shape([x.size.cols])?
+        ) || !(epsilon > 0) || !core.is_finite(epsilon) {
+            return .err(.shape)
+        }
+        return self.emit(op_rms, x, scale, x.size, arg: 1, factor: epsilon)
+    }
+    public mutating func swiglu(_ x: Value, _ up: Value) -> Result<Value, Error> {
+        if up.size != x.size {
+            return .err(.shape)
+        }
+        return self.emit(op_swiglu, x, up, x.size)
+    }
+    public mutating func rotary(_ x: Value, _ table: Value) -> Result<Value, Error> {
+        if table.size.rows != x.size.rows || table.size.cols % 2 != 0 || x.size.cols %
+            table.size.cols != 0 || table.watched_ {
+            return .err(.shape)
+        }
+        return self.emit(op_rotary, x, table, x.size, arg: table.size.cols)
+    }
+    public mutating func segment_mask(_ start: Value, batched: Bool = false) -> Result<Value,
+        Error> {
+        if start.watched_ || start.size.rank != 2 {
+            return .err(.shape)
+        }
+        if batched {
+            return self.emit(
+                op_mask,
+                start,
+                start,
+                shape([start.size.rows, start.size.cols, start.size.cols])?
+            )
+        }
+        if start.size.cols != 1 {
+            return .err(.shape)
+        }
+        return self.emit(op_mask, start, start, matrix_shape(start.size.rows, start.size.rows))
+    }
+    // Each [B, 1, D] row has a private capacity-sized cache. In batched
+    // decode a typed position of -1 leaves that row untouched.
+    public mutating func cache_row(_ x: Value, position: Value, capacity: Int) -> Result<Value,
+        Error> {
+        let batch = x.size.rows
+        if capacity < 1 || position.size.count() != batch || (
+            position.dtype == .float32 && capacity > 16777216
+        ) || (
+            batch > 1 && (
+                x.size.rank != 3 || x.size.extent(1) != 1 || position.size !=
+                    matrix_shape(batch, 1)
+            )
+        ) {
+            return .err(.shape)
+        }
+        let size = if batch ==
+            1 {
+            matrix_shape(capacity, x.size.cols)
+        } else { shape([batch, capacity, x.size.cols])? }
+        return self.emit(op_cache, x, position, size)
+    }
+    public mutating func projected_attention(
+        _ q: Value,
+        _ k: Value,
+        _ v: Value,
+        starts: Value,
+        head: Int,
+        cached: Bool = false
+    ) -> Result<Value, Error> {
+        let seq = if q.size.rank == 3 { q.size.extent(1) } else { q.size.rows }
+        let n = if q.size.rank ==
+            3 { matrix_shape(q.size.extent(0), seq) } else { matrix_shape(seq, 1) }
+        if q.dtype != .float32 || k.dtype != .float32 || v.dtype != .float32 || starts.dtype ==
+            .boolean || (q.size.rank != 2 && q.size.rank != 3) || (
+                !cached && (
+                    q.size.rank != k.size.rank || (q.size.rank == 3 && k.size.extent(1) !=
+                            seq)
+                )
+            ) || k.size != v.size || head <= 0 || k.size.cols % head != 0 || q.size.cols %
+            k.size.cols != 0 || starts.size != n || starts.watched_ || (
+                cached && (
+                    seq != 1 || (k.size.rank != 2 && k.size.rank != 3) || (
+                        k.size.rank == 2 && q.size.rows != 1
+                    ) || (k.size.rank == 3 && k.size.extent(0) != q.size.rows)
+                )
+            ) || (!cached && k.size.rows != q.size.rows) {
+            return .err(.shape)
+        }
+        return self.multi(
+            op_grouped,
+            q,
+            k,
+            v,
+            starts,
+            q.size,
+            arg: head,
+            factor: f32(q.size.cols /
+                    k.size.cols),
+            bias: if cached { 1 } else { 0 },
+            sequence: if cached { k.size.rows / q.size.rows } else { seq }
+        )
+    }
+    mutating func extra_grad(
+        _ node: Node,
+        _ g: Value,
+        _ a: Value,
+        _ b: Value,
+        _ grads: inout Gradients
+    ) -> Result<(), Error> {
+        let op = node.op
+        if op == op_vector {
+            let dy = self.reshape(g, matrix_shape(g.size.rows, g.size.cols))?
+            if a.watched_ {
+                let w = self.reshape(b, matrix_shape(b.size.rows, b.size.cols))?
+                let dx = self.mm(dy, w)?
+                let restored = self.reshape(dx, a.size)?
+                grads.accumulate(&self, a, restored)?
+            }
+            if b.watched_ {
+                let x = self.reshape(a, matrix_shape(a.size.rows, a.size.cols))?
+                let dt = self.matrix_transpose(dy)?
+                let dw = self.mm(dt, x)?
+                let restored = self.reshape(dw, b.size)?
+                grads.accumulate(&self, b, restored)?
+            }
+            return .ok(())
+        }
+        if op == op_grouped {
+            return self.group_grad(node, g, &grads)
+        }
+        if op == op_swiglu {
+            let left = self.multi(op_gate_grad, a, b, g, g, a.size)?
+            let right = self.emit(op_up_grad, a, g, a.size)?
+            grads.accumulate(&self, a, left)?
+            return grads.accumulate(&self, b, right)
+        }
+        if op == op_rms {
+            if node.arg == 0 {
+                let dx = self.norm_diff(a, g, node.factor, centered: false)?
+                return grads.accumulate(&self, a, dx)
+            }
+            let dx = self.multi(op_rms_grad, a, b, g, g, a.size, factor: node.factor)?
+            let norm = self.emit(op_rms, a, a, a.size, factor: node.factor)?
+            let prod = self.mul(norm, g)?
+            let r = self.sum_rows(prod)?
+            let dg = self.view(r, b.size)?
+            grads.accumulate(&self, a, dx)?
+            return grads.accumulate(&self, b, dg)
+        }
+        if op == op_rotary {
+            let dx = self.emit(op_rotary, g, b, g.size, arg: node.arg, factor: -node.factor)?
+            return grads.accumulate(&self, a, dx)
+        }
+        if op == op_lookup {
+            let dx = self.emit(op_scatter, g, b, a.size)?
+            return grads.accumulate(&self, a, dx)
+        }
+        if op == op_ce {
+            let dx = self.multi(op_ce_grad, a, b, g, g, a.size)?
+            return grads.accumulate(&self, a, dx)
+        }
+        return .err(.unsupported)
+    }
+    mutating func group_grad(_ node: Node, _ g: Value, _ grads: inout Gradients) -> Result<(),
+        Error> {
+        if node.bias != 0 {
+            return .err(.unsupported)
+        }
+        let x = self.nodes_[node.a].value
+        let y = self.nodes_[node.b].value
+        let z = self.nodes_[node.c].value
+        let seq = node.sequence
+        if node.arg == 64 && seq <= 1024 && (seq % 32 == 0 || x.size.rank == 3) && x.size.rows /
+            seq <= (2147483647 / 3 / x.size.cols) / ((seq + 31) / 32 * 32) {
+            return self.attention_vjp(node, x, y, z, g, &grads)
+        }
+        let mask = self.segment_mask(self.nodes_[node.d].value, batched: x.size.rank == 3)?
+        let h = node.arg
+        let scale = 1.0 / core.sqrt(f32(h))
+        for i in 0..<x.size.cols / h {
+            let j = i / Int(node.factor)
+            let q = self.slice(x, start: i * h, width: h)?
+            let k = self.slice(y, start: j * h, width: h)?
+            let v = self.slice(z, start: j * h, width: h)?
+            let seed = self.slice(g, start: i * h, width: h)?
+            let kt = self.transpose(k, -2, -1)?
+            let dot = self.matmul(q, kt)?
+            let scores = self.affine(dot, scale)?
+            let masked = self.add(scores, mask)?
+            let p = self.unary(op_softmax, masked)?
+            let vt = self.transpose(v, -2, -1)?
+            let dp = self.matmul(seed, vt)?
+            let ds = self.emit(op_softmax_grad, p, dp, p.size)?
+            let grad = self.affine(ds, scale)?
+            let gt = self.transpose(grad, -2, -1)?
+            let pt = self.transpose(p, -2, -1)?
+            let dq = self.matmul(grad, k)?
+            let dk = self.matmul(gt, q)?
+            let dv = self.matmul(pt, seed)?
+            let dx = self.pad(dq, start: i * h, width: x.size.cols)?
+            let dy = self.pad(dk, start: j * h, width: y.size.cols)?
+            let dz = self.pad(dv, start: j * h, width: z.size.cols)?
+            grads.accumulate(&self, x, dx)?
+            grads.accumulate(&self, y, dy)?
+            grads.accumulate(&self, z, dz)?
+        }
+        return .ok(())
+    }
+}
+
+// Keep signed words intact, including IDs above 2^24.
+public func token_index(_ x: f32, _ n: Int, _ words: Bool = false) -> Int {
+    if words {
+        let id = read_index(x)
+        return if id >= 0 && id < n { id } else { -1 }
+    }
+    if !(x >= 0 && x < f32(n)) {
+        return -1
+    }
+    let id = Int(x)
+    return if f32(id) == x { id } else { -1 }
+}
+public func index_matches(_ x: f32, _ index: Int, _ words: Bool) -> Bool {
+    return if words { read_index(x) == index } else { x == f32(index) }
+}
+public func transformer_point(
+    _ op: Int,
+    _ i: Int,
+    _ a: ReadSpan<f32>,
+    _ b: ReadSpan<f32>,
+    _ c: ReadSpan<f32>,
+    _ w: Int,
+    _ h: Int,
+    _ factor: f32,
+    _ words: Bool = false
+) -> f32 {
+    let row = i / w
+    let col = i % w
+    if op == op_lookup {
+        let id = token_index(b[row], a.count / w, words)
+        return if id >= 0 { a[id * w + col] } else { core.f32_from_bits(0x7fc00000) }
+    }
+    if op == op_scatter {
+        var sum: f32 = 0
+        for j in 0..<b.count {
+            if index_matches(b[j], row, words) {
+                sum += a[j * w + col]
+            }
+        }
+        return sum
+    }
+    if op == op_mask {
+        let visible = if words { col >= read_index(a[row]) } else { f32(col) >= a[row] }
+        return if col <= row % w && visible { 0 } else { core.f32_from_bits(0xff800000) }
+    }
+    if op == op_rotary {
+        let d = col % h
+        let half = h / 2
+        let j = d % half + row * h
+        let pair = if d < half { -a[i + half] } else { a[i - half] }
+        return a[i] * b[j] + pair * b[j + half] * factor
+    }
+    let x = a[i]
+    let sigmoid = 1.0 / (1.0 + math.exp(-x))
+    if op == op_gate_grad {
+        return c[i] * b[i] * sigmoid * (1.0 + x * (1.0 - sigmoid))
+    }
+    return x * sigmoid * b[i]
+}

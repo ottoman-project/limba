@@ -1,0 +1,221 @@
+import core
+import limba_runtime as runtime
+import io
+import system
+import text
+import limba as l
+import limba_cpu as cpu
+import limba_hf as hf
+import limba_data as data
+import limba_interp as inspect
+
+struct SaeOptions {
+    var model: ModelOptions
+    var input: core.Array<u8>
+    var dataset: core.Array<u8>
+    var dictionary: core.Array<u8>
+    var site: core.Array<u8>
+    var prompt: core.Array<u8>
+    var positive: core.Array<u8>
+    var negative: core.Array<u8>
+    var selection: core.Array<u8>
+    var evaluation: core.Array<u8>
+    var controls: core.Array<u8>
+    var features: Int = 128
+    var steps: Int = 100
+    var batch: Int = 32
+    var penalty: f32 = 0.001
+    var lr: f32 = 0.003
+    var top: Int = 3
+    var feature: Int = -1
+    var position: Int = -1
+    var scale: f32 = 1
+    var add: f32 = 0
+    var limit: Int = inspect.default_capture_bytes
+
+    func run<B: l.WeightBackend>(_ backend: B) -> Result<(), l.Error> uses system.Files,
+        system.Clock {
+        if self.selection.count() > 0 {
+            return sae_discover(consume backend, self)
+        }
+        if self.input.count() > 0 {
+            return sae_collect(consume backend, self)
+        }
+        if self.prompt.count() > 0 {
+            return sae_edit(consume backend, self)
+        }
+        return sae_fit(consume backend, self)
+    }
+}
+
+func sae_command(_ args: core.Array<core.Array<u8>>) -> Result<(), l.Error> uses system.Files,
+    system.Clock {
+    let collect = same(args[2], "collect")
+    let fit = same(args[2], "train")
+    let analyze = same(args[2], "analyze")
+    let edit = same(args[2], "edit")
+    let discover = same(args[2], "discover")
+    let uses_model = collect || edit || discover
+    if !(uses_model || fit || analyze) || args.count() % 2 != 1 {
+        return .err(.invalid_data)
+    }
+    var job = SaeOptions(
+        model: ModelOptions(
+            path: literal(""),
+            output: literal(""),
+            device: literal("cpu"),
+            adapter: literal("")
+        ),
+        input: literal(""),
+        dataset: literal(""),
+        dictionary: literal(""),
+        site: literal(""),
+        prompt: literal(""),
+        positive: literal(""),
+        negative: literal(""),
+        selection: literal(""),
+        evaluation: literal(""),
+        controls: literal("")
+    )
+    var change = false
+    var seen = core.buffer<core.Array<u8>>(capacity: 12)
+    var i = 3
+    while i < args.count() {
+        let k = args[i]
+        let v = args[i + 1]
+        i += 2
+        if v.count() == 0 {
+            return .err(.invalid_data)
+        }
+        for old in seen.span() {
+            if old == k {
+                return .err(.duplicate)
+            }
+        }
+        seen.append(k)
+        if same(k, "--output") {
+            job.model.output = v
+        } else if same(k, "--device") {
+            job.model.device = v
+        } else if same(k, "--workers") {
+            job.model.workers = integer(v)?
+        } else if same(k, "--max-capture-mib") {
+            let n = integer(v)?
+            if n < 1 || n > Int.max_value / 1048576 {
+                return .err(.bounds)
+            }
+            job.limit = n * 1048576
+        } else if same(k, "--model") && uses_model {
+            job.model.path = v
+        } else if same(k, "--iterations") && uses_model {
+            job.model.iterations = integer(v)?
+            if job.model.iterations < 1 {
+                return .err(.bounds)
+            }
+        } else if same(k, "--adapter") && uses_model {
+            job.model.adapter = v
+        } else if same(k, "--select") && discover {
+            job.selection = v
+        } else if same(k, "--eval") && discover {
+            job.evaluation = v
+        } else if same(k, "--controls") && discover {
+            job.controls = v
+        } else if same(k, "--input") && collect {
+            job.input = v
+        } else if same(k, "--site") && (collect || fit) {
+            job.site = v
+        } else if same(k, "--data") && (fit || analyze) {
+            job.dataset = v
+        } else if same(k, "--sae") && (analyze || edit || discover) {
+            job.dictionary = v
+        } else if same(k, "--batch") && (fit || analyze) {
+            job.batch = integer(v)?
+        } else if same(k, "--top-k") && (fit || analyze || discover) {
+            job.top = integer(v)?
+        } else if same(k, "--features") && fit {
+            job.features = integer(v)?
+        } else if same(k, "--steps") && fit {
+            job.steps = integer(v)?
+        } else if same(k, "--seed") && fit {
+            job.model.seed = integer(v)?
+        } else if same(k, "--lr") && fit {
+            job.lr = f32(real(v)?)
+        } else if same(k, "--penalty") && fit {
+            job.penalty = f32(real(v)?)
+        } else if same(k, "--prompt") && edit {
+            job.prompt = v
+        } else if same(k, "--positive") && edit {
+            job.positive = v
+        } else if same(k, "--negative") && edit {
+            job.negative = v
+        } else if same(k, "--feature") && edit {
+            job.feature = integer(v)?
+        } else if same(k, "--position") && edit {
+            job.position = integer(v)?
+        } else if same(k, "--repeat") && (edit || discover) {
+            job.model.repeat_count = integer(v)?
+        } else if (same(k, "--scale") || same(k, "--add")) && edit && !change {
+            guard case .ok(let view) = text.validate(v.span()),
+                case .ok(let f) = text.parse_f64(view), core.is_finite(f), core.abs(f) <=
+                3.4e38 else {
+                return .err(.invalid_data)
+            }
+            if same(k, "--add") {
+                job.add = f32(f)
+            } else {
+                job.scale = f32(f)
+            }
+            change = true
+        } else {
+            return .err(.invalid_data)
+        }
+    }
+    if job.model.output.count() == 0 || job.model.workers < 1 || job.model.repeat_count < 1 ||
+        job.features < 1 || job.batch < 1 || job.top < 1 || job.steps < 1 || job.lr <= 0 ||
+        ((fit || analyze) && job.dataset.count() == 0) || (
+            (analyze || edit || discover) && job.dictionary.count() == 0
+        ) || (uses_model && job.model.path.count() == 0) || (
+            discover && (job.selection.count() == 0 || job.evaluation.count() == 0)
+        ) || (collect && (job.site.count() == 0 || job.input.count() == 0)) || (
+            edit && (
+                job.prompt.count() == 0 || job.positive.count() == 0 || job.negative.count() == 0 ||
+                    job.feature < 0 || !change
+            )
+        ) {
+        io.eprint_line("Check the required SAE options with scripts/model --help.")
+        return .err(.invalid_data)
+    }
+    if job.model.adapter.count() > 0 {
+        let dir = data.directory(job.model.adapter.span())?
+        job.model.config = .some(hf.adapter_config(dir)?)
+    }
+    if same(job.model.device, "cpu") {
+        return job.run(cpu.Cpu(workers: job.model.workers))
+    }
+    if let device = metal_backend(job.model.device) {
+        return job.run(device)
+    }
+    return .err(.unsupported)
+}
+
+// Attention patterns have sequence-dependent width and cannot share a dictionary.
+func sae_selector(_ site: inspect.Site, _ c: runtime.Metadata) -> Result<inspect.SiteSelector,
+    l.Error> {
+    if site.layer >= c.layers || site.kind == .pattern {
+        return .err(.bounds)
+    }
+    let heads = if site.kind == .kv_value { c.kv_heads } else { c.heads }
+    if site.head >= heads {
+        return .err(.bounds)
+    }
+    return .ok(
+        inspect.SiteSelector(
+            first: site.layer,
+            end: site.layer + 1,
+            kinds: core.array_from<inspect.Kind,
+                1>([site.kind]),
+            first_head: core.max(0, site.head),
+            end_head: site.head + 1
+        )
+    )
+}

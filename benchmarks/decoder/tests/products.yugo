@@ -1,0 +1,656 @@
+import core
+import limba as l
+import limba_metal as backend
+
+func check_product(_ m: Int, _ k: Int, _ n: Int) -> Result<(), l.Error> {
+    var key = l.Key(state: 83)
+    let a = key.matrix(l.matrix_shape(m, k), scale: 0.125)?
+    let b = key.matrix(l.matrix_shape(k, n), scale: 0.125)?
+    let result = l.eager(backend.Metal(), l.op_mm, a, rhs: .some(b))?
+    let x = a.dense()
+    let w = b.dense()
+    let y = result.dense()
+    for i in 0..<m {
+        for j in 0..<n {
+            var expected: f64 = 0
+            for p in 0..<k {
+                expected += f64(x[i * k + p]) * f64(w[p * n + j])
+            }
+            assert(core.abs(expected - f64(y[i * n + j])) < 0.000001)
+        }
+    }
+    return .ok(())
+}
+
+@test func product_tile_selection() -> Result<(), l.Error> {
+    check_product(64, 96, 48)?
+    check_product(48, 96, 64)?
+    check_product(64, 48, 64)?
+    check_product(192, 32, 512)?
+    check_product(256, 32, 512)?
+    check_product(256, 96, 512)?
+    return .ok(())
+}
+
+@test func dense_panel_boundary() -> Result<(), l.Error> {
+    check_product(256, 256, 256)?
+    check_product(256, 272, 256)?
+    return .ok(())
+}
+
+@test func transpose_products() -> Result<(), l.Error> {
+    for left in [false, true] {
+        for dims in [
+            (31, 64, 96),
+            (32, 64, 96),
+            (256, 64, 512),
+            (544, 64, 96),
+            (544, 288, 256)
+        ] {
+            let (rows, k, cols) = dims
+            var t = l.Tape.create()
+            let a = t.input(
+                if left { l.matrix_shape(k, rows) } else { l.matrix_shape(rows, k) }
+            )?
+            let b = t.input(
+                if left { l.matrix_shape(k, cols) } else { l.matrix_shape(cols, k) }
+            )?
+            let tr = t.matrix_transpose(if left { a } else { b })?
+            let y = if left { t.mm(tr, b)? } else { t.mm(a, tr)? }
+            let plan = t.plan(core.read_span([y]))?
+            var s = backend.Metal().prepare(plan)?
+            var ref = backend.Metal(fused: false).prepare(plan)?
+            let visible = backend.Metal().prepare(t.plan(core.read_span([tr, y]))?)?
+            assert(visible.dispatch_count() == 2 && ref.dispatch_count() == 2)
+            let twice = if left { t.mm(tr, b)? } else { t.mm(a, tr)? }
+            let shared = backend.Metal().prepare(t.plan(core.read_span([y, twice]))?)?
+            assert(shared.dispatch_count() == 3)
+            let direct = k == 288
+            let folded = rows != 31 && (direct || left || rows <= 512)
+            assert(s.dispatch_count() == (if folded { 1 } else { 2 }))
+            var key = l.Key(state: 212)
+            for mode in [l.Mode.eager, l.Mode.replay] {
+                let x = key.matrix(a.size, scale: 0.125)?
+                let w = key.matrix(b.size, scale: 0.125)?
+                s.upload(a, x)?
+                s.upload(b, w)?
+                ref.upload(a, x)?
+                ref.upload(b, w)?
+                let profile = s.profile(mode)?
+                if mode == .eager && folded {
+                    assert(profile.samples.count() == 1)
+                    let event = profile.samples[0]
+                    assert(event.op == l.op_mm && event.folded == l.op_transpose)
+                    let big = rows == 256
+                    if direct {
+                        assert(
+                            event.kernel == (if left { "left_panel" } else { "right_panel" })
+                        )
+                    } else if left {
+                        assert(
+                            event.kernel == (if big { "left64_gemm" } else { "left32_gemm" })
+                        )
+                    } else {
+                        assert(
+                            event.kernel == (if big { "right64_gemm" } else { "right32_gemm" })
+                        )
+                    }
+                }
+                let reference = ref.profile(mode)?
+                if direct && mode == .eager {
+                    assert(reference.samples.count() == 2)
+                    assert(reference.samples[1].kernel == "dense_panel")
+                }
+                let z = s.download(y)?
+                let actual = z.dense()
+                let control = ref.download(y)?.dense()
+                for i in 0..<actual.count() {
+                    assert(core.bit_pattern32(actual[i]) == core.bit_pattern32(control[i]))
+                }
+                for i in [0, rows / 2, rows - 1] {
+                    for j in [0, cols / 2, cols - 1] {
+                        var expected: f64 = 0
+                        for p in 0..<k {
+                            let u = if left { x.get(p, i)? } else { x.get(i, p)? }
+                            let v = if left { w.get(p, j)? } else { w.get(j, p)? }
+                            expected += f64(u) * f64(v)
+                        }
+                        assert(core.abs(f64(z.get(i, j)?) - expected) < 0.000001)
+                    }
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func weight_gradient_transpose_crossover() -> Result<(), l.Error> {
+    var rng = l.Key(state: 972)
+    for dims in [
+        (256, 480, 256),
+        (256, 496, 256),
+        (256, 512, 256),
+        (288, 512, 256),
+        (256, 512, 192),
+        (256, 1024, 1024)
+    ] {
+        let (m, k, n) = dims
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(k, m))?
+        let dy = t.input(l.matrix_shape(k, n))?
+        let dw = t.mm(t.matrix_transpose(x)?, dy)?
+        let plan = t.plan(core.read_span([dw]))?
+        var s = backend.Metal().prepare(plan)?
+        let split = k % 32 != 0
+        assert(s.dispatch_count() == (if split { 2 } else { 1 }))
+        assert(s.storage().folded_values == (if split { 0 } else { 1 }))
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let a = rng.matrix(x.size, scale: 0.125)?
+            let b = rng.matrix(dy.size, scale: 0.125)?
+            s.upload(x, a)?
+            s.upload(dy, b)?
+            s.run(mode)?
+            let grad = s.download(dw)?
+            for i in [0, m / 2, m - 1] {
+                for j in [0, n / 2, n - 1] {
+                    var expected: f64 = 0
+                    for p in 0..<k {
+                        expected += f64(a.get(p, i)?) * f64(b.get(p, j)?)
+                    }
+                    assert(core.abs(f64(grad.get(i, j)?) - expected) < 0.00001)
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+// Accumulate only after the complete dot product. A nonzero prior
+// distinguishes this from rounding an accumulator seeded before K.
+@test func accumulated_weight_panels() -> Result<(), l.Error> {
+    var rng = l.Key(state: 395)
+    for dims in [(256, 1024, 256), (288, 320, 256)] {
+        let (m, k, n) = dims
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(k, m))?
+        let g = t.input(l.matrix_shape(k, n))?
+        let previous = t.input(l.matrix_shape(m, n))?
+        let product = t.mm(t.matrix_transpose(x)?, g)?
+        let total = t.add(previous, product)?
+        var s = backend.Metal().prepare(t.plan(core.read_span([total]))?)?
+        var kept = backend.Metal().prepare(t.plan(core.read_span([product, total]))?)?
+        assert(s.dispatch_count() == 1 && kept.dispatch_count() == 2)
+        assert(
+            s.storage().folded_values == 2 && s.storage().plan_bytes < kept.storage().plan_bytes
+        )
+        let twice = t.add(product, product)?
+        let shared = backend.Metal().prepare(t.plan(core.read_span([total, twice]))?)?
+        let doubled = backend.Metal().prepare(t.plan(core.read_span([twice]))?)?
+        assert(shared.dispatch_count() == 3 && doubled.dispatch_count() == 2)
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let a = rng.matrix(x.size, scale: 0.125)?
+            let b = rng.matrix(g.size, scale: 0.125)?
+            let prior = rng.matrix(previous.size, scale: 2)?
+            for (slot, data) in [(x, a), (g, b), (previous, prior)] {
+                s.upload(slot, data)?
+                kept.upload(slot, data)?
+            }
+            let trace = s.profile(mode)?
+            if mode == .eager {
+                assert(trace.samples[0].kernel == "left_panel_add")
+            }
+            kept.run_prefix(through: product, mode: mode)?
+            let partial = kept.download(product)?.dense()
+            kept.run(mode)?
+            let control = kept.download(total)?.dense()
+            let out = s.download(total)?.dense()
+            let old = prior.dense()
+            for i in 0..<out.count() {
+                assert(core.bit_pattern32(out[i]) == core.bit_pattern32(control[i]))
+                assert(out[i] == old[i] + partial[i])
+            }
+            for i in [0, m / 2, m - 1] {
+                for j in [0, n / 2, n - 1] {
+                    var expected = f64(old[i * n + j])
+                    for p in 0..<k {
+                        expected += f64(a.get(p, i)?) * f64(b.get(p, j)?)
+                    }
+                    assert(core.abs(f64(out[i * n + j]) - expected) < 0.00001)
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func biased_projection_panels() -> Result<(), l.Error> {
+    var rng = l.Key(state: 514)
+    for dims in [(256, 256, 256), (288, 288, 320)] {
+        let (m, k, n) = dims
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(m, k))?
+        let w = t.input(l.matrix_shape(k, n))?
+        let b = t.input(l.matrix_shape(1, n))?
+        let product = t.mm(x, w)?
+        let y = t.add(product, b)?
+        let plan = t.plan(core.read_span([y]))?
+        var s = backend.Metal().prepare(plan)?
+        var ref = backend.Metal(fused: false).prepare(plan)?
+        let visible = backend.Metal().prepare(t.plan(core.read_span([product, y]))?)?
+        assert(
+            s.dispatch_count() == 1 && visible.dispatch_count() == 2 && ref.dispatch_count() == 3
+        )
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            for slot in [x, w, b] {
+                let a = rng.matrix(slot.size, scale: 0.125)?
+                s.upload(slot, a)?
+                ref.upload(slot, a)?
+            }
+            let trace = s.profile(mode)?
+            if mode == .eager {
+                assert(trace.samples[0].kernel == "bias_panel")
+            }
+            ref.run(mode)?
+            compare(s.download(y)?, ref.download(y)?, tolerance: 0)?
+        }
+    }
+    return .ok(())
+}
+
+@test func qkv_projections() -> Result<(), l.Error> {
+    var rng = l.Key(state: 797)
+    for rows in [256, 1024] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(rows, 256))?
+        let w = l.matrix_shape(256, 256)
+        let b = l.matrix_shape(1, 256)
+        let weights = [t.input(w)?, t.input(w)?, t.input(w)?]
+        let biases = [t.input(b)?, t.input(b)?, t.input(b)?]
+        let q = t.add(t.mm(x, weights[0])?, biases[0])?
+        let k = t.add(t.mm(x, weights[1])?, biases[1])?
+        let v = t.add(t.mm(x, weights[2])?, biases[2])?
+        let outputs = [q, k, v]
+        let plan = t.plan(core.read_span(outputs))?
+        var s = backend.Metal().prepare(plan)?
+        var ref = backend.Metal(fused: false).prepare(plan)?
+        assert(s.dispatch_count() == 1 && ref.dispatch_count() == 9)
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            for input in plan.inputs {
+                let value = rng.matrix(input.size, scale: 0.125)?
+                s.upload(input, value)?
+                ref.upload(input, value)?
+            }
+            ref.run(mode)?
+            s.run_prefix(through: q, mode: mode)?
+            compare(s.download(q)?, ref.download(q)?, tolerance: 0)?
+            if case .ok(_) = s.download(k) {
+                return .err(.invalid_binding)
+            }
+            let prefix = s.profile(mode, through: .some(k))?
+            assert(prefix.dispatches == 2)
+            compare(s.download(k)?, ref.download(k)?, tolerance: 0)?
+            if case .ok(_) = s.download(v) {
+                return .err(.invalid_binding)
+            }
+            let trace = s.profile(mode)?
+            assert(trace.dispatches == 1 && trace.samples[0].kernel == "qkv_panel")
+            assert(trace.samples[0].folded == l.op_mm)
+            let a = s.download(x)?.dense()
+            for part in 0..<3 {
+                let out = s.download(outputs[part])?
+                compare(out, ref.download(outputs[part])?, tolerance: 0)?
+                let matrix = s.download(weights[part])?.dense()
+                let bias = s.download(biases[part])?.dense()
+                for i in [0, 31, 32, rows - 1] {
+                    for j in [0, 15, 16, 31, 32, 255] {
+                        var dot: f64 = 0
+                        for h in 0..<256 {
+                            dot += f64(a[i * 256 + h]) * f64(matrix[h * 256 + j])
+                        }
+                        let want = dot + f64(bias[j])
+                        assert(core.abs(f64(out.get(i, j)?) - want) < 0.000001)
+                    }
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func column_gradient_strides() -> Result<(), l.Error> {
+    var rng = l.Key(state: 1033)
+    for (rows, cols) in [(319, 264), (351, 256), (383, 1024), (1024, 256), (1024, 1024)] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(rows, cols))?
+        let g = t.input(x.size)?
+        let prior = t.input(l.matrix_shape(1, cols))?
+        let bias = t.add(prior, t.sum_rows(g)?)?
+        let gain = t.add(prior, t.sum_rows(t.mul(x, g)?)?)?
+        var s = backend.Metal().prepare(t.plan(core.read_span([bias, gain]))?)?
+        assert(s.dispatch_count() == 2)
+        var ref = l.Tape.create()
+        let a = ref.input(l.matrix_shape(cols, rows))?
+        let b = ref.input(a.size)?
+        let db = ref.sum_cols(b)?
+        let dg = ref.sum_cols(ref.mul(a, b)?)?
+        var contiguous = backend.Metal().prepare(ref.plan(core.read_span([db, dg]))?)?
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let left = rng.matrix(x.size, scale: 0.0625)?
+            let right = rng.matrix(g.size, scale: 0.0625)?
+            let extra = rng.matrix(prior.size, scale: 0.125)?
+            s.upload(x, left)?
+            s.upload(g, right)?
+            s.upload(prior, extra)?
+            contiguous.upload(a, left.transposed())?
+            contiguous.upload(b, right.transposed())?
+            s.run(mode)?
+            contiguous.run(mode)?
+            let biasOut = s.download(bias)?.dense()
+            let gainOut = s.download(gain)?.dense()
+            let biasRef = contiguous.download(db)?.dense()
+            let gainRef = contiguous.download(dg)?.dense()
+            let add = extra.dense()
+            for j in 0..<cols {
+                assert(biasOut[j] == add[j] + biasRef[j])
+                assert(gainOut[j] == add[j] + gainRef[j])
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func accumulated_column_gradients() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(257, 256), trainable: true)?
+    let g = t.input(x.size)?
+    let prior = t.input(l.matrix_shape(1, 256))?
+    let db = t.sum_rows(g)?
+    let bias = t.add(prior, db)?
+    let dg = t.sum_rows(t.mul(x, g)?)?
+    let gain = t.add(prior, dg)?
+    let norm = t.layer_norm(x)?
+    let grads = t.vjp(norm, seed: g)?
+    let dx = grads.get(x)?
+    let residual = t.add(g, dx)?
+    let plan = t.plan(core.read_span([bias, gain, residual]))?
+    var s = backend.Metal().prepare(plan)?
+    var plain = backend.Metal(fused: false).prepare(plan)?
+    let serial = backend.Metal(ordered_sums: true).prepare(plan)?
+    let retained = backend.Metal().prepare(
+        t.plan(core.read_span([db, bias, dg, gain, dx, residual]))?
+    )?
+    assert(s.dispatch_count() == 3 && serial.dispatch_count() == 6)
+    assert(retained.dispatch_count() == 6)
+    var rng = l.Key(state: 527)
+    for mode in [l.Mode.eager, l.Mode.replay] {
+        for slot in [x, g, prior] {
+            let data = rng.matrix(slot.size, scale: 0.125)?
+            s.upload(slot, data)?
+            plain.upload(slot, data)?
+        }
+        let trace = s.profile(mode)?
+        if mode == .eager {
+            assert(trace.samples[0].kernel == "reduce_columns_add")
+            assert(trace.samples[1].kernel == "reduce_columns_add")
+            assert(trace.samples[2].kernel == "norm_grad_add")
+        }
+        plain.run(mode)?
+        for out in [bias, gain, residual] {
+            compare(s.download(out)?, plain.download(out)?, tolerance: 0)?
+        }
+    }
+    return .ok(())
+}
+
+@test func transposed_weight_gradients() -> Result<(), l.Error> {
+    var rng = l.Key(state: 812)
+    for (m, k, n) in [(256, 1024, 4096), (288, 320, 352)] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(k, m))?
+        let g = t.input(l.matrix_shape(k, n))?
+        let dw = t.mm(t.matrix_transpose(x)?, g)?
+        let y = t.matrix_transpose(dw)?
+        var s = backend.Metal().prepare(t.plan(core.read_span([y]))?)?
+        var ref = backend.Metal().prepare(t.plan(core.read_span([dw, y]))?)?
+        assert(s.dispatch_count() == 1 && ref.dispatch_count() == 2)
+        let reshaped = t.view(dw, l.matrix_shape(m * 2, n / 2))?
+        let other = t.matrix_transpose(reshaped)?
+        let explicit = backend.Metal().prepare(t.plan(core.read_span([other]))?)?
+        assert(explicit.dispatch_count() == 2)
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            let a = rng.matrix(x.size, scale: 0.125)?
+            let b = rng.matrix(g.size, scale: 0.125)?
+            for (v, z) in [(x, a), (g, b)] {
+                s.upload(v, z)?
+                ref.upload(v, z)?
+            }
+            let trace = s.profile(mode)?
+            if mode == .eager {
+                assert(trace.samples[0].kernel == "transposed_weight_panel")
+            }
+            ref.run(mode)?
+            let out = s.download(y)?
+            compare(out, ref.download(y)?, tolerance: 0)?
+            for i in [0, n / 2, n - 1] {
+                for j in [0, m / 2, m - 1] {
+                    var expected: f64 = 0
+                    for h in 0..<k {
+                        expected += f64(a.get(h, j)?) * f64(b.get(h, i)?)
+                    }
+                    assert(core.abs(f64(out.get(i, j)?) - expected) < 0.00001)
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func projection_gradient_pair() -> Result<(), l.Error> {
+    var rng = l.Key(state: 937)
+    for shared in [false, true] {
+        let k = if shared { 256 } else { 288 }
+        var t = l.Tape.create()
+        let w = t.input(l.matrix_shape(256, k))?
+        let x = t.input(l.matrix_shape(320, 256))?
+        let g = t.input(l.matrix_shape(320, k))?
+        let px = t.input(x.size)?
+        let pw = t.input(w.size)?
+        let dx = t.mm(g, t.matrix_transpose(w)?)?
+        let dw = t.mm(t.matrix_transpose(x)?, g)?
+        let weight = if shared { t.add(pw, dw)? } else { dw }
+        let input = t.add(px, dx)?
+        let plan = t.plan(core.read_span([weight, input]))?
+        var s = backend.Metal().prepare(plan)?
+        var ref = backend.Metal().prepare(t.plan(core.read_span([dx, weight, input]))?)?
+        assert(s.dispatch_count() == 2 && ref.dispatch_count() == 3)
+        let flat = l.matrix_shape(160, 512)
+        let viewed = t.add(t.view(px, flat)?, t.view(dx, flat)?)?
+        let separate = backend.Metal().prepare(t.plan(core.read_span([weight, viewed]))?)?
+        assert(separate.dispatch_count() == 3)
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            for v in plan.inputs {
+                let z = rng.matrix(v.size, scale: 0.125)?
+                s.upload(v, z)?
+                ref.upload(v, z)?
+            }
+            ref.run(mode)?
+            s.run_prefix(through: weight, mode: mode)?
+            compare(s.download(weight)?, ref.download(weight)?, tolerance: 0)?
+            let trace = s.profile(mode)?
+            if mode == .eager {
+                assert(
+                    trace.samples[0].kernel ==
+                        (if shared { "left_panel_add" } else { "left_panel" })
+                )
+                assert(trace.samples[1].kernel == "right_panel_add")
+            }
+            compare(s.download(input)?, ref.download(input)?, tolerance: 0)?
+        }
+    }
+    return .ok(())
+}
+
+@test func projection_residual() -> Result<(), l.Error> {
+    var rng = l.Key(state: 285)
+    for (k, n) in [(256, 256), (1024, 256), (288, 320)] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(256, k))?
+        let w = t.input(l.matrix_shape(k, n))?
+        let b = t.input(l.matrix_shape(1, n))?
+        let skip = t.input(l.matrix_shape(256, n))?
+        let proj = t.add(t.mm(x, w)?, b)?
+        let out = t.add(skip, proj)?
+        let plan = t.plan(core.read_span([out]))?
+        var s = backend.Metal().prepare(plan)?
+        var ref = backend.Metal().prepare(t.plan(core.read_span([proj, out]))?)?
+        let twice = t.add(proj, proj)?
+        let dbl = backend.Metal().prepare(t.plan(core.read_span([twice]))?)?
+        assert(
+            s.dispatch_count() == 1 && ref.dispatch_count() == 2 && dbl.dispatch_count() == 2
+        )
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            for v in plan.inputs {
+                let z = rng.matrix(v.size, scale: 0.125)?
+                s.upload(v, z)?
+                ref.upload(v, z)?
+            }
+            let trace = s.profile(mode)?
+            if mode == .eager {
+                assert(trace.samples[0].kernel == "residual_panel")
+            }
+            ref.run(mode)?
+            compare(s.download(out)?, ref.download(out)?, tolerance: 0)?
+        }
+    }
+    return .ok(())
+}
+
+@test func saved_training_norm() -> Result<(), l.Error> {
+    var rng = l.Key(state: 892)
+    for ordered in [false, true] {
+        var t = l.Tape.create()
+        let x = t.input(l.matrix_shape(257, 264), trainable: true)?
+        let gain = t.input(l.matrix_shape(1, 264), trainable: true)?
+        let b = t.input(gain.size)?
+        let seed = t.input(x.size)?
+        let z = t.layer_norm(x)?
+        let y = t.add(t.mul(z, gain)?, b)?
+        let residual = t.add(x, y)?
+        let grads = t.vjp(residual, seed: seed)?
+        let dx = grads.get(x)?
+        let dg = grads.get(gain)?
+        let outputs = [z, y, dx, dg]
+        let plan = t.plan(core.read_span(outputs))?
+        var s = backend.Metal(ordered_sums: ordered).prepare(plan)?
+        var ref = backend.Metal(ordered_sums: ordered, fused: false).prepare(plan)?
+        assert(s.dispatch_count() == (if ordered { 5 } else { 3 }))
+        assert(s.storage().plan_bytes < ref.storage().plan_bytes)
+        for mode in [l.Mode.eager, l.Mode.replay] {
+            for v in plan.inputs {
+                let data = rng.matrix(v.size, scale: 0.25)?
+                s.upload(v, data)?
+                ref.upload(v, data)?
+            }
+            ref.run(mode)?
+            s.run_prefix(through: z, mode: mode)?
+            compare(s.download(z)?, ref.download(z)?, tolerance: 0)?
+            let trace = s.profile(mode)?
+            if mode == .eager {
+                assert(trace.samples[0].kernel == "saved_affine_norm")
+                if ordered {
+                    assert(trace.samples[1].kernel == "row_gain")
+                } else {
+                    assert(trace.samples[2].kernel == "scaled_norm_grad_add")
+                }
+            }
+            for v in outputs {
+                compare(s.download(v)?, ref.download(v)?, tolerance: 0)?
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func joint_projection_gradients() -> Result<(), l.Error> {
+    var key = l.Key(state: 817)
+    for mode in 0..<4 {
+        let add_x = mode >= 2
+        let add_w = mode % 2 == 1
+        var t = l.Tape.create()
+        let w = t.input(l.matrix_shape(256, 256))?
+        let x = t.input(l.matrix_shape(1024, 256))?
+        let g = t.input(x.size)?
+        let px = t.input(x.size)?
+        let pw = t.input(w.size)?
+        let dx = t.mm(g, t.matrix_transpose(w)?)?
+        let dw = t.mm(t.matrix_transpose(x)?, g)?
+        let weight = if add_w { t.add(pw, dw)? } else { dw }
+        let input = if add_x { t.add(px, dx)? } else { dx }
+        let plan = t.plan(core.read_span([input, weight]))?
+        var s = backend.Metal().prepare(plan)?
+        var a = backend.Metal().prepare(t.plan(core.read_span([input]))?)?
+        var b = backend.Metal().prepare(t.plan(core.read_span([weight]))?)?
+        assert(
+            s.dispatch_count() == 1 && s.storage().workspace_bytes == plan.metadata.count() * 8
+        )
+        let first = if add_x { weight } else { input }
+        let last = if add_x { input } else { weight }
+        for run in [l.Mode.eager, l.Mode.replay] {
+            let xv = key.matrix(x.size, scale: 0.125)?
+            let wv = key.matrix(w.size, scale: 0.125)?
+            let gv = key.matrix(g.size, scale: 0.125)?
+            let ax = key.matrix(px.size, scale: 0.125)?
+            let aw = key.matrix(pw.size, scale: 0.125)?
+            s.upload(x, xv)?
+            s.upload(w, wv)?
+            s.upload(g, gv)?
+            a.upload(w, wv)?
+            a.upload(g, gv)?
+            b.upload(x, xv)?
+            b.upload(g, gv)?
+            if add_x {
+                s.upload(px, ax)?
+                a.upload(px, ax)?
+            }
+            if add_w {
+                s.upload(pw, aw)?
+                b.upload(pw, aw)?
+            }
+            a.run(run)?
+            b.run(run)?
+            s.run_prefix(through: first, mode: run)?
+            let expected = if add_x { b.download(weight)? } else { a.download(input)? }
+            compare(s.download(first)?, expected, tolerance: 0)?
+            if case .ok(_) = s.download(last) {
+                return .err(.invalid_data)
+            }
+            let trace = s.profile(run)?
+            assert(trace.dispatches == 1 && trace.samples[0].kernel == "projection_gradients")
+            let ig = s.download(input)?
+            let wg = s.download(weight)?
+            compare(ig, a.download(input)?, tolerance: 0)?
+            compare(wg, b.download(weight)?, tolerance: 0)?
+            for i in [0, 31, 32, 255] {
+                let r = i * 4 + 3
+                let c = 255 - i
+                var di: f64 = 0
+                var dt: f64 = 0
+                for j in 0..<256 {
+                    di += f64(gv.get(r, j)?) * f64(wv.get(c, j)?)
+                }
+                for j in 0..<1024 {
+                    dt += f64(xv.get(j, i)?) * f64(gv.get(j, c)?)
+                }
+                if add_x {
+                    di += f64(ax.get(r, c)?)
+                }
+                if add_w {
+                    dt += f64(aw.get(i, c)?)
+                }
+                assert(core.abs(di - f64(ig.get(r, c)?)) < 0.00001)
+                assert(core.abs(dt - f64(wg.get(i, c)?)) < 0.00001)
+            }
+        }
+    }
+    return .ok(())
+}

@@ -1,0 +1,268 @@
+import core
+import limba_runtime as runtime
+import system
+import text
+import limba as l
+import limba_io as codec
+import limba_interp as inspect
+
+// Isolated byte tokens may be invalid UTF-8. Use the ID for these and for
+// long labels. Never insert prompt bytes into XML markup or attributes.
+func token_label(_ out: inout core.Buffer<u8>, _ tokenizer: runtime.Tokenizer, _ id: i32)
+    -> Result<(), l.Error> {
+    let bytes = tokenizer.decode_ids(core.read_span([id]))?
+    var valid = bytes.count() > 0 && bytes.count() <= 13
+    var pos = 0
+    while valid && pos < bytes.count() {
+        guard case .ok(let step) = text.decode_scalar(bytes.span(), at: pos) else {
+            valid = false
+            break
+        }
+        let code = Int(step.value)
+        valid = code >= 32 && code != 65534 && code != 65535
+        pos = step.next
+    }
+    if !valid {
+        out.append(35)
+        codec.decimal(&out, Int(id))
+        return .ok(())
+    }
+    for ch in bytes {
+        if ch == 38 {
+            codec.append(&out, "&amp;")
+        } else if ch == 60 {
+            codec.append(&out, "&lt;")
+        } else if ch == 62 {
+            codec.append(&out, "&gt;")
+        } else if ch == 32 {
+            codec.append(&out, "·")
+        } else {
+            out.append(ch)
+        }
+    }
+    return .ok(())
+}
+
+func heat_color(_ out: inout core.Buffer<u8>, _ z: f64) -> Result<(), l.Error> {
+    let t = core.abs(z)
+    let red = if z < 0 { 35 } else { 174 }
+    let green = if z < 0 { 86 } else { 57 }
+    let blue = if z < 0 { 150 } else { 24 }
+    let r = Int(241.5 + t * f64(red - 241))
+    let g = Int(244.5 + t * f64(green - 244))
+    let b = Int(247.5 + t * f64(blue - 247))
+    return append_json(&out, "rgb(\(r),\(g),\(b))")
+}
+
+func heat_number(_ out: inout core.Buffer<u8>, _ x: f64) -> Result<(), l.Error> {
+    if x == 0 {
+        out.append(48)
+        return .ok(())
+    }
+    var v = core.abs(x)
+    var power = 0
+    if v < 0.01 || v >= 1000 {
+        while v < 1 {
+            v *= 10
+            power -= 1
+        }
+        while v >= 10 {
+            v /= 10
+            power += 1
+        }
+    }
+    if x < 0 {
+        out.append(45)
+    }
+    append_json(&out, f64(Int(v * 1000 + 0.5)) / 1000.0)?
+    if power != 0 {
+        append_json(&out, "e\(power)")?
+    }
+    return .ok(())
+}
+
+func write_heatmap(
+    _ dest: borrowing system.Directory,
+    _ group: borrowing GroupStats,
+    _ selector: inspect.SiteSelector,
+    _ kind: inspect.Kind,
+    _ sites: ReadSpan<inspect.Site>,
+    _ tokenizer: runtime.Tokenizer,
+    _ pairs: core.Array<PromptPair>,
+    _ suffix: Bool
+) -> Result<(), l.Error> {
+    let name: StaticString = if kind == .residual {
+        "residual"
+    } else if kind == .attention {
+        "attention"
+    } else if kind == .head {
+        "head"
+    } else if kind == .value {
+        "value"
+    } else if kind == .kv_value { "kv_value" } else if kind == .pattern { "pattern" } else { "mlp" }
+    let title: StaticString = if kind == .residual {
+        "Residual stream"
+    } else if kind == .attention {
+        "Attention output"
+    } else if kind == .head {
+        "Head output"
+    } else if kind == .value {
+        "Value by query head"
+    } else if kind == .kv_value {
+        "Shared KV value"
+    } else if kind == .pattern { "Attention pattern" } else { "MLP output" }
+    let n = group.rows
+    let single = pairs.count() == 1
+    let cell = if single { 120 } else { 86 }
+    let width = core.max(780, 150 + n * cell)
+    let top = if single { 192 } else { 142 }
+    let stride = if inspect.per_head(kind) { selector.end_head - selector.first_head } else { 1 }
+    let axis: StaticString = if kind ==
+        .kv_value { "LAYER.KV" } else if inspect.per_head(kind) { "LAYER.HEAD" } else { "LAYER" }
+    let height = top + 27 * (selector.end - selector.first) * stride + 54
+    var peak: f64 = 0
+    for i in 0..<sites.count {
+        if sites[i].kind == kind {
+            for j in 0..<n {
+                peak = core.maximum(peak, core.abs(group.mean(i * n + j)))
+            }
+        }
+    }
+    var out = core.buffer<u8>(capacity: 16384)
+    append_json(
+        &out,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(width)\" height=\"\(height)\" viewBox=\"0 0 \(width) \(height)\" role=\"img\"><title>\(title) patching</title>"
+    )?
+    codec.append(
+        &out,
+        "<style>text{font:13px sans-serif;fill:#182c42}.h{font:bold 23px sans-serif}.sub{fill:#506379}.k{font:bold 11px sans-serif;letter-spacing:1px;fill:#506379}.v{font:12px monospace}.lit{fill:white}</style><defs><linearGradient id=\"scale\"><stop stop-color=\"#235696\"/><stop offset=\".5\" stop-color=\"#f1f4f7\"/><stop offset=\"1\" stop-color=\"#ae3918\"/></linearGradient></defs><rect width=\"100%\" height=\"100%\" fill=\"white\"/>"
+    )
+    let pair_label: StaticString = if group.count == 1 { "pair" } else { "pairs" }
+    let token_label_text: StaticString = if n == 1 { "token" } else { "tokens" }
+    append_json(
+        &out,
+        "<text class=\"h\" x=\"28\" y=\"40\">\(title)</text><text class=\"sub\" x=\"28\" y=\"65\">"
+    )?
+    if let _ = group.reverse {
+        codec.append(&out, "Mean estimate")
+    } else {
+        codec.append(&out, "Mean change")
+    }
+    if let dest = selector.receiver {
+        codec.append(&out, " via ")
+        codec.push(&out, inspect.activation_key(dest.site)?.span())
+        append_json(&out, " at position \(group.receiver_position)")?
+    } else {
+        codec.append(&out, " in logit difference")
+    }
+    append_json(&out, " · \(group.count) \(pair_label) · \(n) \(token_label_text)</text>")?
+    let legend = width - 308
+    append_json(
+        &out,
+        "<g transform=\"translate(\(legend) 28)\"><rect width=\"272\" height=\"10\" rx=\"3\" fill=\"url(#scale)\"/><text x=\"0\" y=\"32\">"
+    )?
+    heat_number(&out, -peak)?
+    codec.append(
+        &out,
+        "</text><text x=\"136\" y=\"32\" text-anchor=\"middle\">0</text><text x=\"272\" y=\"32\" text-anchor=\"end\">"
+    )
+    heat_number(&out, peak)?
+    codec.append(&out, "</text></g><path d=\"M28 86H")
+    codec.decimal(&out, width - 28)
+    codec.append(
+        &out,
+        "\" stroke=\"#d3dce5\"/><text class=\"k\" x=\"28\" y=\"113\">POSITION</text>"
+    )
+    if single {
+        codec.append(
+            &out,
+            "<text class=\"k\" x=\"28\" y=\"137\">CLEAN</text><text class=\"k\" x=\"28\" y=\"158\">CORRUPT</text>"
+        )
+    }
+    append_json(
+        &out,
+        "<text class=\"k\" x=\"28\" y=\"\(top-6)\">\(axis)</text><g text-anchor=\"middle\">"
+    )?
+    for j in 0..<n {
+        let x = 116 + j * cell + cell / 2
+        append_json(&out, "<text class=\"k\" x=\"\(x)\" y=\"113\">\(j)</text>")?
+        if single {
+            append_json(&out, "<text class=\"v\" x=\"\(x)\" y=\"137\">")?
+            token_label(&out, tokenizer, pairs[0].clean[j])?
+            append_json(&out, "</text><text class=\"v\" x=\"\(x)\" y=\"158\">")?
+            token_label(&out, tokenizer, pairs[0].corrupt[j])?
+            codec.append(&out, "</text>")
+        }
+    }
+    for i in 0..<sites.count {
+        let site = sites[i]
+        if site.kind != kind {
+            continue
+        }
+        let offset = if site.head >= 0 { site.head - selector.first_head } else { 0 }
+        let y = top + 27 * ((site.layer - selector.first) * stride + offset)
+        append_json(&out, "<text class=\"v\" x=\"64\" y=\"\(y+17)\">\(site.layer)")?
+        if site.head >= 0 {
+            append_json(&out, ".\(site.head)")?
+        }
+        codec.append(&out, "</text>")
+        let key = inspect.activation_key(site)?
+        for j in 0..<n {
+            let delta = group.mean(i * n + j)
+            let z = if peak > 0 { delta / peak } else { 0.0 }
+            let x = 116 + j * cell
+            codec.append(&out, "<g><title>")
+            codec.push(&out, key.span())
+            let effect = group.cells[i * n + j]
+            if let _ = group.reverse {
+                append_json(
+                    &out,
+                    ", position \(j), mean estimate \(delta), verified \(effect.verified)"
+                )?
+                if effect.verified > 0 {
+                    append_json(
+                        &out,
+                        ", mean measured delta \(effect.delta/f64(effect.verified))"
+                    )?
+                }
+            } else {
+                append_json(&out, ", position \(j), mean delta \(delta)")?
+            }
+            append_json(
+                &out,
+                "</title><rect x=\"\(x)\" y=\"\(y)\" rx=\"3\" width=\"\(cell-2)\" height=\"25\" fill=\""
+            )?
+            heat_color(&out, z)?
+            if effect.verified > 0 {
+                codec.append(&out, "\" stroke=\"#182c42\" stroke-width=\"2")
+            }
+            let style: StaticString = if core.abs(z) > 0.62 { "v lit" } else { "v" }
+            append_json(&out, "\"/><text class=\"\(style)\" x=\"\(x+cell/2)\" y=\"\(y+17)\">")?
+            heat_number(&out, delta)?
+            codec.append(&out, "</text></g>")
+        }
+    }
+    append_json(&out, "</g><text class=\"sub\" x=\"28\" y=\"\(height-21)\">")?
+    if let _ = group.reverse {
+        codec.append(
+            &out,
+            "Color shows the gradient estimate. Outlined cells have an exact measurement for at least one pair."
+        )
+    } else {
+        codec.append(
+            &out,
+            "Blue decreases the positive target’s margin. Orange increases it. Each cell patches one position."
+        )
+    }
+    codec.append(&out, "</text></svg>\n")
+    var filename = core.buffer<u8>(capacity: 40)
+    codec.append(&filename, "heatmap-")
+    codec.append(&filename, name)
+    if suffix {
+        codec.append(&filename, "-length-")
+        codec.decimal(&filename, n)
+    }
+    codec.append(&filename, ".svg")
+    var file = codec.create(dest, core.freeze(consume filename))?
+    return codec.write(&file, out.span())
+}

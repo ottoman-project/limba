@@ -1,0 +1,390 @@
+import core
+import text
+import regexp
+import limba as l
+import limba_io as codec
+
+public enum PieceKind: core.Equatable {
+    case wordpiece
+    case unigram
+    case metaspace_bpe
+}
+
+public struct PieceModel: Tokenizer {
+    public let kind: PieceKind
+    public let source: core.Array<u8>
+    public let rules: Rules
+    let words: core.Array<core.Array<u8>>
+    let scores: core.Array<f64>
+    let slots: core.Array<Int>
+    let merges: core.Array<Merge>
+    let unknown: Int
+    let longest: Int
+    let minimum: f64
+    let prefix: Bool
+    let limit: Int
+    let splitter: Shared<regexp.Regex>
+
+    public static func parse(_ source: core.Array<u8>) -> Result<PieceModel, l.Error> {
+        let root = codec.Json.parse(source)?
+        var added = root.field("added_tokens")?
+        added.expect(91)?
+        added.expect(93)?
+        var post = root.field("post_processor")?
+        post.literal("null")?
+        let model = root.field("model")?
+        let name = model.str_field("type")?
+        let pre = root.field("pre_tokenizer")?
+        let decoder = root.field("decoder")?
+        let mode = pre.str_field("type")?
+        let rules = Rules.create(0, normalization_code(root)?)?
+        var prefix = false
+        var limit = 100
+        var kind = PieceKind.wordpiece
+        var pattern: StaticString = "\\S+"
+        if codec.same(name, "WordPiece") {
+            if !codec.same(model.str_field("continuing_subword_prefix")?, "##") ||
+                !codec.same(decoder.str_field("type")?, "WordPiece") ||
+                !codec.same(decoder.str_field("prefix")?, "##") {
+                return .err(.unsupported)
+            }
+            var cleanup = decoder.field("cleanup")?
+            cleanup.literal("false")?
+            if codec.same(mode, "BertPreTokenizer") {
+                pattern = "[!-/:-@\\[-\u{60}{-~\\p{P}]|[^\\s!-/:-@\\[-\u{60}{-~\\p{P}]+"
+            } else if !codec.same(mode, "WhitespaceSplit") {
+                return .err(.unsupported)
+            }
+            limit = model.int_field("max_input_chars_per_word")?
+            if limit < 1 || limit > 4096 {
+                return .err(.invalid_data)
+            }
+        } else {
+            if !codec.same(mode, "Metaspace") ||
+                !codec.same(decoder.str_field("type")?, "Metaspace") {
+                return .err(.unsupported)
+            }
+            if codec.same(name, "Unigram") {
+                kind = .unigram
+            } else if codec.same(name, "BPE") {
+                kind = .metaspace_bpe
+                for key in ["dropout", "continuing_subword_prefix", "end_of_word_suffix"] {
+                    if var part = model.optional_field(key)? {
+                        part.literal("null")?
+                    }
+                }
+                for key in ["ignore_merges", "fuse_unk"] {
+                    if var part = model.optional_field(key)? {
+                        part.literal("false")?
+                    }
+                }
+            } else {
+                return .err(.unsupported)
+            }
+            if var fallback = model.optional_field("byte_fallback")? {
+                fallback.literal("false")?
+            }
+            for component in [pre, decoder] {
+                if !codec.same(component.str_field("replacement")?, "▁") {
+                    return .err(.unsupported)
+                }
+                let scheme = component.str_field("prepend_scheme")?
+                if !codec.same(scheme, "always") && !codec.same(scheme, "never") || scheme !=
+                    pre.str_field("prepend_scheme")? {
+                    return .err(.unsupported)
+                }
+                prefix = codec.same(scheme, "always")
+                var split = component.field("split")?
+                split.literal("true")?
+            }
+            pattern = "▁[^▁]*|[^▁]+"
+        }
+        guard case .ok(let regex) = regexp.compile(
+            text.literal(pattern),
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.unsupported)
+        }
+        var vocab = model.field("vocab")?
+        var entries = core.buffer<core.Array<u8>>(capacity: 256)
+        var scores = core.buffer<f64>(capacity: 256)
+        var order = core.buffer<Int>(capacity: 256)
+        var minimum = 0.0
+        if kind == .unigram {
+            vocab.expect(91)?
+            while vocab.more(93, first: entries.count() == 0)? {
+                vocab.expect(91)?
+                vocab.ws()
+                order.append(entries.count())
+                entries.append(vocab.string()?)
+                vocab.expect(44)?
+                let score = vocab.real()?
+                if !core.is_finite(score) || score < -1e20 || score > 1e20 {
+                    return .err(.invalid_data)
+                }
+                if scores.count() == 0 || score < minimum {
+                    minimum = score
+                }
+                scores.append(score)
+                vocab.expect(93)?
+            }
+        } else {
+            vocab.expect(123)?
+            while vocab.more(125, first: entries.count() == 0)? {
+                entries.append(vocab.key()?)
+                order.append(vocab.number()?)
+            }
+        }
+        let n = entries.count()
+        if n == 0 || n > 1048576 {
+            return .err(.invalid_data)
+        }
+        var slots = core.buffer_repeating(-1, count: 2 * n + 1)
+        var words = core.buffer_repeating(codec.bytes(""), count: n)
+        var longest = 0
+        for i in 0..<n {
+            let id = order[i]
+            let word = entries[i]
+            let slot = lookup(word.span(), words.span(), slots.span())
+            if slot >= 0 || id >= n || words[id].count() > 0 || word.count() < 1 ||
+                word.count() > 4096 {
+                return .err(.invalid_data)
+            }
+            words[id] = word
+            slots[-1 - slot] = id
+            longest = core.max(longest, word.count())
+        }
+        let unknown = if kind ==
+            .unigram {
+            model.int_field("unk_id")?
+        } else { lookup(model.str_field("unk_token")?.span(), words.span(), slots.span()) }
+        if unknown < 0 || unknown >= n {
+            return .err(.invalid_data)
+        }
+        let pairs = if kind ==
+            .metaspace_bpe {
+            read_merges(model, words.span(), slots.span())?
+        } else { core.freeze(core.buffer<Merge>(capacity: 0)) }
+        return .ok(
+            PieceModel(
+                kind: kind,
+                source: source,
+                rules: rules,
+                words: core.freeze(consume words),
+                scores: core.freeze(consume scores),
+                slots: core.freeze(consume slots),
+                merges: pairs,
+                unknown: unknown,
+                longest: longest,
+                minimum: minimum,
+                prefix: prefix,
+                limit: limit,
+                splitter: core.shared(consume regex)
+            )
+        )
+    }
+    public func vocabulary() -> Int {
+        return self.words.count()
+    }
+    func find(_ bytes: ReadSpan<u8>) -> Int {
+        return lookup(bytes, self.words.span(), self.slots.span())
+    }
+    func wordpiece(_ s: ReadSpan<u8>, _ ids: inout core.Buffer<i32>) -> Result<(), l.Error> {
+        guard case .ok(let view) = text.validate(s) else {
+            return .err(.invalid_data)
+        }
+        let original = ids.count()
+        if text.scalar_count(view) > self.limit {
+            ids.append(i32(self.unknown))
+            return .ok(())
+        }
+        var at = 0
+        var key = core.buffer<u8>(capacity: self.longest + 2)
+        while at < s.count {
+            key.clear()
+            if at > 0 {
+                codec.append(&key, "##")
+            }
+            let prefix = key.count()
+            let end = core.min(s.count, at + self.longest)
+            codec.push(&key, s[at..<end])
+            var found = -1
+            while key.count() > prefix {
+                found = self.find(key.span())
+                if found >= 0 {
+                    break
+                }
+                let _ = key.pop()
+            }
+            if found < 0 {
+                ids.truncate(count: original)
+                ids.append(i32(self.unknown))
+                break
+            }
+            ids.append(i32(found))
+            at += key.count() - prefix
+        }
+        return .ok(())
+    }
+
+    func unigram(_ s: ReadSpan<u8>, _ ids: inout core.Buffer<i32>) -> Result<(), l.Error> {
+        var best = core.buffer_repeating(f64(-1e100), count: s.count + 1)
+        var prev = core.buffer_zeroed<Int>(count: s.count + 1)
+        var chosen = core.buffer_repeating(i32(-1), count: s.count + 1)
+        best[0] = 0
+        var i = 0
+        while i < s.count {
+            guard case .ok(let first) = text.decode_scalar(s, at: i) else {
+                return .err(.invalid_data)
+            }
+            let end = core.min(s.count, i + self.longest)
+            var single = false
+            for j in i + 1..<end + 1 {
+                if j < s.count && s[j] & 192 == 128 {
+                    continue
+                }
+                let id = self.find(s[i..<j])
+                if id < 0 {
+                    continue
+                }
+                if j == first.next {
+                    single = true
+                }
+                let value = best[i] + self.scores[id]
+                if value > best[j] {
+                    best[j] = value
+                    prev[j] = i
+                    chosen[j] = i32(id)
+                }
+            }
+            if !single && best[i] + self.minimum - 10.0 > best[first.next] {
+                best[first.next] = best[i] + self.minimum - 10.0
+                prev[first.next] = i
+                chosen[first.next] = -1
+            }
+            i = first.next
+        }
+        var reversed = core.buffer<i32>(capacity: s.count)
+        var last_unknown = false
+        while i > 0 {
+            let id = chosen[i]
+            if id >= 0 || !last_unknown {
+                reversed.append(if id >= 0 { id } else { i32(self.unknown) })
+            }
+            last_unknown = id < 0
+            i = prev[i]
+        }
+        while let id = reversed.pop() {
+            ids.append(id)
+        }
+        return .ok(())
+    }
+
+    func bpe(_ s: ReadSpan<u8>, _ ids: inout core.Buffer<i32>) -> Result<(), l.Error> {
+        var word = core.buffer<Int>(capacity: s.count)
+        var at = 0
+        while at < s.count {
+            guard case .ok(let step) = text.decode_scalar(s, at: at) else {
+                return .err(.invalid_data)
+            }
+            let id = self.find(s[at..<step.next])
+            word.append(if id < 0 { self.unknown } else { id })
+            at = step.next
+        }
+        combine(&word, self.merges.span())
+        for id in word.span() {
+            ids.append(i32(id))
+        }
+        return .ok(())
+    }
+    public func tokenize(_ input: ReadSpan<u8>) -> Result<core.Array<i32>, l.Error> {
+        let normalized = self.rules.normalize(input)?
+        var bytes = core.buffer<u8>(capacity: normalized.count())
+        let initial = normalized.span()
+        let marker = core.string_bytes("▁")
+        if self.kind != .wordpiece && self.prefix && normalized.count() > 0 && normalized[0] !=
+            32 && (normalized.count() < 3 || !core.bytes_equal(initial[0..<3], marker)) {
+            codec.push(&bytes, marker)
+        }
+        for byte in normalized {
+            if self.kind != .wordpiece && byte == 32 {
+                codec.push(&bytes, marker)
+            } else {
+                bytes.append(byte)
+            }
+        }
+        guard case .ok(let view) = text.validate(bytes.span()) else {
+            return .err(.invalid_data)
+        }
+        guard case .ok(var matcher) = self.splitter.pointee.matcher(
+            view,
+            allocator: core.system_allocator()
+        ) else {
+            return .err(.invalid_data)
+        }
+        var out = core.buffer<i32>(capacity: 32)
+        var start = 0
+        while start < bytes.count() {
+            guard case .ok(let result) = matcher.find(from: start) else {
+                return .err(.exhausted)
+            }
+            guard let piece = result else {
+                break
+            }
+            let r = piece.range()
+            let span = bytes.span()
+            let s = span[r.start..<r.end]
+            if self.kind == .wordpiece {
+                self.wordpiece(s, &out)?
+            } else if self.kind == .unigram {
+                self.unigram(s, &out)?
+            } else {
+                self.bpe(s, &out)?
+            }
+            start = r.end
+        }
+        return .ok(core.freeze(consume out))
+    }
+    public func encode(_ bytes: ReadSpan<u8>) -> Result<l.Indices, l.Error> {
+        let ids = self.tokenize(bytes)?
+        return l.Indices.from(l.matrix_shape(ids.count(), 1), core.copy_to_buffer(ids))
+    }
+    public func decode_ids(_ ids: ReadSpan<i32>) -> Result<core.Array<u8>, l.Error> {
+        var out = core.buffer<u8>(capacity: ids.count)
+        for i in 0..<ids.count {
+            let id = Int(ids[i])
+            if id < 0 || id >= self.words.count() {
+                return .err(.bounds)
+            }
+            let s = self.words[id].span()
+            if self.kind == .wordpiece {
+                if i > 0 && s.count >= 2 && s[0] == 35 && s[1] == 35 {
+                    codec.push(&out, s[2..<s.count])
+                } else {
+                    if i > 0 {
+                        out.append(32)
+                    }
+                    codec.push(&out, s)
+                }
+                continue
+            }
+            var j = 0
+            while j < s.count {
+                if j + 3 <= s.count && core.bytes_equal(s[j..<j + 3], core.string_bytes("▁")) {
+                    if i > 0 || j > 0 || !self.prefix {
+                        out.append(32)
+                    }
+                    j += 3
+                } else {
+                    out.append(s[j])
+                    j += 1
+                }
+            }
+        }
+        return .ok(core.freeze(consume out))
+    }
+    public func decode(_ ids: l.Indices) -> Result<core.Array<u8>, l.Error> {
+        let dense = ids.dense()
+        return self.decode_ids(dense.span())
+    }
+}

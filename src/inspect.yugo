@@ -1,0 +1,64 @@
+import core
+import io
+
+extension Plan {
+    public func inspect(
+        _ backend: StaticString,
+        workspace: Int,
+        dispatches: Int,
+        json: Bool = false
+    ) {
+        let memory = self.memory_profile(self.calls.count(), workspace)
+        let pinned = memory.persistent_bytes
+        let reused = memory.reused
+        if json {
+            print(
+                "{\"kind\":\"plan\",\"backend\":\"\(backend)\",\"slots\":\(self.slots.count()),\"logical_bytes\":\(self.logical_bytes),\"plan_bytes\":\(self.bytes),\"shared_bytes\":\(memory.shared_bytes),\"eliminated_bytes\":\(memory.eliminated_bytes),\"folded_values\":\(self.folded_values),\"peak_live_bytes\":\(memory.peak_live_bytes),\"reused\":\(reused),\"views\":\(self.aliases),\"copy_bytes\":\(self.copied_bytes),\"persistent_bytes\":\(pinned),\"scratch_bytes\":\(self.bytes-pinned),\"workspace_bytes\":\(workspace),\"total_bytes\":\(self.bytes+workspace),\"dispatches\":\(dispatches)}"
+            )
+        } else {
+            print(
+                "\(backend)  \(dispatches) dispatches  \(self.aliases) views  \(reused) reused slots"
+            )
+            print(
+                "bytes  logical \(self.logical_bytes)  plan \(self.bytes)  shared \(memory.shared_bytes)  eliminated \(memory.eliminated_bytes)  peak_live \(memory.peak_live_bytes)  persistent \(pinned)  scratch \(self.bytes-pinned)  workspace \(workspace)  total \(self.bytes+workspace)  logical copies \(self.copied_bytes)"
+            )
+        }
+        for x in self.values {
+            let i = x.id
+            let slot = self.storage[i]
+            if slot < 0 && self.ready_[i] < 0 {
+                continue
+            }
+            let layout = x.layout()
+            var strides = core.buffer<Int>(capacity: x.size.rank)
+            for axis in 0..<x.size.rank {
+                strides.append(layout.step(axis))
+            }
+            let op = self.operations[i]
+            let alias = is_view(op)
+            let copied = op == op_pack || op == op_transpose
+            if json {
+                print(
+                    "{\"kind\":\"value\",\"id\":\(i),\"slot\":\(slot),\"materialized\":\(slot >= 0),\"op\":\(op),\"dtype\":\"\(x.dtype)\",\"shape\":\(x.size.dimensions()),\"strides\":\(strides),\"offset\":\(layout.offset),\"view\":\(alias),\"copy\":\(copied)}"
+                )
+            } else {
+                print(
+                    "value \(i)  \(x.dtype) \(x.size.dimensions())  strides \(strides) offset \(layout.offset)  slot \(slot)  op \(op)  view \(alias)  copy \(copied)"
+                )
+            }
+        }
+    }
+}
+extension Dispatch {
+    public func report(_ name: StaticString, _ index: Int, folded: Int = 0, json: Bool = false) {
+        if json {
+            print(
+                "{\"kind\":\"dispatch\",\"index\":\(index),\"op\":\(self.op),\"kernel\":\"\(name)\",\"out\":\(self.out),\"folded\":\(folded),\"sequence\":\(self.sequence)}"
+            )
+        } else {
+            print(
+                "dispatch \(index)  \(name)  op \(self.op)  slot \(self.out)  folded \(folded)  sequence \(self.sequence)"
+            )
+        }
+    }
+}

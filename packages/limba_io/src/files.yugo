@@ -1,0 +1,97 @@
+import core
+import system
+import limba as l
+
+public func open(_ dir: borrowing system.Directory, _ name: core.Array<u8>) -> Result<system.File,
+    l.Error> {
+    if name.count() == 0 || same(name, ".") || same(name, "..") {
+        return .err(.invalid_data)
+    }
+    for c in name {
+        if c == 0 || c == 47 || c == 92 {
+            return .err(.invalid_data)
+        }
+    }
+    switch dir.open(
+        name.span(),
+        options: system.OpenOptions(no_follow: true),
+        allocator: core.system_allocator()
+    ) {
+        case .ok(let f):
+            return .ok(consume f)
+        case .err(_):
+            return .err(.checkpoint)
+    }
+}
+public func length(_ file: borrowing system.File) -> Result<Int, l.Error> {
+    guard case .ok(let info) = file.metadata() else {
+        return .err(.checkpoint)
+    }
+    return .ok(info.size)
+}
+public func read(_ f: inout system.File, _ offset: Int, _ n: Int) -> Result<core.Array<u8>,
+    l.Error> {
+    if n < 0 || offset < 0 || n > Int.max_value - offset {
+        return .err(.bounds)
+    }
+    guard var buf = core.try_buffer_zeroed<u8>(count: n, allocator: core.system_allocator()) else {
+        return .err(.exhausted)
+    }
+    var pos = 0
+    while pos < n {
+        let span = buf.mutable_span()
+        guard case .ok(let count) = f.read_at(inout span[pos..<n], offset: offset + pos) else {
+            return .err(.checkpoint)
+        }
+        if count == 0 {
+            return .err(.checkpoint)
+        }
+        pos += count
+    }
+    return .ok(core.freeze(consume buf))
+}
+public func load(_ dir: borrowing system.Directory, _ name: StaticString, limit: Int = 16777216)
+    -> Result<core.Array<u8>, l.Error> {
+    var f = open(dir, bytes(name))?
+    let n = length(f)?
+    if n > limit {
+        return .err(.exhausted)
+    }
+    return read(&f, 0, n)
+}
+public func write(_ f: inout system.File, _ data: ReadSpan<u8>) -> Result<(), l.Error> {
+    var i = 0
+    while i < data.count {
+        guard case .ok(let n) = f.write(data[i..<data.count]) else {
+            return .err(.checkpoint)
+        }
+        if n == 0 {
+            return .err(.checkpoint)
+        }
+        i += n
+    }
+    return .ok(())
+}
+public func create(_ dir: borrowing system.Directory, _ name: core.Array<u8>) -> Result<system.File,
+    l.Error> {
+    if name.count() == 0 || same(name, ".") || same(name, "..") {
+        return .err(.invalid_data)
+    }
+    for c in name {
+        if c == 0 || c == 47 || c == 92 {
+            return .err(.invalid_data)
+        }
+    }
+    let opts = system.OpenOptions(access: .write, creation: .create_new, no_follow: true)
+    switch dir.open(name.span(), options: opts, allocator: core.system_allocator()) {
+        case .ok(let f):
+            return .ok(consume f)
+        case .err(_):
+            return .err(.checkpoint)
+    }
+}
+public func save(_ dir: borrowing system.Directory, _ name: StaticString, _ data: core.Array<u8>)
+    -> Result<(), l.Error> {
+    var f = create(dir, bytes(name))?
+    return write(&f, data.span())
+}

@@ -1,0 +1,147 @@
+import core
+import system
+import limba as l
+import limba_train as train
+import limba_models as models
+import limba_text as tokens
+import limba_interp as inspect
+import limba_nn as nn
+
+public struct Experiment {
+    public let model: models.PackedDecoder
+    public let parameters: nn.Parameters
+    public let update: train.Update
+    public let forward: l.Plan
+    public let identity: u64
+    public let seed: u64
+    public let corpus: Corpus
+
+    public static func create(
+        _ corpus: Corpus,
+        backend: StaticString,
+        batch: Int = 4,
+        seed: u64 = 67,
+        width: Int = 32,
+        heads: Int = 2,
+        layers: Int = 1,
+        rate: f32 = 0.001,
+        backend_options: u64 = 0
+    ) -> Result<Experiment, l.Error> {
+        let config = models.Config(
+            vocabulary: corpus.vocabulary(),
+            sequence: corpus.sequence,
+            width: width,
+            heads: heads,
+            layers: layers,
+            batch: batch
+        )
+        if !config.valid() || !core.is_finite(rate) {
+            return .err(.shape)
+        }
+        var tape = l.Tape.create()
+        var parameters = nn.Parameters.create(l.Key(state: seed))
+        var hooks = inspect.Pass()
+        let model = models.packed_decoder(&tape, &parameters, config, &hooks)?
+        let forward = tape.plan(core.read_span([model.loss]))?
+        let update = train.adamw(&tape, parameters, model.loss, rate: rate)?
+        var signature = core.buffer<u8>(capacity: 80)
+        put(&signature, 1)
+        put(&signature, corpus.identity)
+        put(&signature, seed)
+        put(&signature, u64(batch))
+        put(&signature, u64(width))
+        put(&signature, u64(heads))
+        put(&signature, u64(layers))
+        put(&signature, u64(core.bit_pattern32(rate)))
+        put(&signature, backend_options)
+        let hash = fingerprint(core.string_bytes(backend), fingerprint(signature.span()))
+        return .ok(
+            Experiment(
+                model: model,
+                parameters: consume parameters,
+                update: update,
+                forward: forward,
+                identity: hash,
+                seed: seed,
+                corpus: corpus
+            )
+        )
+    }
+
+    public func initialize<S: l.Session>(
+        _ session: inout S,
+        archive: Optional<core.Array<u8>> = .none
+    ) -> Result<train.Cursor, l.Error> {
+        if let bytes = archive {
+            return train.restore(
+                self.update,
+                &session,
+                identity: self.identity,
+                data: bytes.span()
+            )
+        }
+        self.update.initialize(&session, self.parameters)?
+        return .ok(train.Cursor(step: 0, sample: 0, key: self.seed))
+    }
+    public func start_from<S: l.Session>(
+        _ session: inout S,
+        source: borrowing Experiment,
+        trained: borrowing S
+    ) -> Result<train.Cursor, l.Error> {
+        let a = self.model.decoder.config
+        let b = source.model.decoder.config
+        if a.width != b.width || a.heads != b.heads || a.layers != b.layers || a.sequence !=
+            b.sequence || !self.corpus.tokenizer.compatible(source.corpus.tokenizer) {
+            return .err(.checkpoint)
+        }
+        let cursor = self.initialize(&session)?
+        let previous = source.parameters.items()
+        let current = self.parameters.items()
+        for i in 0..<current.count {
+            session.upload(current[i].value, trained.download(previous[i].value)?)?
+        }
+        return .ok(cursor)
+    }
+
+    public func step<S: l.Session>(
+        _ session: inout S,
+        _ batch: borrowing tokens.PackedBatch,
+        cursor: inout train.Cursor,
+        windows: Int,
+        mode: l.Mode = .replay
+    ) -> Result<f32, l.Error> {
+        if windows < 1 || windows > batch.batch || cursor.key != self.seed || cursor.step ==
+            Int.max_value || cursor.sample > Int.max_value - windows {
+            return .err(.invalid_data)
+        }
+        self.model.bind(&session, batch)?
+        let loss = self.update.step(&session, cursor.step + 1, mode: mode)?
+        cursor = train.Cursor(
+            step: cursor.step + 1,
+            sample: cursor.sample + windows,
+            key: cursor.key
+        )
+        return .ok(loss)
+    }
+
+    public func evaluate<S: l.Session>(_ trained: borrowing S, _ evaluation: inout S)
+        -> Result<train.WeightedMean, l.Error> uses system.Files {
+        var loader = DataLoader.create(self.corpus, validation: true)?
+        for p in self.parameters.items() {
+            evaluation.upload(p.value, trained.download(p.value)?)?
+        }
+        var batch = tokens.PackedBatch.create(
+            sequence: self.corpus.sequence,
+            batch: self.model.decoder.config.batch
+        )?
+        var mean = train.WeightedMean()
+        while loader.position() < self.corpus.validation.stats.windows {
+            let _ = loader.next(&batch)?
+            self.model.bind(&evaluation, batch)?
+            evaluation.run(.replay)?
+            let result = evaluation.download(self.model.loss)?
+            mean.record(f64(result.get(0, 0)?), weight: batch.valid())?
+        }
+        return .ok(mean)
+    }
+}

@@ -1,0 +1,218 @@
+import core
+import limba as l
+
+public protocol WeightSource {
+    func weight(_ layer: Int, _ name: StaticString, _ size: l.Shape) -> Result<l.Matrix, l.Error>
+}
+public struct StateDict: WeightSource {
+    public let entries: core.Array<Parameter>
+    public let aliases: Optional<core.Array<Alias>> = .none
+    public func weight(_ layer: Int, _ name: StaticString, _ size: l.Shape) -> Result<l.Matrix,
+        l.Error> {
+        for entry in self.entries {
+            if entry.layer == layer && entry.name == name {
+                if entry.initial.size != size {
+                    return .err(.shape)
+                }
+                return .ok(entry.initial)
+            }
+        }
+        return .err(.invalid_binding)
+    }
+}
+extension Parameters {
+    public func state_dict() -> StateDict {
+        var b = core.buffer<Parameter>(capacity: self.items().count)
+        for entry in self.items() {
+            b.append(entry)
+        }
+        return StateDict(entries: core.freeze(consume b), aliases: self.aliases)
+    }
+    public func snapshot<S: l.Session>(_ session: borrowing S) -> Result<StateDict, l.Error> {
+        var b = core.buffer<Parameter>(capacity: self.items().count)
+        for entry in self.items() {
+            let matrix = session.download(entry.value)?
+            b.append(
+                Parameter(
+                    layer: entry.layer,
+                    name: entry.name,
+                    value: entry.value,
+                    initial: matrix,
+                    path: entry.path,
+                    role: entry.role,
+                    trainable: entry.trainable
+                )
+            )
+        }
+        return .ok(StateDict(entries: core.freeze(consume b), aliases: self.aliases))
+    }
+    public func load_state<S: l.Session>(_ session: inout S, _ state: StateDict) -> Result<(),
+        l.Error> {
+        let matrices = state.named().resolve(
+            self.items(),
+            if let _ = state.aliases { self.aliases } else { .none }
+        )?
+        var i = 0
+        for item in self.items() {
+            session.upload(item.value, matrices[i])?
+            i += 1
+        }
+        return .ok(())
+    }
+    public mutating func load<W: WeightSource>(
+        _ t: inout l.Tape,
+        _ src: borrowing W,
+        _ layer: Int,
+        _ name: StaticString,
+        _ size: l.Shape,
+        trainable: Bool = true
+    ) -> Result<l.Value, l.Error> {
+        let value = src.weight(layer, name, size)?
+        if value.size != size {
+            return .err(.shape)
+        }
+        return self.insert(&t, layer, name, value, trainable: trainable)
+    }
+}
+
+public struct NamedTensor {
+    public let path: Path
+    public let tensor: l.Matrix
+}
+public struct NamedState {
+    public let entries: core.Array<NamedTensor>
+    public let aliases: core.Array<Alias>
+    func resolve(_ specs: ReadSpan<Parameter>, _ aliases: Optional<core.Array<Alias>>)
+        -> Result<core.Array<l.Matrix>, l.Error> {
+        if self.entries.count() != specs.count {
+            return .err(.invalid_binding)
+        }
+        var names = core.hash_map<core.Array<u8>, Int>(capacity: specs.count)
+        for i in 0..<self.entries.count() {
+            let key = self.entries[i].path.bytes
+            if let _ = names.get(key) {
+                return .err(.duplicate)
+            }
+            let _ = names.insert(key, i)
+        }
+        var out = core.buffer<l.Matrix>(capacity: specs.count)
+        for item in specs {
+            guard let index = names.get(item.key()) else {
+                return .err(.invalid_binding)
+            }
+            let x = self.entries[*index].tensor
+            if x.size != item.value.size {
+                return .err(.invalid_binding)
+            }
+            out.append(x)
+        }
+        if case .none = aliases {
+            if self.aliases.count() != 0 {
+                return .err(.invalid_binding)
+            }
+        }
+        if let ties = aliases {
+            if ties.count() != self.aliases.count() {
+                return .err(.invalid_binding)
+            }
+            for tie in ties {
+                var found = false
+                for other in self.aliases {
+                    if other.path.bytes == tie.path.bytes && other.target.bytes ==
+                        tie.target.bytes && other.transpose == tie.transpose {
+                        found = true
+                    }
+                }
+                if !found {
+                    return .err(.invalid_binding)
+                }
+            }
+        }
+        return .ok(core.freeze(consume out))
+    }
+}
+
+extension StateDict {
+    public func named() -> NamedState {
+        var tensors = core.buffer<NamedTensor>(capacity: self.entries.count())
+        for p in self.entries {
+            tensors.append(NamedTensor(path: Path(bytes: p.key()), tensor: p.initial))
+        }
+        let empty = core.buffer<Alias>(capacity: 0)
+        return NamedState(
+            entries: core.freeze(consume tensors),
+            aliases: self.aliases ?? core.freeze(consume empty)
+        )
+    }
+}
+extension Parameters {
+    public func load_named<S: l.Session>(_ session: inout S, _ state: NamedState) -> Result<(),
+        l.Error> {
+        let values = state.resolve(self.items(), self.aliases)?
+        let items = self.items()
+        for i in 0..<items.count {
+            session.upload(items[i].value, values[i])?
+        }
+        return .ok(())
+    }
+}
+
+extension Parameters {
+    public mutating func initialize(_ state: ModelState) -> Result<(), l.Error> {
+        let values = state.resolve(self.items(), self.aliases)?
+        for i in 0..<values.count() {
+            let p = self.list_[i]
+            self.list_[i] = Parameter(
+                layer: p.layer,
+                name: p.name,
+                value: p.value,
+                initial: values[i],
+                path: p.path,
+                role: p.role,
+                trainable: p.trainable
+            )
+        }
+        return .ok(())
+    }
+}
+
+extension NamedState {
+    public func replacing(_ path: Path, _ tensor: l.Matrix) -> Result<NamedState, l.Error> {
+        var result = core.copy_to_buffer(self.entries)
+        var found = false
+        for i in 0..<self.entries.count() {
+            if self.entries[i].path.bytes == path.bytes {
+                if found {
+                    return .err(.duplicate)
+                }
+                if self.entries[i].tensor.size != tensor.size {
+                    return .err(.shape)
+                }
+                result[i] = NamedTensor(path: path, tensor: tensor)
+                found = true
+            }
+        }
+        if !found {
+            return .err(.invalid_binding)
+        }
+        return .ok(NamedState(entries: core.freeze(consume result), aliases: self.aliases))
+    }
+    public func subtree(_ path: Path) -> NamedState {
+        var result = core.buffer<NamedTensor>(capacity: self.entries.count())
+        var ties = core.buffer<Alias>(capacity: self.aliases.count())
+        for entry in self.entries {
+            if path.contains(entry.path.bytes) {
+                result.append(entry)
+            }
+        }
+        for tie in self.aliases {
+            if path.contains(tie.target.bytes) {
+                ties.append(tie)
+            }
+        }
+        return NamedState(
+            entries: core.freeze(consume result),
+            aliases: core.freeze(consume ties)
+        )
+    }
+}

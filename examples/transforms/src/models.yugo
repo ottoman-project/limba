@@ -1,0 +1,476 @@
+import system
+import limba_runtime as runtime
+import core
+import limba as l
+import limba_cpu as cpu
+import limba_nn as nn
+import limba_models as models
+import limba_interp as inspect
+
+struct Probe {
+    let loss: l.Value
+    let x: l.Value
+    let tangent: l.Value
+    let gradient: l.Value
+    let slope: l.Value
+    let hv: l.Value
+    let reverse: l.Value
+    static func create(_ t: inout l.Tape, _ loss: l.Value, _ x: l.Value, cross: Bool = true)
+        -> Result<Probe, l.Error> {
+        let v = t.input(x.size)?
+        let g = t.derivatives(loss, wrt: core.read_span([x]))?[0]
+        let jv = t.jvp(loss, wrt: x, tangent: v)?
+        let hv = t.jvp(g, wrt: x, tangent: v)?
+        let reverse = if cross {
+            t.cotangents(g, wrt: core.read_span([x]), seed: v)?[0]
+        } else { hv }
+        return .ok(
+            Probe(loss: loss, x: x, tangent: v, gradient: g, slope: jv, hv: hv, reverse: reverse)
+        )
+    }
+    func outputs() -> core.Array<l.Value> {
+        return core.array_from<l.Value,
+            5>([self.loss, self.gradient, self.slope, self.hv, self.reverse])
+    }
+    func check<S: l.Session>(
+        _ session: inout S,
+        _ initial: l.Matrix,
+        _ name: StaticString,
+        step: f32 = 0.001,
+        tolerance: f32 = 0.006,
+        report: Bool = false
+    ) -> Result<(), l.Error> {
+        var rng = l.Key(state: 713)
+        let direction = rng.matrix(self.x.size, scale: 0.25)?
+        let v = direction.dense()
+        let x = initial.dense()
+        session.upload(self.tangent, direction)?
+        session.upload(self.x, initial)?
+        session.run(.replay)?
+        let gradient = session.download(self.gradient)?.dense()
+        let h = session.download(self.hv)?
+        let slope = session.download(self.slope)?.get(0, 0)?
+        let score = session.download(self.loss)?.get(0, 0)?
+        if self.reverse.id != self.hv.id {
+            let reverse = session.download(self.reverse)?.dense()
+            close(h, reverse.span(), tolerance: 0.001)?
+        }
+        if report {
+            print("direction \(v)")
+            print("gradient \(gradient)")
+            print("product \(h.dense())")
+        }
+        var dot: f64 = 0
+        for i in 0..<v.count() {
+            dot += f64(v[i]) * f64(gradient[i])
+        }
+        print("probe \(name) loss \(score) jvp \(slope) dot \(dot)")
+        if !(core.abs(dot - f64(slope)) < 0.0002 * (1 + core.abs(dot))) {
+            return .err(.invalid_data)
+        }
+        var derivatives = core.buffer<l.Matrix>(capacity: 2)
+        for sign in [f32(-1), 1] {
+            var shifted = core.buffer<f32>(capacity: x.count())
+            for i in 0..<x.count() {
+                shifted.append(x[i] + sign * step * v[i])
+            }
+            session.upload(self.x, l.Matrix.from(self.x.size, consume shifted)?)?
+            session.run(.replay)?
+            derivatives.append(session.download(self.gradient)?)
+        }
+        let low = derivatives[0].dense()
+        let high = derivatives[1].dense()
+        var expected = core.buffer<f32>(capacity: x.count())
+        for i in 0..<x.count() {
+            expected.append((high[i] - low[i]) / (2 * step))
+        }
+        close(h, expected.span(), tolerance: tolerance)?
+        session.upload(self.x, initial)?
+        return .ok(())
+    }
+}
+
+func typed<B: l.Backend>(_ backend: borrowing B) -> Result<(), l.Error> {
+    var registry = nn.Registry.create(seed: 7)
+    let layer = nn.Linear.create(&registry, nn.Path.root("layer"), 2, 1)?
+    let spec = nn.Applied<nn.Linear>(module: layer, shape: l.matrix_shape(1, 2))
+    let loss = nn.MeanSquaredError<nn.Linear>(network: spec)
+    let graph = nn.build(loss, registry, mode: .inspection)?
+    let gradient = nn.grad(
+        consume graph,
+        wrt: .subtree(nn.Path.root("layer").child("bias"))
+    )?
+    let many = nn.vmap(consume gradient, examples: 2)?
+    var s = nn.prepare_gradients(consume many, backend)?
+    let batch = nn.RegressionBatch(
+        inputs: l.full(l.shape([2, 1, 2])?, 0)?,
+        targets: l.Matrix.of(l.shape([2, 1, 1])?, [1, -2])?
+    )
+    let result = s.predict(batch)?
+    close(result.objective, core.read_span([f32(1), 4]))?
+    close(result.gradients[0].tensor, core.read_span([f32(-2), 4]))?
+    return .ok(())
+}
+
+func local<B: l.Backend>(
+    _ backend: borrowing B,
+    _ passes: Int,
+    cross: Bool = true,
+    report: Bool = false
+) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    var hook = inspect.Pass()
+    let config = models.Config(
+        vocabulary: 9,
+        sequence: 3,
+        width: 4,
+        heads: 2,
+        layers: 1,
+        iterations: passes,
+        recompute: passes > 1
+    )
+    let model = models.packed_decoder(&t, &p, config, &hook)?
+    let loss = model.intermediate_loss(&t, weight: if passes > 1 { 0.3 } else { 0 })?
+    let x = model.decoder.embedding
+    let test = Probe.create(&t, loss, x, cross: cross)?
+    var out = core.copy_to_buffer(test.outputs())
+    let pass_gradients = t.backward(loss)?
+    for i in 0..<passes {
+        let state = model.decoder.block_outputs[i]
+        let grad = pass_gradients.get(state)?
+        let sq = t.mul(grad, grad)?
+        out.append(t.sum(sq)?)
+    }
+    var s = backend.prepare(t.plan(out.span())?)?
+    p.bind(&s)?
+    s.upload_indices(
+        model.decoder.input,
+        l.Indices.of(model.decoder.input.size, [i32(1), 2, 1])?
+    )?
+    s.upload_indices(
+        model.decoder.positions,
+        l.Indices.of(model.decoder.positions.size, [i32(0), 1, 2])?
+    )?
+    s.upload_indices(model.mask, l.Indices.of(model.mask.size, [i32(0), 0, 0])?)?
+    s.upload_indices(model.labels, l.Indices.of(model.labels.size, [i32(2), 1, -1])?)?
+    s.upload(model.inverse, l.full(model.inverse.size, 0.5)?)?
+    if report {
+        parameters(p)
+    }
+    test.check(
+        &s,
+        p.items()[0].initial,
+        if passes ==
+            1 { "local" } else { "looped" },
+        step: 0.0005,
+        tolerance: 0.02,
+        report: report
+    )?
+    s.run(.replay)?
+    for i in 0..<passes {
+        let energy = s.download(out[5 + i])?.get(0, 0)?
+        if !(energy > 0 && core.is_finite(energy)) {
+            return .err(.invalid_data)
+        }
+        print("pass \(i+1) residual gradient squared norm \(energy)")
+    }
+    return .ok(())
+}
+
+struct Fixture: nn.WeightSource {
+    func weight(_ layer: Int, _ name: StaticString, _ size: l.Shape) -> Result<l.Matrix, l.Error> {
+        if size.rows == 1 {
+            return l.full(size, 1)
+        }
+        var seed = u64(layer + 4)
+        for c in core.string_bytes(name) {
+            seed = (seed ^ u64(c)) &* 1099511628211
+        }
+        var key = l.Key(state: seed)
+        return key.matrix(size, scale: 0.32)
+    }
+}
+
+func imported<B: l.Backend>(_ backend: borrowing B, _ adapter: Bool, report: Bool = false)
+    -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 0))
+    var factors = nn.Parameters.create(l.Key(state: 71))
+    var hook = inspect.Pass()
+    let c = models.LlamaConfig(
+        vocabulary: 13,
+        width: 8,
+        hidden: 12,
+        layers: 1,
+        heads: 2,
+        kv_heads: 1,
+        context: 16,
+        epsilon: 1e-5,
+        theta: 100000,
+        tied: true,
+        bos: 0,
+        eos: 0
+    )
+    var plan: Optional<models.LoRAPlan> = .none
+    if adapter {
+        plan = .some(
+            models.LoRA(rank: 2, alpha: 2, targets: models.lora_all).plan(&t, &factors, c)?
+        )
+    }
+    let m = models.llama(&t, &p, Fixture(), c, &hook, rows: 3, adapter: plan)?
+    let model = models.supervised(&t, m)?
+    let target = if adapter { factors.items()[1] } else { p.items()[0] }
+    let test = Probe.create(&t, model.loss, target.value)?
+    var s = backend.prepare(t.plan(test.outputs().span())?)?
+    p.bind(&s)?
+    factors.bind(&s)?
+    m.bind(&s, core.read_span([i32(1), 2, 1]))?
+    s.upload_indices(model.labels, l.Indices.of(model.labels.size, [i32(2), 1, -1])?)?
+    s.upload(model.inverse, l.full(model.inverse.size, 0.5)?)?
+    if report {
+        parameters(p)
+        parameters(factors)
+    }
+    return test.check(&s, target.initial, if adapter { "lora" } else { "llama" }, report: report)
+}
+
+@test func typed_checks() -> Result<(), l.Error> {
+    return typed(cpu.Cpu())
+}
+@test func decoder_checks() -> Result<(), l.Error> {
+    return local(cpu.Cpu(), 1)
+}
+@test func looped_checks() -> Result<(), l.Error> {
+    return local(cpu.Cpu(), 2, cross: false)
+}
+@test func llama_checks() -> Result<(), l.Error> {
+    imported(cpu.Cpu(), false)?
+    return imported(cpu.Cpu(), true)
+}
+
+func smol<B: l.Backend>(_ backend: borrowing B, _ path: ReadSpan<u8>) -> Result<(), l.Error>
+    uses system.Files {
+    let bundle = runtime.load(path)?
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    var extra = nn.Parameters.create(l.Key(state: 67))
+    let target = inspect.Address.named("layers.29", "residual")
+    var hook = inspect.NamedSelection(
+        target: target,
+        limit: 65536,
+        action: .steer,
+        differentiable: true,
+        blocks: bundle.config.blocks
+    )
+    let model = bundle.forward(&t, &p, &extra, &hook, rows: 3)?
+    guard let patch = hook.patch, let mask = hook.mask else {
+        return .err(.invalid_binding)
+    }
+    let logit = t.slice(model.logits, start: 12, width: 1)?
+    let scalar = t.sum(logit)?
+    let test = Probe.create(&t, scalar, patch)?
+    let plan = t.plan(test.outputs().span())?
+    var s = backend.prepare(plan)?
+    p.bind(&s)?
+    model.bind(&s, core.read_span([i32(1), 2, 1]))?
+    s.upload_mask(mask, inspect.position_mask(patch.size, row: 2)?)?
+    return test.check(&s, l.full(patch.size, 0)?, "smollm2", step: 0.002, tolerance: 0.015)
+}
+
+func parameters(_ p: borrowing nn.Parameters) {
+    for param in p.items() {
+        print(
+            "weight \(param.layer) \(param.name) \(param.initial.size.rows) \(param.initial.size.cols) \(param.initial.dense())"
+        )
+    }
+}
+
+func reference<B: l.Backend>(_ backend: B) -> Result<(), l.Error> {
+    local(backend, 1, report: true)?
+    local(backend, 2, report: true)?
+    imported(backend, false, report: true)?
+    imported(backend, true, report: true)?
+    return grouped(backend, report: true)
+}
+
+func grouped<B: l.Backend>(_ backend: borrowing B, report: Bool = false) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.shape([1, 3, 256])?, trainable: true)?
+    let q = t.slice(x, start: 0, width: 128)?
+    let k = t.slice(x, start: 128, width: 64)?
+    let v = t.slice(x, start: 192, width: 64)?
+    let starts = t.input(l.matrix_shape(1, 3), dtype: .int32)?
+    let y = t.projected_attention(q, k, v, starts: starts, head: 64)?
+    let square = t.mul(y, y)?
+    let loss = t.sum(square)?
+    let test = Probe.create(&t, loss, x)?
+    var s = backend.prepare(t.plan(test.outputs().span())?)?
+    var key = l.Key(state: 7134)
+    let initial = key.matrix(x.size, scale: 0.3)?
+    s.upload_indices(starts, l.Indices.of(starts.size, [i32(0), 0, 2])?)?
+    if report {
+        print("input \(initial.dense())")
+    }
+    return test.check(&s, initial, "grouped", report: report)
+}
+@test func packed_attention() -> Result<(), l.Error> {
+    return grouped(cpu.Cpu())
+}
+
+func per_example<B: l.Backend>(_ backend: borrowing B) -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    var p = nn.Parameters.create(l.Key(state: 67))
+    var hook = inspect.Pass()
+    let c = models.Config(
+        vocabulary: 9,
+        sequence: 3,
+        width: 4,
+        heads: 2,
+        layers: 1,
+        iterations: 2
+    )
+    let m = models.packed_decoder(&t, &p, c, &hook)?
+    let loss = m.intermediate_loss(&t, weight: 0.3)?
+    let gradient = t.derivatives(loss, wrt: core.read_span([m.decoder.embedding]))?[0]
+    let tokens = t.input(l.shape([2, 1, 3])?, dtype: .int32)?
+    let labels = t.input(tokens.size, dtype: .int32)?
+    let bindings = [
+        l.MappedInput(source: m.decoder.input, batch: tokens),
+        l.MappedInput(source: m.labels, batch: labels)
+    ]
+    let result = t.vmap(core.read_span([loss, gradient]), inputs: core.read_span(bindings))?
+    let d = m.decoder
+    let first = d.block_outputs[0]
+    let final = d.block_outputs[1]
+    let logits = inspect.logit_lens(&t, first, d.final_gain, d.final_bias, d.embedding)?
+    let earlier = t.indexed_loss(logits, m.labels)?
+    let sum = t.sum(earlier)?
+    let mean = t.mul(sum, m.inverse)?
+    let part = t.derivatives(mean, wrt: core.read_span([d.embedding]))?[0]
+    let last = t.derivatives(m.loss, wrt: core.read_span([d.embedding]))?[0]
+    let direction = t.input(first.size)?
+    let sensitivity = t.jvp(final, wrt: first, tangent: direction)?
+    let plan = t.plan(
+        core.read_span([loss, gradient, result[0], result[1], part, last, sensitivity])
+    )?
+    var session = backend.prepare(plan)?
+    p.bind(&session)?
+    session.upload_indices(
+        m.decoder.positions,
+        l.Indices.of(m.decoder.positions.size, [i32(0), 1, 2])?
+    )?
+    session.upload_indices(m.mask, l.Indices.of(m.mask.size, [i32(0), 0, 0])?)?
+    session.upload(m.inverse, l.full(m.inverse.size, 0.5)?)?
+    var rng = l.Key(state: 89)
+    let delta = rng.matrix(direction.size, scale: 0.25)?
+    session.upload(direction, delta)?
+    session.upload_indices(tokens, l.Indices.of(tokens.size, [i32(1), 2, 1, 4, 3, 5])?)?
+    session.upload_indices(labels, l.Indices.of(labels.size, [i32(2), 1, -1, 3, 5, -1])?)?
+    for i in 0..<2 {
+        let x = if i == 0 { [i32(1), 2, 1] } else { [i32(4), 3, 5] }
+        let y = if i == 0 { [i32(2), 1, -1] } else { [i32(3), 5, -1] }
+        session.upload_indices(m.decoder.input, l.Indices.of(m.decoder.input.size, x)?)?
+        session.upload_indices(m.labels, l.Indices.of(m.labels.size, y)?)?
+        session.run(.replay)?
+        let objectives = session.download(result[0])?.dense()
+        close(session.download(loss)?, core.read_span([objectives[i]]))?
+        let aux = session.download(part)?.dense()
+        let main_grad = session.download(last)?.dense()
+        var expected = core.buffer<f32>(capacity: aux.count())
+        for j in 0..<aux.count() {
+            expected.append(0.3 * aux[j] + 0.7 * main_grad[j])
+        }
+        close(session.download(gradient)?, expected.span())?
+        let change = session.download(sensitivity)?.dense()
+        var before: f32 = 0
+        var after: f32 = 0
+        let input = delta.dense()
+        for j in 0..<input.count() {
+            before += input[j] * input[j]
+            after += change[j] * change[j]
+        }
+        let amplification = core.sqrt(after / before)
+        if !(amplification > 0 && core.is_finite(amplification)) {
+            return .err(.invalid_data)
+        }
+        print("example \(i) pass 2 directional gain \(amplification)")
+        let batch = session.download(result[1])?.dense()
+        let values = batch.span()
+        let n = gradient.size.count()
+        close(
+            session.download(gradient)?,
+            values[(i * n)..<((i + 1) * n)],
+            tolerance: 0.0003
+        )?
+        if i == 0 {
+            var dot: f64 = 0
+            var a: f64 = 0
+            var b: f64 = 0
+            for j in 0..<n {
+                dot += f64(values[j]) * f64(values[j + n])
+                a += f64(values[j]) * f64(values[j])
+                b += f64(values[j + n]) * f64(values[j + n])
+            }
+            if !(a > 0 && b > 0 && dot * dot < a * b) {
+                return .err(.invalid_data)
+            }
+            print("individual embedding gradients squared norms \(a) \(b) dot \(dot)")
+        }
+    }
+    return .ok(())
+}
+@test func mapped_decoder() -> Result<(), l.Error> {
+    return per_example(cpu.Cpu())
+}
+
+@test func named_blocks() -> Result<(), l.Error> {
+    var registry = nn.Registry.create(seed: 7)
+    let layer = nn.Linear.create(&registry, nn.Path.root("layer"), 2, 1)?
+    guard let bias = layer.bias else {
+        return .err(.invalid_binding)
+    }
+    let alias = nn.Path.root("tied")
+    let _ = registry.alias(alias, bias)?
+    registry.freeze(nn.Path.root("layer.weight"))?
+    let spec = nn.Applied<nn.Linear>(module: layer, shape: l.matrix_shape(1, 2))
+    var d = nn.build(nn.MeanSquaredError<nn.Linear>(network: spec), registry, mode: .inspection)?
+    let params = d.graph.parameters.targets(.parameters)?
+    let by_alias = d.graph.parameters.targets(.subtree(alias))?
+    if params.names.count() != 1 || by_alias.values[0].id != params.values[0].id ||
+        !core.bytes_equal(params.names[0].bytes.span(), core.string_bytes("layer.bias")) {
+        return .err(.invalid_binding)
+    }
+    let loss = d.model.objective()
+    let tangent = d.graph.tape.input(params.values[0].size)?
+    let seed = d.graph.tape.input(loss.size)?
+    let slope = d.graph.jvp(loss, wrt: .parameters, tangents: core.read_span([tangent]))?
+    let pulled = d.graph.vjp(loss, wrt: .parameters, seed: seed)?
+    let hvp = d.graph.hvp(loss, wrt: .parameters, directions: core.read_span([tangent]))?
+    let j = d.graph.jacobian(loss, name: nn.Path.root("loss"), wrt: .parameters, forward: false)?
+    let h = d.graph.hessian(loss, wrt: .parameters)?
+    if h.rows.count() != 1 || h.columns.count() != 1 || h.blocks.count() != 1 {
+        return .err(.shape)
+    }
+    let plan = d.graph.tape.plan(
+        core.read_span([slope, pulled.values[0], hvp.values[0], j.blocks[0], h.blocks[0]])
+    )?
+    var s = cpu.Cpu().prepare(plan)?
+    d.graph.bind(&s, plan)?
+    d.model.feed(
+        &s,
+        nn.RegressionBatch(
+            inputs: l.full(spec.shape, 0)?,
+            targets: l.full(l.matrix_shape(1, 1), 1)?
+        )
+    )?
+    s.upload(tangent, l.full(tangent.size, 3)?)?
+    s.upload(seed, l.full(seed.size, 2)?)?
+    s.run(.replay)?
+    close(s.download(slope)?, core.read_span([f32(-6)]))?
+    close(s.download(pulled.values[0])?, core.read_span([f32(-4)]))?
+    close(s.download(hvp.values[0])?, core.read_span([f32(6)]))?
+    close(s.download(j.blocks[0])?, core.read_span([f32(-2)]))?
+    close(s.download(h.blocks[0])?, core.read_span([f32(2)]))?
+    return .ok(())
+}

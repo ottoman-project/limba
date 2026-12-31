@@ -1,0 +1,81 @@
+import core
+import limba as l
+import limba_cpu as cpu
+
+@test func direct_output_replay() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let x = t.input(l.matrix_shape(13, 1281))?
+    let y = t.matrix_transpose(x)?
+    let z = t.matrix_transpose(y)?
+    var session = cpu.Cpu(workers: 6).prepare(t.plan(core.read_span([y, z]))?)?
+    var random = l.Key(state: 711)
+    for _ in 0..<3 {
+        let input = random.matrix(x.size, scale: 1)?
+        session.upload(x, input)?
+        session.run(.replay)?
+        let transposed = session.download(y)?.dense()
+        let restored = session.download(z)?.dense()
+        let original = input.dense()
+        for i in 0..<x.size.rows {
+            for j in 0..<x.size.cols {
+                let p = i * x.size.cols + j
+                assert(restored[p] == original[p])
+                assert(transposed[j * x.size.rows + i] == original[p])
+            }
+        }
+    }
+    return .ok(())
+}
+
+@test func reversed_partial_block() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let q = t.input(l.matrix_shape(80, 17))?
+    let k = t.input(q.size)?
+    let dots = t.mm(q, t.matrix_transpose(k)?)?
+    let scores = t.affine(dots, 0.25)?
+    let pattern = t.causal(scores, sequence: 80)?
+    var session = cpu.Cpu(workers: 7).prepare(t.plan(core.read_span([pattern]))?)?
+    var reference = cpu.Cpu().prepare(t.plan(core.read_span([dots, pattern]))?)?
+    assert(session.dispatch_count() == 1)
+    var random = l.Key(state: 601)
+    for x in [q, k] {
+        let input = random.matrix(x.size, scale: 0.5)?
+        session.upload(x, input)?
+        reference.upload(x, input)?
+    }
+    session.run(.replay)?
+    reference.run(.eager)?
+    let actual = session.download(pattern)?.dense()
+    let expected = reference.download(pattern)?.dense()
+    for i in 0..<pattern.size.count() {
+        assert(actual[i] == expected[i])
+    }
+    return .ok(())
+}
+
+@test func reuse_worker_panels() -> Result<(), l.Error> {
+    var t = l.Tape.create()
+    let a = t.input(l.matrix_shape(128, 17))?
+    let b = t.input(l.matrix_shape(17, 32))?
+    let product = t.mm(a, b)?
+    let plan = t.plan(core.read_span([product]))?
+    var many = cpu.Cpu(workers: 4).prepare(plan)?
+    var one = cpu.Cpu().prepare(plan)?
+    var rng = l.Key(state: 902)
+    let rhs = rng.matrix(b.size, scale: 0.25)?
+    many.upload(b, rhs)?
+    one.upload(b, rhs)?
+    for _ in 0..<2 {
+        let lhs = rng.matrix(a.size, scale: 0.25)?
+        many.upload(a, lhs)?
+        one.upload(a, lhs)?
+        many.run(.replay)?
+        one.run(.replay)?
+        let actual = many.download(product)?.dense()
+        let expected = one.download(product)?.dense()
+        for i in 0..<product.size.count() {
+            assert(actual[i] == expected[i])
+        }
+    }
+    return .ok(())
+}

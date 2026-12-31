@@ -1,0 +1,53 @@
+import core
+import io
+import system
+import limba as l
+
+func windows<B: l.Backend>(_ device: B, _ batch: Int, _ seq: Int, _ timed: Bool) -> Result<(),
+    l.Error> uses system.Clock {
+    let n = batch * seq
+    let width = 576
+    let kv = 192
+    let qs = l.shape(n, width)
+    let ks = l.shape(n, kv)
+    var t = l.Tape.create()
+    let q = t.input(qs, trainable: true)?
+    let k = t.input(ks, trainable: true)?
+    let v = t.input(ks, trainable: true)?
+    let origins = t.input(l.shape(n, 1))?
+    let g = t.input(qs)?
+    let y = t.grouped_attention(q, k, v, starts: origins, head: 64)?
+    let reverse = t.vjp(y, seed: g)?
+    let dq = reverse.get(q)?
+    let dk = reverse.get(k)?
+    let dv = reverse.get(v)?
+    let plan = t.plan(core.read_span([y, dq, dk, dv]))?
+    var s = device.prepare(plan)?
+    var rng = l.Key(state: 678)
+    let a = rng.matrix(qs, scale: 1)?
+    let b = rng.matrix(ks, scale: 1)?
+    let c = rng.matrix(ks, scale: 1)?
+    let seed = rng.matrix(qs, scale: 1)?
+    s.upload(q, a)?
+    s.upload(k, b)?
+    s.upload(v, c)?
+    s.upload(g, seed)?
+    for packed in [false, true] {
+        var starts = core.buffer<f32>(capacity: n)
+        for i in 0..<n {
+            starts.append(f32(i - i % seq + (if packed { i % seq / 37 * 37 } else { 0 })))
+        }
+        s.upload(origins, l.Matrix.from(origins.size, consume starts)?)?
+        s.run(.replay)?
+        if timed {
+            s.run(.replay)?
+            for _ in 0..<5 {
+                let elapsed = time(&s)?
+                print(
+                    "windows \(batch) \(seq) packed \(packed) bytes \(plan.bytes) us \(elapsed)"
+                )
+            }
+        }
+    }
+    return .ok(())
+}

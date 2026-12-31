@@ -1,0 +1,65 @@
+import core
+
+public protocol FrozenWeight {
+    func shape() -> Shape
+}
+
+public struct WeightBinding<W: FrozenWeight> {
+    public let input: Value
+    public let weight: W
+}
+
+public protocol WeightBackend: Backend {
+    associatedtype Weight: FrozenWeight & Copyable
+    func freeze(_ matrix: Matrix) -> Result<Self.Weight, Error>
+    func prepare_shared(_ plan: Plan, _ weights: ReadSpan<WeightBinding<Self.Weight>>)
+        -> Result<Self.Engine, Error>
+    func shared_host_bytes(_ matrix: Matrix) -> Int {
+        return 0
+    }
+}
+
+extension Plan {
+    public func with_weights<W: FrozenWeight>(_ weights: ReadSpan<WeightBinding<W>>) -> Result<Plan,
+        Error> {
+        if let _ = self.frozen_ {
+            return .err(.invalid_binding)
+        }
+        if weights.count == 0 {
+            return .ok(self)
+        }
+        var indices = core.buffer_repeating(-1, count: self.slots.count())
+        for i in 0..<weights.count {
+            let x = weights[i].input
+            let slot = self.slot(x)?
+            if !self.inputs_by_id_[x.id] || x.watched_ || x.dtype != .float32 || indices[slot] >=
+                0 {
+                return .err(.invalid_binding)
+            }
+            if x.size != weights[i].weight.shape() {
+                return .err(.shape)
+            }
+            indices[slot] = i
+        }
+        var result = self
+        result.frozen_ = .some(core.freeze(consume indices))
+        return .ok(result)
+    }
+    public func weight_index(_ slot: Int) -> Int {
+        if let indices = self.frozen_ {
+            return indices[slot]
+        }
+        return -1
+    }
+    public func shared_bytes() -> Int {
+        var bytes = 0
+        if let indices = self.frozen_ {
+            for i in 0..<indices.count() {
+                if indices[i] >= 0 {
+                    bytes += self.slots[i].count() * 4
+                }
+            }
+        }
+        return bytes
+    }
+}

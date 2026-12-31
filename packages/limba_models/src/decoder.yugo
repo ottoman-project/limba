@@ -1,0 +1,480 @@
+import core
+import limba as l
+import limba_nn as nn
+import limba_interp as inspect
+import limba_text as tokens
+
+public struct Config {
+    public let vocabulary: Int
+    public let sequence: Int
+    public let width: Int
+    public let heads: Int
+    public let layers: Int
+    public let batch: Int = 1
+    public let iterations: Int = 1
+    public let looped: Bool = false
+    public let dropout: f32 = 0
+    public let recompute: Bool = false
+    public func shared() -> Bool {
+        return self.looped || self.iterations > 1
+    }
+    public func depth() -> Int {
+        return self.layers * self.iterations
+    }
+    public func valid() -> Bool {
+        return self.vocabulary > 1 && self.sequence > 0 && self.width > 0 && self.width <=
+            Int.max_value / 4 && self.heads > 0 && self.layers > 0 && self.width % self.heads ==
+            0 && self.iterations > 0 && self.iterations <= Int.max_value / self.layers &&
+            self.dropout >= 0 && self.dropout < 1 && self.batch > 0 && self.batch <= Int.max_value /
+            self.sequence
+    }
+}
+public func small() -> Config {
+    return Config(vocabulary: 256, sequence: 8, width: 16, heads: 2, layers: 1)
+}
+public func benchmark() -> Config {
+    return Config(vocabulary: 256, sequence: 256, width: 192, heads: 4, layers: 4)
+}
+
+public struct Decoder: nn.Model, LensModel {
+    public typealias Input = core.Array<i32>
+    public typealias Output = l.Matrix
+    public func outputs() -> core.Array<l.Value> {
+        return nn.single(self.logits)
+    }
+    public func read<S: l.Session>(_ s: borrowing S) -> Result<l.Matrix, l.Error> {
+        return s.download(self.logits)
+    }
+    public func feed<S: l.Session>(_ s: inout S, _ ids: borrowing core.Array<i32>) -> Result<(),
+        l.Error> {
+        return self.prompt(&s, ids.span())
+    }
+    public func prompt<S: l.Session>(_ s: inout S, _ ids: ReadSpan<i32>) -> Result<(), l.Error> {
+        let size = self.input.size
+        if self.incremental || ids.count != size.count() {
+            return .err(.shape)
+        }
+        var values = core.buffer<i32>(capacity: ids.count)
+        for id in ids {
+            if id < 0 || Int(id) >= self.config.vocabulary {
+                return .err(.bounds)
+            }
+            values.append(id)
+        }
+        nn.bind_random(&s, self.random_input, seed: 0, microbatch: 0, training: false)?
+        s.upload_indices(self.input, l.Indices.from(size, consume values)?)?
+        s.upload_indices(self.positions, tokens.positions(size.rows, size.cols)?)?
+        if self.uses_starts {
+            s.upload_indices(
+                self.starts,
+                l.Indices.from(size, core.buffer_zeroed<i32>(count: ids.count))?
+            )?
+        }
+        if let last = self.last {
+            var indices = core.buffer<i32>(capacity: size.rows)
+            for row in 0..<size.rows {
+                indices.append(i32((row + 1) * size.cols - 1))
+            }
+            s.upload_indices(last, l.Indices.from(last.size, consume indices)?)?
+        }
+        return .ok(())
+    }
+    public func lens(_ t: inout l.Tape, layer: Int, position: Int) -> Result<l.Value, l.Error> {
+        if layer < 0 || layer >= self.block_outputs.count() || position < 0 || position >=
+            self.input.size.cols {
+            return .err(.bounds)
+        }
+        let row = t.narrow(self.block_outputs[layer], 1, start: position, count: 1)?
+        return inspect.logit_lens(&t, row, self.final_gain, self.final_bias, self.embedding)
+    }
+    public let config: Config
+    public let input: l.Value
+    public let positions: l.Value
+    public let starts: l.Value
+    let uses_starts: Bool
+    let last: Optional<l.Value>
+    let kv: core.Array<l.Value>
+    let incremental: Bool
+    public let embedding: l.Value
+    public let final_gain: l.Value
+    public let final_bias: l.Value
+    public let logits: l.Value
+    public let block_outputs: core.Array<l.Value>
+    public let random_input: Optional<l.Value>
+    public func invocation(iteration: Int, block: Int) -> Result<Int, l.Error> {
+        if iteration < 0 || iteration >= self.config.iterations || block < 0 || block >=
+            self.config.layers {
+            return .err(.bounds)
+        }
+        return .ok(iteration * self.config.layers + block)
+    }
+    public func bind<S: l.Session>(_ s: inout S, _ batch: tokens.Batch) -> Result<(), l.Error> {
+        nn.bind_random(&s, self.random_input, seed: 0, microbatch: 0, training: false)?
+        s.upload_indices(self.input, batch.inputs)?
+        if self.uses_starts {
+            s.upload_indices(
+                self.starts,
+                l.Indices.from(
+                    self.starts.size,
+                    core.buffer_zeroed<i32>(count: self.starts.size.count())
+                )?
+            )?
+        }
+        return s.upload_indices(
+            self.positions,
+            tokens.positions(self.input.size.rows, self.config.sequence)?
+        )
+    }
+    public func generate<S: l.Session>(_ s: inout S, prefix: ReadSpan<u8>, count: Int)
+        -> Result<core.Array<u8>, l.Error> {
+        if self.incremental || self.input.size.cols != self.config.sequence {
+            return .err(.invalid_binding)
+        }
+        if let _ = self.last {
+            return .err(.invalid_binding)
+        }
+        if self.config.batch != 1 || prefix.count < 1 || self.config.vocabulary > 256 || count <
+            0 || count > Int.max_value - prefix.count {
+            return .err(.invalid_data)
+        }
+        nn.bind_random(&s, self.random_input, seed: 0, microbatch: 0, training: false)?
+        var bytes = core.buffer<u8>(capacity: prefix.count + count)
+        for byte in prefix {
+            if Int(byte) >= self.config.vocabulary {
+                return .err(.invalid_data)
+            }
+            bytes.append(byte)
+        }
+        if self.uses_starts {
+            s.upload_indices(
+                self.starts,
+                l.Indices.from(
+                    self.starts.size,
+                    core.buffer_zeroed<i32>(count: self.starts.size.count())
+                )?
+            )?
+        }
+        s.upload_indices(
+            self.positions,
+            tokens.positions(self.input.size.rows, self.config.sequence)?
+        )?
+        for _ in 0..<count {
+            let rows = core.min(bytes.count(), self.config.sequence)
+            let start = bytes.count() - rows
+            var x = core.buffer_zeroed<i32>(count: self.input.size.count())
+            for i in 0..<rows {
+                x[i] = i32(bytes[start + i])
+            }
+            s.upload_indices(self.input, l.Indices.from(self.input.size, consume x)?)?
+            s.run(.replay)?
+            let logits = s.download(self.logits)?
+            bytes.append(u8(tokens.greedy(logits, row: rows - 1)?))
+        }
+        return .ok(core.freeze(consume bytes))
+    }
+}
+
+public struct LocalTransformer: nn.ModelSpec, InspectableModel {
+    public typealias Body = Decoder
+    public func build(_ graph: inout nn.Graph) -> Result<Decoder, l.Error> {
+        var pass = inspect.Pass()
+        return self.observed(&graph, &pass)
+    }
+    public func observed<H: inspect.Hooks>(_ graph: inout nn.Graph, _ hooks: inout H)
+        -> Result<Decoder, l.Error> {
+        return self.forward(&graph, &hooks, packed: false)
+    }
+    public let config: Config
+    public let tokens: nn.Embedding
+    public let positions: nn.LearnedPositionEmbedding
+    public let stack: RecurrentBlock
+    public let norm: nn.LayerNorm
+    public let head: nn.Linear
+
+    public static func create(_ p: inout nn.Registry, _ c: Config) -> Result<LocalTransformer,
+        l.Error> {
+        if !c.valid() {
+            return .err(.shape)
+        }
+        let root = nn.Path.layer(-1)
+        let word = p.parameter(
+            root.child("token"),
+            l.matrix_shape(c.vocabulary, c.width),
+            initializer: .uniform(0.05),
+            role: .embedding,
+            layer: -1,
+            name: "token"
+        )?
+        let pos = p.parameter(
+            root.child("position"),
+            l.matrix_shape(c.sequence, c.width),
+            initializer: .uniform(0.05),
+            role: .embedding,
+            layer: -1,
+            name: "position"
+        )?
+        let embedding = nn.Embedding(weight: word)
+        let spec = BlockConfig(
+            width: c.width,
+            heads: c.heads,
+            hidden: c.width * 4,
+            dropout: c.dropout
+        )
+        var blocks = core.buffer<TransformerBlock>(capacity: c.layers)
+        for i in 0..<c.layers {
+            blocks.append(TransformerBlock.create(&p, nn.Path.layer(i), spec, layer: i)?)
+        }
+        let stack = RecurrentBlock(
+            blocks: core.freeze(consume blocks),
+            iterations: c.iterations,
+            recompute: c.recompute
+        )
+        let norm = nn.LayerNorm.create(
+            &p,
+            nn.Path.layer(c.layers),
+            c.width,
+            layer: c.layers,
+            weight_name: "final.weight",
+            bias_name: "final.bias"
+        )?
+        let head = nn.Linear.tied(&p, root.child("head"), embedding)?
+        return .ok(
+            LocalTransformer(
+                config: c,
+                tokens: embedding,
+                positions: nn.Embedding(weight: pos),
+                stack: stack,
+                norm: norm,
+                head: head
+            )
+        )
+    }
+    public func lens(_ g: inout nn.Graph, _ x: l.Value) -> Result<l.Value, l.Error> {
+        let norm = self.norm.forward(&g, x)?
+        return self.head.forward(&g, norm)
+    }
+    public func forward<H: inspect.Hooks>(
+        _ g: inout nn.Graph,
+        _ hooks: inout H,
+        packed: Bool = true,
+        last_only: Bool = false,
+        incremental: Bool = false,
+        rows: Int = 0
+    ) -> Result<Decoder, l.Error> {
+        let c = self.config
+        if incremental && (!last_only || g.mode != .inference) {
+            return .err(.invalid_binding)
+        }
+        if rows < 0 || rows > c.sequence || (incremental && rows != 0) {
+            return .err(.shape)
+        }
+        let length = if rows == 0 { c.sequence } else { rows }
+        let size = l.shape([c.batch, if incremental { 1 } else { length }])?
+        let starts = g.tape.input(size, dtype: .int32)?
+        let tiled = c.width / c.heads == 64 && !hooks.inspect_heads()
+        let uses_starts = packed || c.batch > 1 || tiled
+        var mask: AttentionMask = .causal
+        if incremental || tiled {
+            mask = .packed(starts)
+        } else if uses_starts {
+            mask = .additive(g.tape.segment_mask(starts, batched: true)?)
+        }
+        let input = g.tape.input(size, dtype: .int32)?
+        let pos = if incremental { starts } else { g.tape.input(size, dtype: .int32)? }
+        let word = self.tokens.forward(&g, input)?
+        let offset = self.positions.forward(&g, pos)?
+        let initial = g.tape.add(word, offset)?
+        var kv = core.buffer<l.Value>(capacity: 0)
+        let outputs = self.stack.unroll(
+            &g,
+            initial,
+            mask,
+            &hooks,
+            &kv,
+            prefill: last_only &&
+                !incremental,
+            capacity: if incremental { c.sequence } else { 0 }
+        )?
+        let normalized = self.norm.forward(&g, outputs[outputs.count() - 1])?
+        var final = hooks.visit(
+            &g.tape,
+            inspect.Site(layer: c.depth(), kind: .final_norm),
+            normalized
+        )?
+        var last: Optional<l.Value> = .none
+        if last_only && !incremental {
+            let indices = g.tape.input(l.matrix_shape(c.batch, 1), dtype: .int32)?
+            last = .some(indices)
+            let table = g.tape.reshape(final, l.matrix_shape(c.batch * length, c.width))?
+            final = g.tape.gather(table, indices)?
+        }
+        let raw = self.head.project(&g, final, vector: incremental)?
+        let logits = hooks.visit(&g.tape, inspect.Site(layer: c.depth(), kind: .logits), raw)?
+        return .ok(
+            Decoder(
+                config: c,
+                input: input,
+                positions: pos,
+                starts: starts,
+                uses_starts: uses_starts,
+                last: last,
+                kv: core.freeze(consume kv),
+                incremental: incremental,
+                embedding: g.value(self.tokens.weight)?,
+                final_gain: g.value(self.norm.gain)?,
+                final_bias: g.value(self.norm.bias)?,
+                logits: logits,
+                block_outputs: outputs,
+                random_input: g.parameters.random_input
+            )
+        )
+    }
+}
+
+public func build_decoder<H: inspect.Hooks>(
+    _ t: inout l.Tape,
+    _ p: inout nn.Parameters,
+    _ c: Config,
+    _ hooks: inout H,
+    _ packed: Bool,
+    last_only: Bool = false,
+    incremental: Bool = false,
+    rows: Int = 0,
+    mode: nn.Mode = .training
+) -> Result<Decoder, l.Error> {
+    var registry = p.registry()
+    let model = LocalTransformer.create(&registry, c)?
+    var graph = nn.Graph.attach(
+        &t,
+        &p,
+        registry,
+        mode: if last_only { .inference } else { mode },
+        named: c.shared() || c.dropout > 0
+    )?
+    let result = model.forward(
+        &graph,
+        &hooks,
+        packed: packed,
+        last_only: last_only,
+        incremental: incremental,
+        rows: rows
+    )
+    graph.detach(&t, &p)
+    return result
+}
+
+public func decoder<H: inspect.Hooks>(
+    _ t: inout l.Tape,
+    _ p: inout nn.Parameters,
+    _ c: Config,
+    _ hooks: inout H
+) -> Result<Decoder, l.Error> {
+    return build_decoder(&t, &p, c, &hooks, false)
+}
+
+public struct PackedDecoder {
+    public let decoder: Decoder
+    public let mask: l.Value
+    public let labels: l.Value
+    public let inverse: l.Value
+    public let losses: l.Value
+    public let loss: l.Value
+
+    public func intermediate_loss(_ t: inout l.Tape, weight: f32) -> Result<l.Value, l.Error> {
+        if weight == 0 {
+            return .ok(self.loss)
+        }
+        let d = self.decoder
+        let earlier = d.config.iterations - 1
+        if !(weight > 0 && weight < 1) || earlier < 1 {
+            return .err(.invalid_data)
+        }
+        var total = t.affine(self.loss, 1 - weight)?
+        for i in 0..<earlier {
+            let index = d.invocation(iteration: i, block: d.config.layers - 1)?
+            let logits = inspect.logit_lens(
+                &t,
+                d.block_outputs[index],
+                d.final_gain,
+                d.final_bias,
+                d.embedding
+            )?
+            let per_token = t.indexed_loss(logits, self.labels)?
+            let sum = t.sum(per_token)?
+            let mean = t.mul(sum, self.inverse)?
+            let part = t.affine(mean, weight / f32(earlier))?
+            total = t.add(total, part)?
+        }
+        return .ok(total)
+    }
+
+    public func bind<S: l.Session>(_ session: inout S, _ batch: borrowing tokens.PackedBatch)
+        -> Result<(), l.Error> {
+        nn.bind_random(
+            &session,
+            self.decoder.random_input,
+            seed: 0,
+            microbatch: 0,
+            training: false
+        )?
+        return batch.bind(
+            &session,
+            vocabulary: self.decoder.config.vocabulary,
+            input: self.decoder.input,
+            positions: self.decoder.positions,
+            mask: self.mask,
+            targets: self.labels,
+            inverse: self.inverse
+        )
+    }
+}
+
+public func packed_decoder<H: inspect.Hooks>(
+    _ t: inout l.Tape,
+    _ p: inout nn.Parameters,
+    _ c: Config,
+    _ hooks: inout H,
+    mode: nn.Mode = .training
+) -> Result<PackedDecoder, l.Error> {
+    if !c.valid() {
+        return .err(.shape)
+    }
+    let decoder = build_decoder(&t, &p, c, &hooks, true, mode: mode)?
+    let mask = decoder.starts
+    let labels = t.input(decoder.input.size, dtype: .int32)?
+    let inverse = t.input(l.scalar())?
+    let losses = t.indexed_loss(decoder.logits, labels)?
+    let scores = t.affine(losses, -1)?
+    let loss = nn.weighted_scores(&t, scores, inverse)?
+    return .ok(
+        PackedDecoder(
+            decoder: decoder,
+            mask: mask,
+            labels: labels,
+            inverse: inverse,
+            losses: losses,
+            loss: loss
+        )
+    )
+}
+
+extension Config {
+    public func inference(batch: Int, iterations: Int = 0) -> Result<Config, l.Error> {
+        if !self.valid() || batch < 1 || batch > Int.max_value / self.sequence || iterations < 0 ||
+            (iterations > 0 && !self.shared()) || iterations > 4096 / self.layers {
+            return .err(.invalid_data)
+        }
+        return .ok(
+            Config(
+                vocabulary: self.vocabulary,
+                sequence: self.sequence,
+                width: self.width,
+                heads: self.heads,
+                layers: self.layers,
+                batch: batch,
+                iterations: if iterations > 0 { iterations } else { self.iterations },
+                looped: self.shared()
+            )
+        )
+    }
+}

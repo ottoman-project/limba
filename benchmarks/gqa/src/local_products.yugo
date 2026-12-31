@@ -1,0 +1,67 @@
+import core
+import io
+import system
+import limba as l
+import limba_metal as metal
+
+func local_product(_ m: Int, _ k: Int, _ n: Int, left: Bool, fused: Bool) -> Result<(), l.Error>
+    uses system.Clock {
+    let repeat_count = if m <= 4 { 32 } else { 8 }
+    var tape = l.Tape.create()
+    let a = tape.input(if left { l.matrix_shape(k, m) } else { l.matrix_shape(m, k) })?
+    let b = tape.input(l.matrix_shape(k, n))?
+    var outputs = core.buffer<l.Value>(capacity: repeat_count)
+    for _ in 0..<repeat_count {
+        let x = if left { tape.matrix_transpose(a)? } else { a }
+        outputs.append(tape.mm(x, b)?)
+    }
+    let plan = tape.plan(outputs.span())?
+    var session = metal.Metal(fused: fused).prepare(plan)?
+    var key = l.Key(state: 245)
+    let x = key.matrix(a.size, scale: 0.125)?
+    let w = key.matrix(b.size, scale: 0.125)?
+    session.upload(a, x)?
+    session.upload(b, w)?
+    for _ in 0..<3 {
+        session.run(.replay)?
+    }
+    for _ in 0..<7 {
+        let start = micros()?
+        for _ in 0..<3 {
+            session.run(.replay)?
+        }
+        let us = (micros()? - start) / f64(3 * repeat_count)
+        print("local \(m) \(k) \(n) \(left) \(fused) calls \(session.dispatch_count()) us \(us)")
+    }
+    let result = session.download(outputs[repeat_count - 1])?
+    for row in [0, m / 2, m - 1] {
+        for col in [0, n / 2, n - 1] {
+            var expected: f64 = 0
+            for i in 0..<k {
+                let v = if left { x.get(i, row)? } else { x.get(row, i)? }
+                expected += f64(v) * f64(w.get(i, col)?)
+            }
+            if !(core.abs(f64(result.get(row, col)?) - expected) < 0.00001) {
+                return .err(.invalid_data)
+            }
+        }
+    }
+    return .ok(())
+}
+
+func local_products() -> Result<(), l.Error> uses system.Clock {
+    for m in [1, 4, 1024] {
+        local_product(m, 256, 256, left: false, fused: true)?
+        local_product(m, 256, 1024, left: false, fused: true)?
+        local_product(m, 1024, 256, left: false, fused: true)?
+    }
+    for fused in [true, false] {
+        for k in [256, 512, 1024] {
+            local_product(256, k, 256, left: true, fused: fused)?
+            local_product(256, k, 1024, left: true, fused: fused)?
+            local_product(1024, k, 256, left: true, fused: fused)?
+        }
+        local_product(256, 1024, 4096, left: true, fused: fused)?
+    }
+    return .ok(())
+}
